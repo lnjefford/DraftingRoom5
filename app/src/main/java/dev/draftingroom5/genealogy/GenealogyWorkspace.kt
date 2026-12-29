@@ -247,30 +247,40 @@ internal fun GenealogyWorkspaceScreen(
     }
 
     LaunchedEffect(reloadKey, treeRootId, reviewFilter) {
-        data class LoadedWorkspace(
+        data class CoreWorkspace(
             val stats: GenealogyStats,
             val pedigree: PedigreeNode?,
             val focusDetail: GenealogyPersonDetail?,
-            val milestones: List<OnThisDayMilestone>,
-            val proposals: List<GenealogyProposal>,
         )
-        val loaded = withContext(Dispatchers.IO) {
+        val core = withContext(Dispatchers.IO) {
             runCatching {
                 val currentStats = db.stats()
                 val activeRoot = treeRootId ?: currentStats.homePersonId
                 val ped = if (activeRoot != null && currentStats.personCount > 0) db.loadPedigree(activeRoot, generations = 3) else null
                 val focus = if (activeRoot != null && currentStats.personCount > 0) db.getPersonDetail(activeRoot) else null
-                val ms = if (currentStats.personCount > 0) db.onThisDay(LocalDate.now(), limit = 25) else emptyList()
-                val props = if (currentStats.personCount > 0) db.getPendingProposals(kind = reviewFilter, limit = 80) else emptyList()
-                LoadedWorkspace(currentStats, ped, focus, ms, props)
+                CoreWorkspace(currentStats, ped, focus)
             }
         }
-        loaded.onSuccess { data ->
+        core.onSuccess { data ->
             stats = data.stats
             pedigree = data.pedigree
             treeFocusDetail = data.focusDetail
-            milestones = data.milestones
-            proposals = data.proposals
+            if (data.stats.personCount > 0) {
+                val secondary = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val ms = db.onThisDay(LocalDate.now(), limit = 25)
+                        val props = db.getPendingProposals(kind = reviewFilter, limit = 80)
+                        ms to props
+                    }
+                }
+                secondary.onSuccess { (ms, props) ->
+                    milestones = ms
+                    proposals = props
+                }
+            } else {
+                milestones = emptyList()
+                proposals = emptyList()
+            }
         }.onFailure { err ->
             bannerMessage = "Could not load genealogy database: ${err.message ?: "Try again."}"
         }
@@ -285,7 +295,9 @@ internal fun GenealogyWorkspaceScreen(
         }
     }
 
-    BackHandler(settingsOpen) { settingsOpen = false }
+    BackHandler(settingsOpen || searchQuery.isNotBlank()) {
+        if (settingsOpen) settingsOpen = false else searchQuery = ""
+    }
 
     WorkspaceDrawer(
         active = AppWorkspace.GENEALOGY,
@@ -305,12 +317,20 @@ internal fun GenealogyWorkspaceScreen(
             topBar = {
                 TopAppBar(
                     title = {
-                        if (settingsOpen) Text("Genealogy settings")
-                        else BrandTitle("Genealogy", onLogoClick = openDrawer, activeWorkspace = AppWorkspace.GENEALOGY)
+                        when {
+                            settingsOpen -> Text("Genealogy settings")
+                            searchQuery.isNotBlank() -> Text("Search results", color = GenIvory)
+                            else -> BrandTitle("Genealogy", onLogoClick = openDrawer, activeWorkspace = AppWorkspace.GENEALOGY)
+                        }
                     },
                     navigationIcon = {
-                        if (settingsOpen) IconButton(onClick = { settingsOpen = false }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = GenIvory)
+                        when {
+                            settingsOpen -> IconButton(onClick = { settingsOpen = false }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = GenIvory)
+                            }
+                            searchQuery.isNotBlank() -> IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Exit search", tint = GenIvory)
+                            }
                         }
                     },
                     actions = {
@@ -366,13 +386,17 @@ internal fun GenealogyWorkspaceScreen(
             } else {
                 Column(Modifier.fillMaxSize().padding(padding)) {
                     // Instant Search Bar
-                    if (stats.personCount > 0) {
+                    if (stats.personCount > 0 || searchQuery.isNotBlank()) {
                         TextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
                             placeholder = {
                                 Text(
-                                    "Search %,d people, places, notes…".format(Locale.US, stats.personCount),
+                                    if (stats.personCount > 0) {
+                                        "Search %,d people, places, notes…".format(Locale.US, stats.personCount)
+                                    } else {
+                                        "Search people, places, notes…"
+                                    },
                                     color = GenMuted,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -1247,10 +1271,21 @@ private fun ProposalCard(
                 val obj = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
                 buildList {
                     add("+ ${proposal.headline}")
+                    obj?.optString("givenName")?.takeIf { it.isNotBlank() }?.let { add("+ Given name: $it") }
+                    obj?.optString("surname")?.takeIf { it.isNotBlank() }?.let { add("+ Surname: $it") }
+                    obj?.optString("aka")?.takeIf { it.isNotBlank() }?.let { add("+ Also known as: $it") }
                     obj?.optString("birthDate")?.takeIf { it.isNotBlank() }?.let { add("+ Birth: $it") }
                     obj?.optString("birthPlace")?.takeIf { it.isNotBlank() }?.let { add("+ Birthplace: $it") }
                     obj?.optString("deathDate")?.takeIf { it.isNotBlank() }?.let { add("+ Death: $it") }
+                    obj?.optString("deathPlace")?.takeIf { it.isNotBlank() }?.let { add("+ Death place: $it") }
+                    obj?.optString("burialDate")?.takeIf { it.isNotBlank() }?.let { add("+ Burial: $it") }
+                    obj?.optString("burialPlace")?.takeIf { it.isNotBlank() }?.let { add("+ Burial place: $it") }
                     obj?.optString("marriageDate")?.takeIf { it.isNotBlank() }?.let { add("+ Marriage: $it") }
+                    obj?.optString("marriagePlace")?.takeIf { it.isNotBlank() }?.let { add("+ Marriage place: $it") }
+                    obj?.optString("cleanedNote")?.takeIf { it.isNotBlank() }?.let {
+                        val preview = it.replace('\n', ' ').take(140)
+                        add("+ Cleaned note: $preview${if (it.length > 140) "…" else ""}")
+                    }
                     if (proposal.capturedImagePath.isNotBlank()) add("+ Captured evidence image saved")
                 }
             }
@@ -1409,7 +1444,7 @@ private fun GenealogySettingsContent(
         Text("AI RESEARCH & VALIDATION", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.5.sp)
         Text(
             if (hasGeminiKey) "Gemini API key is encrypted in Android Keystore."
-            else "Add your personal Gemini API key to enable deep AI evidence validation.",
+            else "Get a free Gemini API key at aistudio.google.com/apikey to enable AI evidence validation and typo cleanup.",
             color = GenMuted,
             style = MaterialTheme.typography.bodySmall,
         )

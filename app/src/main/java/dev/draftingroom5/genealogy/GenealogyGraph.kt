@@ -92,11 +92,11 @@ internal object GenealogyGraph {
             return RelationshipResult(label, steps, bestScore)
         }
 
-        // Fall back to general graph BFS (includes spouses & in-laws).
+        // Fall back to bounded general graph BFS (includes spouses & in-laws).
         data class Node(val id: String, val depth: Int, val parent: Node?, val edge: String)
         val visited = HashSet<String>().apply { add(homeId) }
         val queue = ArrayDeque<Node>().apply { add(Node(homeId, 0, null, "Home")) }
-        while (queue.isNotEmpty()) {
+        while (queue.isNotEmpty() && visited.size < 350) {
             val cur = queue.removeFirst()
             if (cur.depth >= maxDepth) continue
             val neighbors = buildList {
@@ -373,5 +373,98 @@ internal object GenealogyGraph {
             confidence = score.coerceAtMost(99),
             reasoning = reasons.joinToString(". ") + ".",
         )
+    }
+
+    private val COMMON_PLACE_TYPOS = listOf(
+        Regex("\\bCemetary\\b", RegexOption.IGNORE_CASE) to "Cemetery",
+        Regex("\\bCemetry\\b", RegexOption.IGNORE_CASE) to "Cemetery",
+        Regex("\\bIndina\\b", RegexOption.IGNORE_CASE) to "Indiana",
+        Regex("\\bIndaina\\b", RegexOption.IGNORE_CASE) to "Indiana",
+        Regex("\\bIllnois\\b", RegexOption.IGNORE_CASE) to "Illinois",
+        Regex("\\bIllinios\\b", RegexOption.IGNORE_CASE) to "Illinois",
+        Regex("\\bCalifonia\\b", RegexOption.IGNORE_CASE) to "California",
+        Regex("\\bPennsylvannia\\b", RegexOption.IGNORE_CASE) to "Pennsylvania",
+        Regex("\\bUntied States\\b", RegexOption.IGNORE_CASE) to "United States",
+        Regex("\\bUnites States\\b", RegexOption.IGNORE_CASE) to "United States",
+        Regex("\\bCountty\\b", RegexOption.IGNORE_CASE) to "County",
+    )
+
+    private val COMMON_MONTH_TYPOS = listOf(
+        Regex("\\bFEBUARY\\b", RegexOption.IGNORE_CASE) to "FEB",
+        Regex("\\bSEPTMBER\\b", RegexOption.IGNORE_CASE) to "SEP",
+        Regex("\\bOCOTBER\\b", RegexOption.IGNORE_CASE) to "OCT",
+        Regex("\\bNOVMEBER\\b", RegexOption.IGNORE_CASE) to "NOV",
+        Regex("\\bDECMEBER\\b", RegexOption.IGNORE_CASE) to "DEC",
+    )
+
+    internal fun cleanPlaceText(raw: String): String {
+        if (raw.isBlank()) return raw
+        var s = raw.trim()
+            .replace(Regex("\\s+,"), ",")
+            .replace(Regex(",{2,}"), ",")
+            .replace(Regex(",([^\\s])"), ", $1")
+            .replace(Regex("\\s{2,}"), " ")
+            .trimEnd(',', ' ')
+        for ((pattern, replacement) in COMMON_PLACE_TYPOS) {
+            s = pattern.replace(s, replacement)
+        }
+        return s
+    }
+
+    internal fun cleanDateText(raw: String): String {
+        if (raw.isBlank()) return raw
+        var s = raw.trim().replace(Regex("\\s{2,}"), " ")
+        for ((pattern, replacement) in COMMON_MONTH_TYPOS) {
+            s = pattern.replace(s, replacement)
+        }
+        // Catch stray trailing letter immediately after a 4-digit year (e.g. "July 2010l")
+        s = Regex("(\\b(?:1\\d{3}|20\\d{2}))[a-zA-Z]\\b").replace(s, "$1")
+        return s
+    }
+
+    internal fun cleanNameCase(raw: String): String {
+        val trimmed = raw.trim().replace(Regex("\\s{2,}"), " ")
+        if (trimmed.length < 3) return trimmed
+        val letters = trimmed.filter(Char::isLetter)
+        if (letters.length >= 3 && letters.all(Char::isUpperCase)) {
+            return trimmed.lowercase().split(' ').joinToString(" ") { part ->
+                part.replaceFirstChar { it.uppercaseChar() }
+            }
+        }
+        return trimmed
+    }
+
+    /** Detects obvious spelling/punctuation/casing typos on a person record for user sign-off. */
+    fun auditPersonTypos(person: GenealogyPerson): Map<String, Pair<String, String>> {
+        val fixes = LinkedHashMap<String, Pair<String, String>>()
+        val cleanGiven = cleanNameCase(person.givenName)
+        if (cleanGiven != person.givenName && cleanGiven.isNotBlank()) {
+            fixes["givenName"] = person.givenName to cleanGiven
+        }
+        val cleanSurname = cleanNameCase(person.surname)
+        if (cleanSurname != person.surname && cleanSurname.isNotBlank()) {
+            fixes["surname"] = person.surname to cleanSurname
+        }
+        val cleanBirthPlace = cleanPlaceText(person.birthPlace)
+        if (cleanBirthPlace != person.birthPlace && cleanBirthPlace.isNotBlank()) {
+            fixes["birthPlace"] = person.birthPlace to cleanBirthPlace
+        }
+        val cleanDeathPlace = cleanPlaceText(person.deathPlace)
+        if (cleanDeathPlace != person.deathPlace && cleanDeathPlace.isNotBlank()) {
+            fixes["deathPlace"] = person.deathPlace to cleanDeathPlace
+        }
+        val cleanBurialPlace = cleanPlaceText(person.burialPlace)
+        if (cleanBurialPlace != person.burialPlace && cleanBurialPlace.isNotBlank()) {
+            fixes["burialPlace"] = person.burialPlace to cleanBurialPlace
+        }
+        val cleanBirthDate = cleanDateText(person.birthDate)
+        if (cleanBirthDate != person.birthDate && cleanBirthDate.isNotBlank()) {
+            fixes["birthDate"] = person.birthDate to cleanBirthDate
+        }
+        val cleanDeathDate = cleanDateText(person.deathDate)
+        if (cleanDeathDate != person.deathDate && cleanDeathDate.isNotBlank()) {
+            fixes["deathDate"] = person.deathDate to cleanDeathDate
+        }
+        return fixes
     }
 }

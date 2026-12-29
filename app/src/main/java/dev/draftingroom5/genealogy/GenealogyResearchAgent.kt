@@ -119,11 +119,13 @@ internal object GenealogyAiResearchEngine {
     internal fun buildGeminiPrompt(detail: GenealogyPersonDetail, findings: List<ArchiveFinding>): String {
         val p = detail.person
         val sb = StringBuilder()
-        sb.appendLine("You are a rigorous forensic genealogist validating records for a family tree.")
-        sb.appendLine("NEVER invent facts. Only propose changes directly supported by the provided archive findings or clear internal conflicts in the notes.")
+        sb.appendLine("You are a rigorous forensic genealogist validating records and cleaning typos for a family tree.")
+        sb.appendLine("NEVER invent facts. Do TWO things:")
+        sb.appendLine("1) Compare CANDIDATE ARCHIVE FINDINGS against TARGET PERSON and propose verified missing facts/images.")
+        sb.appendLine("2) Audit TARGET PERSON's existing name, dates, places, and notes for clear typos, OCR glitches, stray characters (e.g. '2010l', 'gmail.com.com', 'Cemetary'), bad spacing/punctuation, or broken line-wrap splits — propose clean corrections while strictly preserving historical meaning.")
         sb.appendLine()
         sb.appendLine("TARGET PERSON:")
-        sb.appendLine("- Name: ${p.fullName} (AKA: ${p.aka.ifBlank { "none" }}, Sex: ${p.sex})")
+        sb.appendLine("- Name: ${p.fullName} (Given: ${p.givenName}, Surname: ${p.surname}, AKA: ${p.aka.ifBlank { "none" }}, Sex: ${p.sex})")
         sb.appendLine("- Birth: ${p.birthDate.ifBlank { "unknown" }} | Place: ${p.birthPlace.ifBlank { "unknown" }}")
         sb.appendLine("- Death: ${p.deathDate.ifBlank { "unknown" }} | Place: ${p.deathPlace.ifBlank { "unknown" }}")
         sb.appendLine("- Burial: ${p.burialDate.ifBlank { "unknown" }} | ${p.burialPlace.ifBlank { "unknown" }}")
@@ -134,12 +136,12 @@ internal object GenealogyAiResearchEngine {
             sb.appendLine("- Spouses: ${detail.spouseGroups.mapNotNull { it.spouse }.joinToString { "${it.fullName} (${it.lifespanLabel})" }}")
         }
         if (detail.notes.isNotEmpty()) {
-            sb.appendLine("- Notes excerpt: ${detail.notes.joinToString(" | ") { it.text }.take(1200)}")
+            sb.appendLine("- Notes excerpt (id=${detail.notes.first().id}): ${detail.notes.joinToString(" | ") { it.text }.take(1200)}")
         }
         sb.appendLine()
         sb.appendLine("CANDIDATE ARCHIVE FINDINGS:")
         if (findings.isEmpty()) {
-            sb.appendLine("(None returned; audit the person's existing notes/dates for any internal contradictions or missing extractable facts.)")
+            sb.appendLine("(None returned; focus on auditing the person's existing fields & notes for typos or internal contradictions.)")
         } else {
             findings.forEachIndexed { idx, f ->
                 sb.appendLine("${idx + 1}. [${f.sourceName}] ${f.title}")
@@ -149,8 +151,8 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY valid JSON: {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"1-2 sentences citing matching dates/places/relatives\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url from findings\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"note\": \"\"}]}.")
-        sb.appendLine("If no finding reliably matches this specific individual, return {\"proposals\": []}.")
+        sb.appendLine("Return ONLY valid JSON: {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"1-2 sentences explaining the match or exact typo fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url from findings\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"cleanedNote\": \"\", \"note\": \"\"}]}.")
+        sb.appendLine("Only populate fields that are new or corrected. If nothing needs fixing or adding, return {\"proposals\": []}.")
         return sb.toString()
     }
 
@@ -209,8 +211,12 @@ internal object GenealogyAiResearchEngine {
             val reasoning = obj.optString("reasoning").takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val confidence = obj.optInt("confidence", 0)
             val changes = JSONObject().apply {
-                listOf("birthDate", "birthPlace", "deathDate", "deathPlace", "marriageDate", "marriagePlace", "mediaTitle", "note")
-                    .forEach { key -> obj.optString(key).takeIf { it.isNotBlank() }?.let { put(key, it) } }
+                listOf(
+                    "givenName", "surname", "aka",
+                    "birthDate", "birthPlace", "deathDate", "deathPlace",
+                    "burialDate", "burialPlace", "marriageDate", "marriagePlace",
+                    "mediaTitle", "cleanedNote", "note",
+                ).forEach { key -> obj.optString(key).takeIf { it.isNotBlank() }?.let { put(key, it) } }
             }
             AiValidationProposal(
                 headline = headline,

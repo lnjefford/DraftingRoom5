@@ -673,11 +673,65 @@ internal class GenealogyDatabase private constructor(context: Context) {
         )
     }
 
+    private fun buildCloseRelativesMap(homeId: String): Map<String, Pair<Int, String>> {
+        val map = HashMap<String, Pair<Int, String>>()
+        map[homeId] = 0 to "You"
+
+        getSpouseIds(homeId).forEach { sid -> map.putIfAbsent(sid, 1 to "Spouse") }
+        getChildIds(homeId).forEach { cid ->
+            map.putIfAbsent(cid, 1 to "Child")
+            getChildIds(cid).forEach { gcid -> map.putIfAbsent(gcid, 2 to "Grandchild") }
+        }
+
+        // Direct ancestors up to 7 generations (bounded, fast)
+        data class AncNode(val id: String, val gen: Int, val side: String)
+        val queue = ArrayDeque<AncNode>()
+        getParentRoles(homeId).forEach { (pid, role) ->
+            val label = if (role == "FATHER") "Father" else "Mother"
+            val side = if (role == "FATHER") "Paternal" else "Maternal"
+            map.putIfAbsent(pid, 1 to label)
+            queue.add(AncNode(pid, 1, side))
+            // Siblings via parents
+            getChildIds(pid).forEach { sibId ->
+                if (sibId != homeId) map.putIfAbsent(sibId, 2 to "Sibling")
+            }
+        }
+        while (queue.isNotEmpty() && map.size < 400) {
+            val cur = queue.removeFirst()
+            if (cur.gen >= 7) continue
+            val nextGen = cur.gen + 1
+            getParentRoles(cur.id).forEach { (pid, role) ->
+                if (pid !in map) {
+                    val base = if (role == "FATHER") "Grandfather" else "Grandmother"
+                    val label = when (nextGen) {
+                        2 -> "${cur.side} $base"
+                        3 -> "Great-$base"
+                        else -> {
+                            val g = nextGen - 2
+                            val ord = when {
+                                g % 100 in 11..13 -> "${g}th"
+                                g % 10 == 1 -> "${g}st"
+                                g % 10 == 2 -> "${g}nd"
+                                g % 10 == 3 -> "${g}rd"
+                                else -> "${g}th"
+                            }
+                            "$ord Great-$base"
+                        }
+                    }
+                    map[pid] = nextGen to label
+                    queue.add(AncNode(pid, nextGen, cur.side))
+                }
+            }
+        }
+        return map
+    }
+
     fun onThisDay(date: LocalDate, limit: Int = 20): List<OnThisDayMilestone> {
         val m = date.monthValue.toString()
         val d = date.dayOfMonth.toString()
         val yearNow = date.year
         val homeId = getMeta("home_person_id")
+        val closeRelatives = if (homeId != null) buildCloseRelativesMap(homeId) else emptyMap()
         val results = mutableListOf<Pair<Int, OnThisDayMilestone>>()
 
         // Births on this day
@@ -687,15 +741,15 @@ internal class GenealogyDatabase private constructor(context: Context) {
         ).use { c ->
             while (c.moveToNext()) {
                 val p = c.toPerson()
-                val rel = if (homeId != null) findRelationshipToHome(p.id) else null
-                val priority = rel?.distance ?: 100
+                val rel = closeRelatives[p.id]
+                val priority = rel?.first ?: 100
                 val yearsAgo = p.birthYear?.let { yearNow - it }?.takeIf { it >= 0 }
                 val sub = buildString {
                     append("Born ")
                     append(p.birthYear?.toString() ?: p.birthDate)
                     if (yearsAgo != null) append(" · $yearsAgo yrs ago")
                 }
-                results.add(priority to OnThisDayMilestone(p.id, p.fullName, sub, p.birthYear, yearsAgo, MilestoneKind.BIRTH, rel?.label))
+                results.add(priority to OnThisDayMilestone(p.id, p.fullName, sub, p.birthYear, yearsAgo, MilestoneKind.BIRTH, rel?.second))
             }
         }
 
@@ -713,15 +767,15 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     h != null && w != null -> "${h.givenName.ifBlank { h.fullName }} & ${w.givenName.ifBlank { w.fullName }} ${h.surname}".trim()
                     else -> primary.fullName
                 }
-                val rel = if (homeId != null) findRelationshipToHome(primary.id) else null
-                val priority = (rel?.distance ?: 100)
+                val rel = closeRelatives[primary.id] ?: w?.id?.let { closeRelatives[it] }
+                val priority = rel?.first ?: 100
                 val yearsAgo = fam.marriageYear?.let { yearNow - it }?.takeIf { it >= 0 }
                 val sub = buildString {
                     append("Married ")
                     append(fam.marriageYear?.toString() ?: fam.marriageDate)
                     if (yearsAgo != null) append(" · $yearsAgo yrs ago")
                 }
-                results.add(priority to OnThisDayMilestone(primary.id, title, sub, fam.marriageYear, yearsAgo, MilestoneKind.ANNIVERSARY, rel?.label))
+                results.add(priority to OnThisDayMilestone(primary.id, title, sub, fam.marriageYear, yearsAgo, MilestoneKind.ANNIVERSARY, rel?.second))
             }
         }
 
@@ -791,13 +845,15 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    // --- Local Offline Tree Health Audit (Conflicts + Duplicates) ---
+    // --- Local Offline Tree Health Audit (Conflicts + Duplicates + Typos) ---
 
     fun runLocalAudit(maxProposalsToAdd: Int = 40): Int {
         var added = 0
+        var typosAdded = 0
+        val maxTypos = (maxProposalsToAdd / 2).coerceAtLeast(10)
         val homeId = getMeta("home_person_id")
 
-        // 1. Audit ancestors & relatives near Home first, then sample broader tree for timeline conflicts.
+        // 1. Audit ancestors & relatives near Home first, then sample broader tree for timeline conflicts & typos.
         val candidateIds = LinkedHashSet<String>()
         if (homeId != null) {
             val queue = ArrayDeque<String>().apply { add(homeId) }
@@ -839,6 +895,36 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         ),
                     )
                 ) added++
+            }
+
+            if (added < maxProposalsToAdd && typosAdded < maxTypos) {
+                val typos = GenealogyGraph.auditPersonTypos(p)
+                if (typos.isNotEmpty()) {
+                    val changesJson = JSONObject().apply {
+                        typos.forEach { (field, pair) -> put(field, pair.second) }
+                    }
+                    val summary = typos.entries.joinToString("; ") { (field, pair) ->
+                        "$field: '${pair.first}' → '${pair.second}'"
+                    }
+                    val propId = "typo:${p.id}:${typos.keys.sorted().joinToString(",")}"
+                    if (insertProposalIfNew(
+                            GenealogyProposal(
+                                id = propId,
+                                kind = ProposalKind.EVIDENCE,
+                                personId = p.id,
+                                personName = "${p.fullName} (${p.lifespanLabel})",
+                                confidence = 95,
+                                sourceName = "Local Typo Audit",
+                                headline = "Fix ${typos.size} typo${if (typos.size == 1) "" else "s"} in record",
+                                reasoning = summary,
+                                proposedChangesJson = changesJson.toString(),
+                            ),
+                        )
+                    ) {
+                        added++
+                        typosAdded++
+                    }
+                }
             }
         }
 
@@ -958,6 +1044,23 @@ internal class GenealogyDatabase private constructor(context: Context) {
         val person = getPerson(proposal.personId) ?: return
         val changes = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrDefault(JSONObject())
         var updated = person
+        var nameChanged = false
+        changes.optString("givenName").takeIf { it.isNotBlank() }?.let {
+            updated = updated.copy(givenName = it)
+            nameChanged = true
+        }
+        changes.optString("surname").takeIf { it.isNotBlank() }?.let {
+            updated = updated.copy(surname = it)
+            nameChanged = true
+        }
+        if (nameChanged) {
+            val rebuilt = listOf(updated.givenName, updated.surname, updated.suffix)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+                .ifBlank { updated.fullName }
+            updated = updated.copy(fullName = rebuilt)
+        }
+        changes.optString("aka").takeIf { it.isNotBlank() }?.let { updated = updated.copy(aka = it) }
         changes.optString("birthDate").takeIf { it.isNotBlank() }?.let { raw ->
             val parsed = parseGedcomDate(raw)
             updated = updated.copy(birthDate = raw, birthYear = parsed.year ?: updated.birthYear, birthMonth = parsed.month ?: updated.birthMonth, birthDay = parsed.day ?: updated.birthDay)
@@ -968,6 +1071,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
             updated = updated.copy(deathDate = raw, deathYear = parsed.year ?: updated.deathYear, deathMonth = parsed.month ?: updated.deathMonth, deathDay = parsed.day ?: updated.deathDay)
         }
         changes.optString("deathPlace").takeIf { it.isNotBlank() }?.let { updated = updated.copy(deathPlace = it) }
+        changes.optString("burialDate").takeIf { it.isNotBlank() }?.let { updated = updated.copy(burialDate = it) }
+        changes.optString("burialPlace").takeIf { it.isNotBlank() }?.let { updated = updated.copy(burialPlace = it) }
         if (proposal.capturedImagePath.isNotBlank()) {
             val fileName = extractFileName(proposal.capturedImagePath)
             addMedia(
@@ -988,9 +1093,32 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }
         if (updated != person) updatePerson(updated)
 
-        val noteText = changes.optString("note").takeIf { it.isNotBlank() }
-            ?: "${proposal.headline}\nSource: ${proposal.sourceName}${if (proposal.sourceUrl.isNotBlank()) " (${proposal.sourceUrl})" else ""}\n${proposal.reasoning}"
-        addNote(person.id, noteText)
+        val cleanedNote = changes.optString("cleanedNote").takeIf { it.isNotBlank() }
+        if (cleanedNote != null) {
+            val firstNoteId = db.rawQuery("SELECT id FROM notes WHERE owner_id = ? ORDER BY id ASC LIMIT 1", arrayOf(person.id)).use { c ->
+                if (c.moveToFirst()) c.getLong(0) else null
+            }
+            if (firstNoteId != null) {
+                db.update(
+                    "notes",
+                    ContentValues().apply { put("text", cleanedNote.trim()) },
+                    "id = ?",
+                    arrayOf(firstNoteId.toString()),
+                )
+                refreshFtsRow(person.id)
+            } else {
+                addNote(person.id, cleanedNote)
+            }
+        }
+
+        val explicitNote = changes.optString("note").takeIf { it.isNotBlank() }
+        val isPureTypoCleanup = proposal.sourceName == "Local Typo Audit" || (cleanedNote != null && proposal.sourceUrl.isBlank())
+        if (explicitNote != null) {
+            addNote(person.id, explicitNote)
+        } else if (!isPureTypoCleanup) {
+            val citation = "${proposal.headline}\nSource: ${proposal.sourceName}${if (proposal.sourceUrl.isNotBlank()) " (${proposal.sourceUrl})" else ""}\n${proposal.reasoning}"
+            addNote(person.id, citation)
+        }
 
         val marrDate = changes.optString("marriageDate").takeIf { it.isNotBlank() }
         val marrPlace = changes.optString("marriagePlace").takeIf { it.isNotBlank() }

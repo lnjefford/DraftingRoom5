@@ -172,11 +172,40 @@ class GenealogyCodecAndGraphTest {
         assertEquals("Deane Jefford", wt[0].title)
         assertEquals("1918-06-14", wt[0].birthDate)
 
-        val geminiJson = """{"candidates":[{"content":{"parts":[{"text":"{\"proposals\":[{\"headline\":\"Confirm 1942 marriage\",\"reasoning\":\"Matches county records.\",\"confidence\":94,\"sourceName\":\"Library of Congress\",\"sourceUrl\":\"https://www.loc.gov/item/123\",\"marriageDate\":\"27 JUN 1942\"}]}"}]}}]}"""
+        val geminiJson = """{"candidates":[{"content":{"parts":[{"text":"{\"proposals\":[{\"headline\":\"Confirm 1942 marriage\",\"reasoning\":\"Matches county records.\",\"confidence\":94,\"sourceName\":\"Library of Congress\",\"sourceUrl\":\"https://www.loc.gov/item/123\",\"marriageDate\":\"27 JUN 1942\",\"givenName\":\"Richard Deane\",\"cleanedNote\":\"Born in Hancock County, Indiana.\"}]}"}]}}]}"""
         val parsed = GenealogyAiResearchEngine.parseGeminiValidationResponse(geminiJson)
         assertEquals(1, parsed.size)
         assertEquals(94, parsed[0].confidence)
         assertEquals("27 JUN 1942", parsed[0].proposedChanges.getString("marriageDate"))
+        assertEquals("Richard Deane", parsed[0].proposedChanges.getString("givenName"))
+        assertEquals("Born in Hancock County, Indiana.", parsed[0].proposedChanges.getString("cleanedNote"))
+    }
+
+    @Test fun detectsAndCleansCommonGenealogyTypos() {
+        assertEquals("Greenfield, Indiana", GenealogyGraph.cleanPlaceText("Greenfield ,Indina,"))
+        assertEquals("Park Cemetery, Illinois", GenealogyGraph.cleanPlaceText("Park  Cemetary,  Illnois"))
+        assertEquals("14 JUL 2010", GenealogyGraph.cleanDateText("14 JUL 2010l"))
+        assertEquals("12 FEB 1918", GenealogyGraph.cleanDateText("12 FEBUARY 1918"))
+        assertEquals("Jefford", GenealogyGraph.cleanNameCase("JEFFORD"))
+        assertEquals("McDonald", GenealogyGraph.cleanNameCase("McDonald"))
+
+        val typoPerson = GenealogyPerson(
+            id = "@I99@",
+            fullName = "RICHARD JEFFORD",
+            givenName = "RICHARD",
+            surname = "JEFFORD",
+            birthDate = "10 FEBUARY 1920",
+            birthPlace = "Greenfield , Indina",
+            deathDate = "July 2010l",
+            burialPlace = "Oak  Cemetary,Illnois",
+        )
+        val fixes = GenealogyGraph.auditPersonTypos(typoPerson)
+        assertEquals("Richard", fixes["givenName"]?.second)
+        assertEquals("Jefford", fixes["surname"]?.second)
+        assertEquals("10 FEB 1920", fixes["birthDate"]?.second)
+        assertEquals("Greenfield, Indiana", fixes["birthPlace"]?.second)
+        assertEquals("July 2010", fixes["deathDate"]?.second)
+        assertEquals("Oak Cemetery, Illinois", fixes["burialPlace"]?.second)
     }
 
     @Test fun encodesAndDecodesGenealogyRoutes() {
