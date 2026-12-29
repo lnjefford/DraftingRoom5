@@ -434,8 +434,11 @@ internal fun GenealogyWorkspaceScreen(
                     // 4-Tab Bar
                     if (searchQuery.isBlank()) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 8.dp, end = 8.dp, top = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Bottom,
                         ) {
                             GenealogyTab.entries.forEach { tab ->
                                 val active = tab == selectedTab
@@ -443,11 +446,12 @@ internal fun GenealogyWorkspaceScreen(
                                     modifier = Modifier
                                         .weight(1f)
                                         .clickable { selectedTab = tab }
-                                        .padding(vertical = 8.dp),
+                                        .padding(top = 8.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
                                     Row(
+                                        modifier = Modifier.height(22.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
@@ -462,14 +466,17 @@ internal fun GenealogyWorkspaceScreen(
                                         if (tab == GenealogyTab.REVIEW && stats.pendingProposalCount > 0) {
                                             Box(
                                                 modifier = Modifier
+                                                    .height(17.dp)
                                                     .clip(RoundedCornerShape(999.dp))
                                                     .background(GenGold)
-                                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                    .padding(horizontal = 5.dp),
+                                                contentAlignment = Alignment.Center,
                                             ) {
                                                 Text(
                                                     text = stats.pendingProposalCount.coerceAtMost(99).toString(),
                                                     color = GenBackground,
                                                     fontSize = 10.sp,
+                                                    lineHeight = 11.sp,
                                                     fontWeight = FontWeight.Bold,
                                                 )
                                             }
