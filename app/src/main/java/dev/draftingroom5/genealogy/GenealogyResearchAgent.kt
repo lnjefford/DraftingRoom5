@@ -79,6 +79,12 @@ internal object GenealogyAiResearchEngine {
     @Volatile
     private var cachedWorkingModel: String? = null
 
+    @Volatile
+    private var cachedKeyHash: Int = 0
+
+    @Volatile
+    private var searchGroundingSupported: Boolean? = null
+
     suspend fun researchPerson(
         context: Context,
         db: GenealogyDatabase,
@@ -525,25 +531,40 @@ internal object GenealogyAiResearchEngine {
         prompt: String,
         allowSearchGrounding: Boolean = true,
     ): String {
+        val keyHash = apiKey.hashCode()
+        if (cachedKeyHash != keyHash) {
+            cachedKeyHash = keyHash
+            cachedWorkingModel = null
+            searchGroundingSupported = null
+        }
+
         val candidates = (listOfNotNull(cachedWorkingModel) + PREFERRED_MODELS).distinct()
         var lastError: Throwable? = null
 
         fun tryModel(modelId: String): String? {
+            val useGrounding = allowSearchGrounding && (searchGroundingSupported != false)
             return try {
-                callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = allowSearchGrounding)
-                    .also { cachedWorkingModel = modelId }
+                callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = useGrounding).also {
+                    cachedWorkingModel = modelId
+                    if (useGrounding) searchGroundingSupported = true
+                }
             } catch (e: GeminiHttpException) {
                 lastError = e
-                when (e.code) {
-                    404 -> null // Model unavailable for this key; move on to next model
-                    400 -> {
-                        if (!allowSearchGrounding) throw e
-                        // Retry same model without google_search grounding tool
-                        runCatching {
-                            callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = false)
-                                .also { cachedWorkingModel = modelId }
-                        }.onFailure { lastError = it }.getOrNull()
+                when {
+                    e.code == 404 -> null // Model unavailable for this key; try next model
+                    useGrounding && (e.code == 429 || e.code == 400 || e.code == 403) -> {
+                        // Free-tier Gemini 3.x keys return 429 on google_search grounding while ungrounded works cleanly.
+                        try {
+                            callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = false).also {
+                                cachedWorkingModel = modelId
+                                searchGroundingSupported = false
+                            }
+                        } catch (ungroundedErr: GeminiHttpException) {
+                            lastError = ungroundedErr
+                            if (ungroundedErr.code == 429 || ungroundedErr.code == 404) null else throw ungroundedErr
+                        }
                     }
+                    e.code == 429 -> null // Quota/rate limit on this model; try next model bucket (e.g. Flash-Lite)
                     else -> throw e
                 }
             }
@@ -553,7 +574,7 @@ internal object GenealogyAiResearchEngine {
             tryModel(modelId)?.let { return it }
         }
 
-        // All hardcoded models returned 404 — dynamically discover an available Flash model for this key
+        // All preferred models unavailable — dynamically discover an available Flash model for this key
         val discovered = runCatching { discoverAvailableModel(apiKey) }.getOrNull()
         if (discovered != null && discovered !in candidates) {
             tryModel(discovered)?.let { return it }
