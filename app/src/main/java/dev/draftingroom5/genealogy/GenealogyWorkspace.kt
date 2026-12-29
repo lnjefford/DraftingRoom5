@@ -28,7 +28,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -159,7 +163,11 @@ internal fun GenealogyWorkspaceScreen(
     var importProgressText by remember { mutableStateOf<String?>(null) }
     var agentBusy by remember { mutableStateOf(false) }
     var investigatingProposalId by remember { mutableStateOf<String?>(null) }
+    var aiAnswer by remember { mutableStateOf<TreeQuestionAnswer?>(null) }
+    var aiAnsweredQuery by remember { mutableStateOf("") }
+    var aiAnswerBusy by remember { mutableStateOf(false) }
     var bannerMessage by remember { mutableStateOf<String?>(null) }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -290,10 +298,32 @@ internal fun GenealogyWorkspaceScreen(
         }
     }
 
+    val askTreeAi: () -> Unit = {
+        val q = searchQuery.trim()
+        if (q.isNotBlank() && !aiAnswerBusy) {
+            keyboardController?.hide()
+            aiAnswerBusy = true
+            aiAnsweredQuery = q
+            aiAnswer = null
+            scope.launch {
+                val res = GenealogyAiResearchEngine.askTreeQuestion(context, db, q)
+                if (searchQuery.trim() == q) {
+                    aiAnswer = res
+                }
+                aiAnswerBusy = false
+            }
+        }
+    }
+
     LaunchedEffect(searchQuery, reloadKey) {
         if (searchQuery.isBlank()) {
             searchResults = emptyList()
+            aiAnswer = null
+            aiAnsweredQuery = ""
         } else {
+            if (searchQuery.trim() != aiAnsweredQuery) {
+                aiAnswer = null
+            }
             delay(150)
             searchResults = withContext(Dispatchers.IO) { db.searchPeople(searchQuery, limit = 40) }
         }
@@ -323,7 +353,7 @@ internal fun GenealogyWorkspaceScreen(
                     title = {
                         when {
                             settingsOpen -> Text("Genealogy settings")
-                            searchQuery.isNotBlank() -> Text("Search results", color = GenIvory)
+                            searchQuery.isNotBlank() -> Text("Search & Ask AI", color = GenIvory)
                             else -> BrandTitle("Genealogy", onLogoClick = openDrawer, activeWorkspace = AppWorkspace.GENEALOGY)
                         }
                     },
@@ -390,7 +420,7 @@ internal fun GenealogyWorkspaceScreen(
                 )
             } else {
                 Column(Modifier.fillMaxSize().padding(padding)) {
-                    // Instant Search Bar
+                    // Instant Search & Ask AI Bar
                     if (stats.personCount > 0 || searchQuery.isNotBlank()) {
                         TextField(
                             value = searchQuery,
@@ -398,9 +428,9 @@ internal fun GenealogyWorkspaceScreen(
                             placeholder = {
                                 Text(
                                     if (stats.personCount > 0) {
-                                        "Search %,d people, places, notes…".format(Locale.US, stats.personCount)
+                                        "Search %,d people or ask AI…".format(Locale.US, stats.personCount)
                                     } else {
-                                        "Search people, places, notes…"
+                                        "Search people or ask AI…"
                                     },
                                     color = GenMuted,
                                     maxLines = 1,
@@ -410,12 +440,23 @@ internal fun GenealogyWorkspaceScreen(
                             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = GenMuted) },
                             trailingIcon = {
                                 if (searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { searchQuery = "" }) {
-                                        Icon(Icons.Default.Clear, contentDescription = "Clear search", tint = GenMuted)
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(onClick = askTreeAi, enabled = !aiAnswerBusy) {
+                                            if (aiAnswerBusy) {
+                                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = GenGold)
+                                            } else {
+                                                Icon(Icons.Default.AutoAwesome, contentDescription = "Ask AI about your tree", tint = GenGold)
+                                            }
+                                        }
+                                        IconButton(onClick = { searchQuery = "" }) {
+                                            Icon(Icons.Default.Clear, contentDescription = "Clear search", tint = GenMuted)
+                                        }
                                     }
                                 }
                             },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { askTreeAi() }),
                             shape = RoundedCornerShape(999.dp),
                             colors = TextFieldDefaults.colors(
                                 focusedContainerColor = GenSurface,
@@ -524,8 +565,12 @@ internal fun GenealogyWorkspaceScreen(
                     // Body
                     if (searchQuery.isNotBlank()) {
                         SearchResultsList(
+                            query = searchQuery,
                             results = searchResults,
                             photosFolderUri = stats.photosFolderUri,
+                            aiAnswer = aiAnswer,
+                            aiAnswerBusy = aiAnswerBusy,
+                            onAskAi = askTreeAi,
                             onOpenPerson = onOpenPerson,
                         )
                     } else if (!statsLoaded && !importBusy) {
@@ -674,21 +719,151 @@ private fun EmptyGenealogyOnboarding(onImport: () -> Unit, onOpenSettings: () ->
 
 @Composable
 private fun SearchResultsList(
+    query: String,
     results: List<GenealogyPerson>,
     photosFolderUri: String?,
+    aiAnswer: TreeQuestionAnswer?,
+    aiAnswerBusy: Boolean,
+    onAskAi: () -> Unit,
     onOpenPerson: (String) -> Unit,
 ) {
+    val looksLikeQuestion = remember(query) { GenealogyGraph.looksLikeTreeQuestion(query) }
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        // AI Question / Answer Card
+        val cardShape = RoundedCornerShape(16.dp)
+        when {
+            aiAnswerBusy -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(GenSurfaceRaised)
+                        .border(1.dp, GenGold.copy(alpha = 0.65f), cardShape)
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = GenGold)
+                    Column(Modifier.weight(1f)) {
+                        Text("AI TREE ANALYSIS", color = GenGold, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                        Text("Analyzing direct ancestors, pedigree origins, and tree notes…", color = GenMuted, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            aiAnswer != null -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(GenSurfaceRaised)
+                        .border(1.2.dp, (if (aiAnswer.error != null) GenCoral else GenGold).copy(alpha = 0.65f), cardShape)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(
+                            Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = if (aiAnswer.error != null) GenCoral else GenGold,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = if (aiAnswer.error != null) "AI QUESTION ERROR" else "AI TREE ANSWER",
+                            color = if (aiAnswer.error != null) GenCoral else GenGold,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.1.sp,
+                        )
+                    }
+                    Text(
+                        text = aiAnswer.error ?: aiAnswer.answer,
+                        color = GenIvory,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (aiAnswer.mentionedPeople.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("MENTIONED IN TREE", color = GenMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.9.sp)
+                            aiAnswer.mentionedPeople.forEach { mentioned ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(GenSurface)
+                                        .border(1.dp, GenBorder.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                                        .clickable { onOpenPerson(mentioned.id) }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(mentioned.name, color = GenIvory, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (mentioned.detail.isNotBlank()) {
+                                            Text(mentioned.detail, color = GenMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    Icon(Icons.Default.ChevronRight, contentDescription = "Open profile", tint = GenGold, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            query.trim().length >= 3 -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(if (looksLikeQuestion) GenSurfaceRaised else GenSurface)
+                        .border(1.dp, if (looksLikeQuestion) GenGold.copy(alpha = 0.7f) else GenBorder.copy(alpha = 0.8f), cardShape)
+                        .clickable(onClick = onAskAi)
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Ask AI about your tree",
+                            color = GenGold,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "\"${query.trim()}\"",
+                            color = GenIvory,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(GenGold)
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                    ) {
+                        Text("Ask", color = GenBackground, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         if (results.isEmpty()) {
-            Text("No matching people found.", color = GenMuted, style = MaterialTheme.typography.bodyMedium)
+            if (aiAnswer == null && !aiAnswerBusy) {
+                Text(
+                    text = if (looksLikeQuestion) "Tap \"Ask AI about your tree\" above or press Search to answer your question." else "No matching people found.",
+                    color = GenMuted,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
         } else {
-            Text("${results.size} matches", color = GenMuted, style = MaterialTheme.typography.labelSmall)
+            Text("${results.size} people matches", color = GenMuted, style = MaterialTheme.typography.labelSmall)
             results.forEach { person ->
                 Row(
                     modifier = Modifier

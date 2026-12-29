@@ -228,6 +228,43 @@ class GenealogyCodecAndGraphTest {
         assertEquals("Oak Cemetery, Illinois", fixes["burialPlace"]?.second)
     }
 
+    @Test fun computesPedigreeOriginsAndParsesTreeQuestionAnswers() {
+        assertEquals("United States", GenealogyGraph.normalizeOriginCountry("London, Ohio, USA"))
+        assertEquals("England", GenealogyGraph.normalizeOriginCountry("Lancashire, England"))
+        assertEquals("Ireland", GenealogyGraph.normalizeOriginCountry("County Cork, Ireland"))
+        assertEquals("Germany", GenealogyGraph.normalizeOriginCountry("Bavaria, Prussia"))
+        assertEquals("Native American / Indigenous", GenealogyGraph.normalizeOriginCountry("Cherokee Nation, Indian Territory"))
+
+        val people = mapOf(
+            "me" to GenealogyPerson("me", "Alex", "Alex", "Smith", birthPlace = "Indiana, USA"),
+            "dad" to GenealogyPerson("dad", "Bob", "Bob", "Smith", birthPlace = "Ohio, USA"),
+            "mom" to GenealogyPerson("mom", "Sue", "Sue", "Jones", birthPlace = "Bavaria, Germany"),
+            "pgf" to GenealogyPerson("pgf", "Tom", "Tom", "Smith", birthPlace = "County Cork, Ireland"),
+            "pgm" to GenealogyPerson("pgm", "Ann", "Ann", "Smith", birthPlace = "Yorkshire, England"),
+        )
+        val parents = mapOf(
+            "me" to listOf("dad" to "FATHER", "mom" to "MOTHER"),
+            "dad" to listOf("pgf" to "FATHER", "pgm" to "MOTHER"),
+        )
+        val origins = GenealogyGraph.computePedigreeOrigins("me", people::get, { parents[it].orEmpty() })
+        val byOrigin = origins.originPercentages.toMap()
+        assertEquals(50.0, byOrigin["Germany"] ?: 0.0, 0.01)
+        assertEquals(25.0, byOrigin["Ireland"] ?: 0.0, 0.01)
+        assertEquals(25.0, byOrigin["England"] ?: 0.0, 0.01)
+
+        val keywords = GenealogyGraph.expandQuestionKeywords("which of my ascestors are native American's")
+        assertTrue(keywords.contains("cherokee"))
+        assertTrue(GenealogyGraph.looksLikeTreeQuestion("what percent nationality am I"))
+        assertTrue(!GenealogyGraph.looksLikeTreeQuestion("Jefford"))
+
+        val qaJson = """{"candidates":[{"content":{"parts":[{"text":"{\"answer\":\"Your direct pedigree is 50% German, 25% Irish, and 25% English.\",\"mentionedPeople\":[{\"id\":\"@I2@\",\"name\":\"Sue Jones\",\"detail\":\"Mother · Bavaria, Germany\"}]}"}]}}]}"""
+        val qa = GenealogyAiResearchEngine.parseTreeQuestionResponse(qaJson)
+        assertNotNull(qa)
+        assertTrue(qa!!.answer.contains("50% German"))
+        assertEquals(1, qa.mentionedPeople.size)
+        assertEquals("@I2@", qa.mentionedPeople[0].id)
+    }
+
     @Test fun encodesAndDecodesGenealogyRoutes() {
         assertEquals(AppWorkspace.GENEALOGY, AppRoute.Genealogy.workspace)
         assertEquals(AppRoute.Genealogy, decodeAppRoute(encodeAppRoute(AppRoute.Genealogy)))

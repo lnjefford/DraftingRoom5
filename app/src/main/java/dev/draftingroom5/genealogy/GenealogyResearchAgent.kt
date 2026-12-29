@@ -49,6 +49,18 @@ internal data class DuplicateAiVerdict(
     val sourceUrl: String,
 )
 
+internal data class TreeMentionedPerson(
+    val id: String,
+    val name: String,
+    val detail: String,
+)
+
+internal data class TreeQuestionAnswer(
+    val answer: String,
+    val mentionedPeople: List<TreeMentionedPerson> = emptyList(),
+    val error: String? = null,
+)
+
 /**
  * Gemini-powered genealogy research & validation engine.
  * Combines open public archives with Gemini 2.5 Flash + live Google Search grounding to
@@ -508,18 +520,24 @@ internal object GenealogyAiResearchEngine {
         return pickBestGeminiModel(json)
     }
 
-    private fun callGeminiWithFallback(apiKey: String, prompt: String): String {
+    private fun callGeminiWithFallback(
+        apiKey: String,
+        prompt: String,
+        allowSearchGrounding: Boolean = true,
+    ): String {
         val candidates = (listOfNotNull(cachedWorkingModel) + PREFERRED_MODELS).distinct()
         var lastError: Throwable? = null
 
         fun tryModel(modelId: String): String? {
             return try {
-                callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = true).also { cachedWorkingModel = modelId }
+                callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = allowSearchGrounding)
+                    .also { cachedWorkingModel = modelId }
             } catch (e: GeminiHttpException) {
                 lastError = e
                 when (e.code) {
                     404 -> null // Model unavailable for this key; move on to next model
                     400 -> {
+                        if (!allowSearchGrounding) throw e
                         // Retry same model without google_search grounding tool
                         runCatching {
                             callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = false)
@@ -543,13 +561,144 @@ internal object GenealogyAiResearchEngine {
         throw (lastError ?: IllegalStateException("No compatible Gemini model found for this API key."))
     }
 
+    /** Answers a natural-language question about the user's family tree using exact pedigree math, direct-ancestor notes, and FTS4 matches. */
+    suspend fun askTreeQuestion(
+        context: Context,
+        db: GenealogyDatabase,
+        question: String,
+    ): TreeQuestionAnswer = withContext(Dispatchers.IO) {
+        val trimmed = question.trim()
+        if (trimmed.isBlank()) return@withContext TreeQuestionAnswer("", error = "Enter a question about your family tree.")
+        val ctx = db.gatherQuestionContext(trimmed)
+        if (ctx.totalPeople == 0) {
+            return@withContext TreeQuestionAnswer("", error = "Import a family tree first to ask questions.")
+        }
+
+        val apiKey = GenealogyAiKeyStore(context).load()
+        if (apiKey == null) {
+            return@withContext buildOfflineTreeAnswer(trimmed, ctx)
+        }
+
+        val prompt = buildTreeQuestionPrompt(trimmed, ctx)
+        runCatching {
+            val raw = callGeminiWithFallback(apiKey, prompt, allowSearchGrounding = false)
+            parseTreeQuestionResponse(raw)
+                ?: TreeQuestionAnswer("", error = "Could not parse AI answer — try rephrasing your question.")
+        }.getOrElse { err ->
+            TreeQuestionAnswer("", error = err.message ?: "AI request failed.")
+        }
+    }
+
+    internal fun buildTreeQuestionPrompt(
+        question: String,
+        ctx: GenealogyDatabase.TreeQuestionContext,
+    ): String {
+        val sb = StringBuilder()
+        sb.appendLine("You are a concise, accurate genealogy analyst answering a user's question about THEIR OWN family tree.")
+        sb.appendLine("Rules:")
+        sb.appendLine("1) Use ONLY the verified tree data below. Never invent ancestors, tribes, nationalities, or records.")
+        sb.appendLine("2) Clearly distinguish DIRECT ANCESTORS (bloodline of Home person) from EXTENDED TREE relatives (in-laws, cousins, collateral lines).")
+        sb.appendLine("3) For nationality/heritage percentage questions, report the exact pedigree-weight breakdown below, mention the % of branches still US-only or unknown, and cite key earliest immigrant ancestors.")
+        sb.appendLine("4) Keep the answer short, clear, and easy to scan (short paragraphs or crisp bullet points).")
+        sb.appendLine()
+        sb.appendLine("USER QUESTION: $question")
+        sb.appendLine()
+        sb.appendLine("TREE SUMMARY:")
+        sb.appendLine("- Total people: ${ctx.totalPeople} | Families: ${ctx.totalFamilies}")
+        ctx.homePerson?.let { h ->
+            sb.appendLine("- Home person (\"me\" / \"I\"): ${h.id} · ${h.fullName} (${h.lifespanLabel}, ${h.birthPlace.ifBlank { "place unknown" }})")
+        } ?: sb.appendLine("- Home person: not set")
+
+        ctx.origins?.let { o ->
+            sb.appendLine()
+            sb.appendLine("COMPUTED DIRECT-PEDIGREE ORIGIN BREAKDOWN (up to 10 generations, ${o.directAncestorCount} unique direct ancestors, deepest gen ${o.maxGenerationFound}):")
+            o.originPercentages.forEach { (country, pct) ->
+                sb.appendLine("- $country: ${"%.1f".format(java.util.Locale.US, pct)}%")
+            }
+            if (o.sampleImmigrants.isNotEmpty()) {
+                sb.appendLine("Earliest recorded non-US direct ancestors:")
+                o.sampleImmigrants.take(16).forEach { sb.appendLine("  * $it") }
+            }
+        }
+
+        if (ctx.directMatches.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("DIRECT ANCESTOR MATCHES FOR KEYWORDS (${ctx.keywords.joinToString(", ")}):")
+            ctx.directMatches.take(25).forEach { m ->
+                sb.appendLine("- ${m.id} | ${m.fullName} (${m.lifespan}) | ${m.relationLabel.orEmpty()} | Places: ${m.places.ifBlank { "none" }} | Match: ${m.snippet}")
+            }
+        }
+
+        if (ctx.extendedMatches.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("EXTENDED TREE MATCHES (NOT direct ancestors):")
+            ctx.extendedMatches.take(15).forEach { m ->
+                sb.appendLine("- ${m.id} | ${m.fullName} (${m.lifespan}) | Places: ${m.places.ifBlank { "none" }} | Match: ${m.snippet}")
+            }
+        }
+
+        if (ctx.closeAncestors.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("CLOSE DIRECT LINEAGE (Gens 1-4):")
+            ctx.closeAncestors.take(20).forEach { sb.appendLine("- $it") }
+        }
+
+        sb.appendLine()
+        sb.appendLine("Return ONLY valid JSON: {\"answer\": \"concise, scannable plain-text answer (newlines & '-' bullets OK, no markdown tables)\", \"mentionedPeople\": [{\"id\": \"@I123@\", \"name\": \"Full Name\", \"detail\": \"short role or fact, e.g. Maternal 4th Great-Grandmother\"}]}.")
+        sb.appendLine("Include up to 8 relevant people in mentionedPeople using their exact @I...@ IDs from the data above.")
+        return sb.toString()
+    }
+
+    internal fun parseTreeQuestionResponse(responseText: String): TreeQuestionAnswer? {
+        val root = runCatching { JSONObject(responseText) }.getOrNull() ?: return null
+        val parsed = extractCandidateJsonObject(root) ?: return null
+        val answer = parsed.optString("answer").trim().takeIf { it.isNotBlank() } ?: return null
+        val arr = parsed.optJSONArray("mentionedPeople")
+        val people = if (arr != null) {
+            (0 until arr.length()).mapNotNull { i ->
+                val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = obj.optString("id").trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val name = obj.optString("name").trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                TreeMentionedPerson(id = id, name = name, detail = obj.optString("detail").trim())
+            }.take(8)
+        } else emptyList()
+        return TreeQuestionAnswer(answer = answer, mentionedPeople = people)
+    }
+
+    private fun buildOfflineTreeAnswer(
+        question: String,
+        ctx: GenealogyDatabase.TreeQuestionContext,
+    ): TreeQuestionAnswer {
+        val sb = StringBuilder()
+        val lower = question.lowercase()
+        val asksHeritage = listOf("percent", "nationality", "heritage", "ethnicity", "origin", "where", "from").any { lower.contains(it) }
+        if (asksHeritage && ctx.origins != null) {
+            sb.appendLine("Pedigree origin breakdown (${ctx.origins.directAncestorCount} direct ancestors, up to 10 generations):")
+            ctx.origins.originPercentages.take(8).forEach { (country, pct) ->
+                sb.appendLine("- $country: ${"%.1f".format(java.util.Locale.US, pct)}%")
+            }
+        } else if (ctx.directMatches.isNotEmpty() || ctx.extendedMatches.isNotEmpty()) {
+            sb.appendLine("Found ${ctx.directMatches.size} direct ancestor match(es) and ${ctx.extendedMatches.size} extended tree match(es).")
+            ctx.directMatches.take(5).forEach { m ->
+                sb.appendLine("- ${m.fullName} (${m.relationLabel ?: "Direct ancestor"}): ${m.snippet}")
+            }
+        } else {
+            sb.appendLine("No matching notes or places found in your tree for \"${ctx.keywords.joinToString(", ")}\".")
+        }
+        sb.append("\nAdd your Gemini API key in Genealogy → Settings for full AI answers.")
+        val people = (ctx.directMatches + ctx.extendedMatches).take(6).map {
+            TreeMentionedPerson(it.id, it.fullName, it.relationLabel ?: it.lifespan)
+        }
+        return TreeQuestionAnswer(answer = sb.toString().trim(), mentionedPeople = people)
+    }
+
     private fun evaluateWithGemini(apiKey: String, prompt: String): List<AiValidationProposal> {
-        val responseText = callGeminiWithFallback(apiKey, prompt)
+        val responseText = callGeminiWithFallback(apiKey, prompt, allowSearchGrounding = true)
         return parseGeminiValidationResponse(responseText)
     }
 
     private fun evaluateDuplicateWithGemini(apiKey: String, prompt: String): DuplicateAiVerdict? {
-        val responseText = callGeminiWithFallback(apiKey, prompt)
+        val responseText = callGeminiWithFallback(apiKey, prompt, allowSearchGrounding = true)
         return parseGeminiDuplicateResponse(responseText)
     }
 

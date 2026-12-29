@@ -467,4 +467,220 @@ internal object GenealogyGraph {
         }
         return fixes
     }
+
+    internal data class PedigreeOriginSummary(
+        val originPercentages: List<Pair<String, Double>>,
+        val knownNonUsCoveragePct: Double,
+        val directAncestorCount: Int,
+        val maxGenerationFound: Int,
+        val sampleImmigrants: List<String>,
+    )
+
+    private val US_STATE_NAMES = setOf(
+        "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
+        "delaware", "florida", "georgia", "hawaii", "idaho", "illinois", "indiana", "iowa",
+        "kansas", "kentucky", "louisiana", "maine", "maryland", "massachusetts", "michigan",
+        "minnesota", "mississippi", "missouri", "montana", "nebraska", "nevada", "new hampshire",
+        "new jersey", "new mexico", "new york", "north carolina", "north dakota", "ohio",
+        "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina", "south dakota",
+        "tennessee", "texas", "utah", "vermont", "virginia", "washington", "west virginia",
+        "wisconsin", "wyoming", "district of columbia", "united states", "usa", "u.s.a.",
+        "united states of america", "indina", "illnois", "pennsylvannia", "califonia",
+    )
+
+    private val US_STATE_ABBREVS = setOf(
+        "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id", "il", "in", "ia",
+        "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms", "mo", "mt", "ne", "nv", "nh", "nj",
+        "nm", "ny", "nc", "nd", "oh", "ok", "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt",
+        "va", "wa", "wv", "wi", "wy", "dc", "us", "usa",
+    )
+
+    private val INDIGENOUS_PLACE_TOKENS = listOf(
+        "indian territory", "cherokee", "shawnee", "miami nation", "choctaw", "chickasaw",
+        "creek nation", "seminole", "iroquois", "mohawk", "sioux", "navajo", "apache",
+        "potawatomi", "powhatan", "lenape", "chippewa", "ojibwe", "reservation", "native american",
+    )
+
+    private val COUNTRY_MATCHERS: List<Pair<List<String>, String>> = listOf(
+        listOf("england", "yorkshire", "lancashire", "kent, eng", "devon", "cornwall", "somerset", "suffolk", "norfolk", "essex", "sussex", "surrey", "london", "cheshire", "derbyshire", "gloucestershire", "hampshire", "lincolnshire", "warwickshire", "wiltshire", "dorset", "leicestershire", "nottinghamshire", "shropshire", "staffordshire", "worcestershire", "berkshire", "buckinghamshire", "cambridgeshire", "cumberland", "durham", "herefordshire", "hertfordshire", "northamptonshire", "northumberland", "oxfordshire", "westmorland", "bedfordshire") to "England",
+        listOf("scotland", "aberdeen", "edinburgh", "glasgow", "ayrshire", "lanarkshire", "perthshire", "fife", "argyll", "inverness", "midlothian", "renfrewshire", "stirlingshire") to "Scotland",
+        listOf("ireland", "eire", "ulster", "antrim", "armagh", "cork", "donegal", "down, ire", "dublin", "galway", "kerry", "londonderry", "mayo", "tyrone", "tipperary", "waterford") to "Ireland",
+        listOf("wales", "glamorgan", "monmouthshire", "carmarthen", "pembroke", "cardiff", "caernarvon", "denbigh") to "Wales",
+        listOf("germany", "deutschland", "prussia", "preussen", "bavaria", "bayern", "baden", "wurttemberg", "württemberg", "hesse", "hessen", "palatinate", "pfalz", "saxony", "sachsen", "hanover", "hannover", "westphalia", "rhineland", "alsace-lorraine", "brandenburg", "mecklenburg", "pomerania", "silesia", "thuringia", "holstein", "schleswig") to "Germany",
+        listOf("france", "normandy", "normandie", "brittany", "alsace", "lorraine", "picardy", "aquitaine", "paris", "burgundy", "champagne", "poitou") to "France",
+        listOf("switzerland", "schweiz", "suisse", "bern", "zurich", "zürich", "basel", "aargau", "geneva") to "Switzerland",
+        listOf("netherlands", "holland", "dutch", "utrecht", "gelderland", "friesland", "zeeland", "amsterdam") to "Netherlands",
+        listOf("belgium", "flanders", "wallonia", "brabant", "antwerp") to "Belgium",
+        listOf("norway", "norge", "oslo", "bergen", "akershus", "oppland", "hedmark", "rogaland", "telemark") to "Norway",
+        listOf("sweden", "sverige", "stockholm", "gothenburg", "skane", "smaland", "varmland", "ostergotland") to "Sweden",
+        listOf("denmark", "danmark", "copenhagen", "jutland", "zealand") to "Denmark",
+        listOf("italy", "italia", "sicily", "sicilia", "napoli", "naples", "calabria", "campania", "lombardy", "piedmont", "veneto", "tuscany") to "Italy",
+        listOf("poland", "polska", "galicia", "krakow", "warsaw", "poznan") to "Poland",
+        listOf("austria", "österreich", "vienna", "tyrol", "bohemia", "moravia", "czech", "czechoslovakia", "slovakia", "hungary") to "Austria / Central Europe",
+        listOf("spain", "españa", "castile", "andalusia", "catalonia", "portugal", "azores") to "Spain / Portugal",
+        listOf("russia", "ukraine", "belarus", "lithuania", "latvia", "estonia", "finland") to "Eastern Europe / Nordic",
+        listOf("mexico", "méxico", "jalisco", "chihuahua", "sonora", "nuevo leon", "puerto rico", "cuba") to "Mexico / Latin America",
+        listOf("canada", "ontario", "quebec", "québec", "nova scotia", "new brunswick", "acadia", "acadie", "manitoba", "alberta", "british columbia", "saskatchewan", "newfoundland", "prince edward island") to "Canada",
+        listOf("united kingdom", "great britain", "britain", "uk") to "United Kingdom",
+    )
+
+    internal fun normalizeOriginCountry(place: String): String? {
+        val raw = place.trim()
+        if (raw.isBlank()) return null
+        val lower = raw.lowercase()
+        if (INDIGENOUS_PLACE_TOKENS.any { lower.contains(it) }) {
+            return "Native American / Indigenous"
+        }
+        val segments = lower.split(',', ';').map { it.trim().trimEnd('.') }.filter { it.isNotEmpty() }
+        // Check trailing segments first so "London, Ohio, USA" resolves to United States, not England
+        val last = segments.lastOrNull().orEmpty()
+        val secondLast = segments.getOrNull(segments.size - 2).orEmpty()
+        if (last in US_STATE_NAMES || last in US_STATE_ABBREVS ||
+            (last == "british colonial america" || last == "colonial america" || secondLast in US_STATE_NAMES)
+        ) {
+            return "United States"
+        }
+        for ((tokens, country) in COUNTRY_MATCHERS) {
+            if (tokens.any { tok -> segments.any { seg -> seg == tok || seg.contains(tok) } }) {
+                return country
+            }
+        }
+        if (segments.any { it in US_STATE_NAMES }) return "United States"
+        return null
+    }
+
+    /**
+     * Walks direct ancestors of [homeId] up to [maxGenerations] and computes genetic branch weights
+     * (`1 / 2^gen`) to the earliest non-US ancestral origin along each line.
+     */
+    internal fun computePedigreeOrigins(
+        homeId: String,
+        getPerson: (String) -> GenealogyPerson?,
+        getParents: (String) -> List<Pair<String, String>>,
+        maxGenerations: Int = 10,
+    ): PedigreeOriginSummary {
+        val weights = LinkedHashMap<String, Double>()
+        val uniqueAncestors = HashSet<String>()
+        val immigrants = mutableListOf<Pair<Int, String>>()
+        var maxGenFound = 0
+
+        fun walk(personId: String, gen: Int, weight: Double, ancestorPath: Set<String>) {
+            val parents = getParents(personId).take(2)
+            if (parents.isEmpty()) {
+                val p = getPerson(personId)
+                val origin = p?.let { normalizeOriginCountry(it.birthPlace.ifBlank { it.deathPlace }) }
+                val bucket = when {
+                    origin == null -> "Unknown"
+                    origin == "United States" -> "United States (earlier origin not recorded)"
+                    else -> origin
+                }
+                weights[bucket] = (weights[bucket] ?: 0.0) + weight
+                return
+            }
+            val nextGen = gen + 1
+            val childWeight = weight / 2.0
+            // If only 1 parent is recorded, the missing parent's half goes to Unknown
+            if (parents.size == 1) {
+                weights["Unknown"] = (weights["Unknown"] ?: 0.0) + childWeight
+            }
+            for ((parentId, _) in parents) {
+                if (parentId in ancestorPath) {
+                    weights["Unknown"] = (weights["Unknown"] ?: 0.0) + childWeight
+                    continue
+                }
+                uniqueAncestors.add(parentId)
+                if (nextGen > maxGenFound) maxGenFound = nextGen
+                val parent = getPerson(parentId)
+                val origin = parent?.let { normalizeOriginCountry(it.birthPlace.ifBlank { it.deathPlace }) }
+                if (origin != null && origin != "United States") {
+                    weights[origin] = (weights[origin] ?: 0.0) + childWeight
+                    if (immigrants.size < 40) {
+                        val place = parent.birthPlace.ifBlank { parent.deathPlace }
+                        immigrants.add(nextGen to "Gen $nextGen · ${parent.fullName} (${parent.lifespanLabel}, $place) → $origin")
+                    }
+                } else if (nextGen >= maxGenerations) {
+                    val bucket = if (origin == "United States") "United States (earlier origin not recorded)" else "Unknown"
+                    weights[bucket] = (weights[bucket] ?: 0.0) + childWeight
+                } else {
+                    walk(parentId, nextGen, childWeight, ancestorPath + parentId)
+                }
+            }
+        }
+
+        walk(homeId, gen = 0, weight = 100.0, ancestorPath = setOf(homeId))
+
+        val sorted = weights.entries
+            .filter { it.value >= 0.05 }
+            .sortedByDescending { it.value }
+            .map { it.key to it.value }
+        val nonUsCoverage = sorted
+            .filter { it.first != "Unknown" && !it.first.startsWith("United States") }
+            .sumOf { it.second }
+
+        return PedigreeOriginSummary(
+            originPercentages = sorted,
+            knownNonUsCoveragePct = nonUsCoverage,
+            directAncestorCount = uniqueAncestors.size,
+            maxGenerationFound = maxGenFound,
+            sampleImmigrants = immigrants.sortedBy { it.first }.map { it.second }.distinct().take(20),
+        )
+    }
+
+    private val QUESTION_STOP_WORDS = setOf(
+        "which", "what", "who", "where", "when", "why", "how", "are", "is", "was", "were",
+        "am", "do", "does", "did", "can", "could", "would", "should", "have", "has", "had",
+        "my", "me", "i", "our", "of", "the", "a", "an", "in", "on", "at", "to", "from", "for",
+        "with", "about", "by", "and", "or", "etc", "like", "that", "this", "these", "those",
+        "any", "all", "some", "many", "much", "percent", "percentage", "percentages", "things",
+        "ancestor", "ancestors", "ascestor", "ascestors", "relative", "relatives", "family",
+        "tree", "people", "person", "nationality", "nationalities", "heritage", "ethnicity",
+        "ethnicities", "origin", "origins", "tell", "show", "list", "find",
+    )
+
+    internal fun expandQuestionKeywords(question: String): List<String> {
+        val lower = question.lowercase()
+        val rawTokens = lower.replace(Regex("[^a-z0-9\\s]"), " ")
+            .split(Regex("\\s+"))
+            .map { it.trim() }
+            .filter { it.length >= 3 && it !in QUESTION_STOP_WORDS }
+            .map { if (it.endsWith("s") && it.length > 4) it.dropLast(1) else it }
+            .distinct()
+
+        val expanded = LinkedHashSet<String>(rawTokens)
+        if (lower.contains("native") || lower.contains("indian") || lower.contains("indigenous") || lower.contains("tribe")) {
+            expanded.addAll(
+                listOf(
+                    "native", "indian", "cherokee", "shawnee", "miami", "delaware", "iroquois",
+                    "mohawk", "sioux", "choctaw", "chickasaw", "creek", "potawatomi", "powhatan",
+                    "lenape", "tribe", "tribal", "indigenous", "reservation", "dawes",
+                ),
+            )
+        }
+        if (lower.contains("civil war") || lower.contains("military") || lower.contains("soldier") || lower.contains("war")) {
+            expanded.addAll(listOf("war", "regiment", "infantry", "cavalry", "soldier", "veteran", "confederate", "union", "revolutionary", "pension"))
+        }
+        if (lower.contains("mayflower") || lower.contains("pilgrim")) {
+            expanded.addAll(listOf("mayflower", "plymouth", "pilgrim"))
+        }
+        if (lower.contains("immigra") || lower.contains("ship") || lower.contains("arrived")) {
+            expanded.addAll(listOf("immigrated", "emigrated", "ship", "arrived", "passenger", "ellis"))
+        }
+        if (lower.contains("royalty") || lower.contains("royal") || lower.contains("king") || lower.contains("queen")) {
+            expanded.addAll(listOf("king", "queen", "duke", "earl", "baron", "sir", "lord", "lady", "princess", "prince"))
+        }
+        return expanded.take(22)
+    }
+
+    internal fun looksLikeTreeQuestion(query: String): Boolean {
+        val trimmed = query.trim()
+        if (trimmed.length < 4) return false
+        if (trimmed.endsWith("?")) return true
+        val lower = trimmed.lowercase()
+        val starters = listOf(
+            "who ", "which ", "what ", "where ", "when ", "why ", "how ",
+            "are ", "is ", "do ", "did ", "can ", "any ", "list ", "tell ", "show ", "find ",
+        )
+        if (starters.any { lower.startsWith(it) }) return true
+        return trimmed.split(Regex("\\s+")).size >= 4
+    }
 }

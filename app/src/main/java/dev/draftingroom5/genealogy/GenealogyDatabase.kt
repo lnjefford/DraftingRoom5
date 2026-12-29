@@ -803,6 +803,192 @@ internal class GenealogyDatabase private constructor(context: Context) {
             .take(limit)
     }
 
+    // --- Grounded Tree Q&A Context Gathering ---
+
+    internal data class TreeQuestionMatch(
+        val id: String,
+        val fullName: String,
+        val lifespan: String,
+        val relationLabel: String?,
+        val isDirectAncestor: Boolean,
+        val places: String,
+        val snippet: String,
+    )
+
+    internal data class TreeQuestionContext(
+        val homePerson: GenealogyPerson?,
+        val totalPeople: Int,
+        val totalFamilies: Int,
+        val origins: GenealogyGraph.PedigreeOriginSummary?,
+        val closeAncestors: List<String>,
+        val directMatches: List<TreeQuestionMatch>,
+        val extendedMatches: List<TreeQuestionMatch>,
+        val keywords: List<String>,
+    )
+
+    fun gatherQuestionContext(question: String): TreeQuestionContext {
+        val currentStats = stats()
+        val homeId = currentStats.homePersonId
+        val homePerson = homeId?.let(::getPerson)
+        val keywords = GenealogyGraph.expandQuestionKeywords(question)
+
+        // 1. Direct ancestors up to 9 generations with relationship labels
+        val directAncestorMap = LinkedHashMap<String, Pair<Int, String>>()
+        val closeAncestors = mutableListOf<String>()
+        if (homeId != null) {
+            data class Node(val id: String, val gen: Int, val side: String)
+            val queue = ArrayDeque<Node>()
+            getParentRoles(homeId).forEach { (pid, role) ->
+                val label = if (role == "FATHER") "Father" else "Mother"
+                val side = if (role == "FATHER") "Paternal" else "Maternal"
+                if (directAncestorMap.putIfAbsent(pid, 1 to label) == null) {
+                    queue.add(Node(pid, 1, side))
+                }
+            }
+            while (queue.isNotEmpty() && directAncestorMap.size < 900) {
+                val cur = queue.removeFirst()
+                val person = getPerson(cur.id)
+                if (person != null && cur.gen <= 4) {
+                    val rel = directAncestorMap[cur.id]?.second.orEmpty()
+                    val places = listOf(person.birthPlace, person.deathPlace).filter { it.isNotBlank() }.distinct().joinToString(" / ")
+                    closeAncestors.add("${person.id} · $rel: ${person.fullName} (${person.lifespanLabel})${if (places.isNotBlank()) " — $places" else ""}")
+                }
+                if (cur.gen >= 9) continue
+                val nextGen = cur.gen + 1
+                getParentRoles(cur.id).forEach { (pid, role) ->
+                    if (pid !in directAncestorMap) {
+                        val base = if (role == "FATHER") "Grandfather" else "Grandmother"
+                        val label = when (nextGen) {
+                            2 -> "${cur.side} $base"
+                            3 -> "${cur.side} Great-$base"
+                            else -> {
+                                val g = nextGen - 2
+                                val ord = when {
+                                    g % 100 in 11..13 -> "${g}th"
+                                    g % 10 == 1 -> "${g}st"
+                                    g % 10 == 2 -> "${g}nd"
+                                    g % 10 == 3 -> "${g}rd"
+                                    else -> "${g}th"
+                                }
+                                "${cur.side} $ord Great-$base"
+                            }
+                        }
+                        directAncestorMap[pid] = nextGen to label
+                        queue.add(Node(pid, nextGen, cur.side))
+                    }
+                }
+            }
+        }
+
+        // 2. Exact pedigree origin breakdown up to 10 generations
+        val origins = if (homeId != null) {
+            GenealogyGraph.computePedigreeOrigins(
+                homeId = homeId,
+                getPerson = ::getPerson,
+                getParents = ::getParentRoles,
+                maxGenerations = 10,
+            )
+        } else null
+
+        // 3. Scan direct ancestors' names, places, and notes against question keywords
+        val directMatches = mutableListOf<TreeQuestionMatch>()
+        val matchedIds = HashSet<String>()
+
+        fun extractSnippet(text: String, terms: List<String>): String {
+            if (text.isBlank()) return ""
+            val lower = text.lowercase()
+            val hitPos = terms.mapNotNull { t -> lower.indexOf(t).takeIf { it >= 0 } }.minOrNull()
+            if (hitPos == null) return text.replace('\n', ' ').take(180)
+            val start = (hitPos - 55).coerceAtLeast(0)
+            val end = (hitPos + 145).coerceAtMost(text.length)
+            return text.substring(start, end).replace('\n', ' ').trim()
+        }
+
+        if (keywords.isNotEmpty() && directAncestorMap.isNotEmpty()) {
+            // Batch-load notes for direct ancestors
+            val notesByOwner = HashMap<String, MutableList<String>>()
+            directAncestorMap.keys.chunked(250).forEach { chunk ->
+                val placeholders = chunk.joinToString(",") { "?" }
+                db.rawQuery(
+                    "SELECT owner_id, text FROM notes WHERE owner_id IN ($placeholders)",
+                    chunk.toTypedArray(),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        notesByOwner.getOrPut(c.getString(0)) { mutableListOf() }.add(c.getString(1))
+                    }
+                }
+            }
+            for ((ancId, genRel) in directAncestorMap) {
+                if (directMatches.size >= 30) break
+                val p = getPerson(ancId) ?: continue
+                val places = listOf(p.birthPlace, p.deathPlace, p.burialPlace).filter { it.isNotBlank() }.distinct().joinToString("; ")
+                val notesCombined = notesByOwner[ancId]?.joinToString(" | ").orEmpty()
+                val haystack = "${p.fullName} ${p.aka} $places $notesCombined".lowercase()
+                if (keywords.any { kw -> haystack.contains(kw) }) {
+                    matchedIds.add(ancId)
+                    directMatches.add(
+                        TreeQuestionMatch(
+                            id = p.id,
+                            fullName = p.fullName,
+                            lifespan = p.lifespanLabel,
+                            relationLabel = "Gen ${genRel.first} (${genRel.second})",
+                            isDirectAncestor = true,
+                            places = places,
+                            snippet = extractSnippet(notesCombined.ifBlank { places }, keywords),
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 4. Tree-wide FTS4 search for keywords to catch extended relatives & any missed direct ancestors
+        val extendedMatches = mutableListOf<TreeQuestionMatch>()
+        if (keywords.isNotEmpty()) {
+            val ftsOrExpr = keywords.take(12).joinToString(" OR ") { "$it*" }
+            runCatching {
+                db.rawQuery(
+                    """
+                    SELECT p.id, f.notes_preview FROM people p
+                    INNER JOIN people_fts f ON p.id = f.person_id
+                    WHERE people_fts MATCH ?
+                    LIMIT 40
+                    """.trimIndent(),
+                    arrayOf(ftsOrExpr),
+                ).use { c ->
+                    while (c.moveToNext() && extendedMatches.size < 25) {
+                        val pid = c.getString(0)
+                        if (!matchedIds.add(pid)) continue
+                        val p = getPerson(pid) ?: continue
+                        val notePreview = c.getString(1).orEmpty()
+                        val places = listOf(p.birthPlace, p.deathPlace, p.burialPlace).filter { it.isNotBlank() }.distinct().joinToString("; ")
+                        val ancInfo = directAncestorMap[pid]
+                        val match = TreeQuestionMatch(
+                            id = p.id,
+                            fullName = p.fullName,
+                            lifespan = p.lifespanLabel,
+                            relationLabel = ancInfo?.let { "Gen ${it.first} (${it.second})" },
+                            isDirectAncestor = ancInfo != null,
+                            places = places,
+                            snippet = extractSnippet(notePreview.ifBlank { places }, keywords),
+                        )
+                        if (ancInfo != null) directMatches.add(match) else extendedMatches.add(match)
+                    }
+                }
+            }
+        }
+
+        return TreeQuestionContext(
+            homePerson = homePerson,
+            totalPeople = currentStats.personCount,
+            totalFamilies = currentStats.familyCount,
+            origins = origins,
+            closeAncestors = closeAncestors,
+            directMatches = directMatches,
+            extendedMatches = extendedMatches,
+            keywords = keywords,
+        )
+    }
+
     // --- Priority Queue for Background Research Agent ---
 
     fun nextResearchTargets(limit: Int = 5): List<GenealogyPerson> {
