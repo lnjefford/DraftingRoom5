@@ -57,8 +57,15 @@ internal data class DuplicateAiVerdict(
  */
 internal object GenealogyAiResearchEngine {
 
-    private const val GEMINI_ENDPOINT =
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    private const val GEMINI_MODELS_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+    private val PREFERRED_MODELS = listOf(
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
+    )
+
+    @Volatile
+    private var cachedWorkingModel: String? = null
 
     suspend fun researchPerson(
         context: Context,
@@ -416,20 +423,28 @@ internal object GenealogyAiResearchEngine {
         return sb.toString()
     }
 
-    private fun callGeminiRaw(apiKey: String, prompt: String, useSearchGrounding: Boolean): String {
+    private class GeminiHttpException(val code: Int, message: String) : IllegalStateException(message)
+
+    private fun callGeminiModel(
+        apiKey: String,
+        modelId: String,
+        prompt: String,
+        useSearchGrounding: Boolean,
+    ): String {
         val body = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().apply {
                 put("parts", JSONArray().put(JSONObject().put("text", prompt)))
             }))
             if (useSearchGrounding) {
                 put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+            } else {
+                put("generationConfig", JSONObject().apply {
+                    put("responseMimeType", "application/json")
+                })
             }
-            put("generationConfig", JSONObject().apply {
-                if (!useSearchGrounding) put("responseMimeType", "application/json")
-                put("temperature", 0.2)
-            })
         }
-        val connection = (URL(GEMINI_ENDPOINT).openConnection() as HttpURLConnection).apply {
+        val endpoint = "$GEMINI_MODELS_BASE/$modelId:generateContent"
+        val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 45_000
             requestMethod = "POST"
@@ -439,22 +454,102 @@ internal object GenealogyAiResearchEngine {
         }
         return try {
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            if (connection.responseCode !in 200..299) error("Gemini HTTP ${connection.responseCode}")
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                val errBody = runCatching { connection.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull().orEmpty()
+                val detail = runCatching { JSONObject(errBody).optJSONObject("error")?.optString("message") }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.take(140)
+                throw GeminiHttpException(code, if (detail != null) "Gemini HTTP $code: $detail" else "Gemini HTTP $code")
+            }
             connection.inputStream.bufferedReader().use { it.readText() }
         } finally {
             connection.disconnect()
         }
     }
 
+    internal fun pickBestGeminiModel(modelsListJson: String): String? {
+        val root = runCatching { JSONObject(modelsListJson) }.getOrNull() ?: return null
+        val arr = root.optJSONArray("models") ?: return null
+        val eligible = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val name = obj.optString("name").removePrefix("models/").trim()
+            if (!name.startsWith("gemini-")) continue
+            val lower = name.lowercase()
+            if (listOf("tts", "image", "live", "embedding", "aqa", "vision", "nano", "omni", "robotics", "computer-use").any { lower.contains(it) }) continue
+            val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+            val supportsGenerate = (0 until methods.length()).any { methods.optString(it) == "generateContent" }
+            if (supportsGenerate) eligible.add(name)
+        }
+        if (eligible.isEmpty()) return null
+        for (pref in PREFERRED_MODELS) {
+            if (pref in eligible) return pref
+        }
+        return eligible.firstOrNull { it.contains("flash") && !it.contains("exp") && !it.contains("preview") && !it.contains("lite") }
+            ?: eligible.firstOrNull { it.contains("flash") && !it.contains("exp") && !it.contains("preview") }
+            ?: eligible.firstOrNull { it.contains("flash") }
+            ?: eligible.first()
+    }
+
+    private fun discoverAvailableModel(apiKey: String): String? {
+        val connection = (URL(GEMINI_MODELS_BASE).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 12_000
+            readTimeout = 20_000
+            requestMethod = "GET"
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        val json = try {
+            if (connection.responseCode !in 200..299) return null
+            connection.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            connection.disconnect()
+        }
+        return pickBestGeminiModel(json)
+    }
+
+    private fun callGeminiWithFallback(apiKey: String, prompt: String): String {
+        val candidates = (listOfNotNull(cachedWorkingModel) + PREFERRED_MODELS).distinct()
+        var lastError: Throwable? = null
+
+        fun tryModel(modelId: String): String? {
+            return try {
+                callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = true).also { cachedWorkingModel = modelId }
+            } catch (e: GeminiHttpException) {
+                lastError = e
+                when (e.code) {
+                    404 -> null // Model unavailable for this key; move on to next model
+                    400 -> {
+                        // Retry same model without google_search grounding tool
+                        runCatching {
+                            callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = false)
+                                .also { cachedWorkingModel = modelId }
+                        }.onFailure { lastError = it }.getOrNull()
+                    }
+                    else -> throw e
+                }
+            }
+        }
+
+        for (modelId in candidates) {
+            tryModel(modelId)?.let { return it }
+        }
+
+        // All hardcoded models returned 404 — dynamically discover an available Flash model for this key
+        val discovered = runCatching { discoverAvailableModel(apiKey) }.getOrNull()
+        if (discovered != null && discovered !in candidates) {
+            tryModel(discovered)?.let { return it }
+        }
+        throw (lastError ?: IllegalStateException("No compatible Gemini model found for this API key."))
+    }
+
     private fun evaluateWithGemini(apiKey: String, prompt: String): List<AiValidationProposal> {
-        val responseText = runCatching { callGeminiRaw(apiKey, prompt, useSearchGrounding = true) }
-            .getOrElse { callGeminiRaw(apiKey, prompt, useSearchGrounding = false) }
+        val responseText = callGeminiWithFallback(apiKey, prompt)
         return parseGeminiValidationResponse(responseText)
     }
 
     private fun evaluateDuplicateWithGemini(apiKey: String, prompt: String): DuplicateAiVerdict? {
-        val responseText = runCatching { callGeminiRaw(apiKey, prompt, useSearchGrounding = true) }
-            .getOrElse { callGeminiRaw(apiKey, prompt, useSearchGrounding = false) }
+        val responseText = callGeminiWithFallback(apiKey, prompt)
         return parseGeminiDuplicateResponse(responseText)
     }
 

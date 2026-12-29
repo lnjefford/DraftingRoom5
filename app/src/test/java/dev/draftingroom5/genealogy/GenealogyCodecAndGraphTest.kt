@@ -196,6 +196,9 @@ class GenealogyCodecAndGraphTest {
         assertEquals(91, verdict.confidence)
         assertEquals("FamilySearch", verdict.sourceName)
         assertEquals("https://www.familysearch.org/ark:/123", verdict.sourceUrl)
+
+        val modelsJson = """{"models":[{"name":"models/gemini-3.8-flash-tts","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-embedding-2","supportedGenerationMethods":["embedContent"]},{"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}]}"""
+        assertEquals("gemini-3.8-flash", GenealogyAiResearchEngine.pickBestGeminiModel(modelsJson))
     }
 
     @Test fun detectsAndCleansCommonGenealogyTypos() {
