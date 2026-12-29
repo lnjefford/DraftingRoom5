@@ -23,7 +23,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
 
     private val baseDir = File(context.noBackupFilesDir, "genealogy").apply { mkdirs() }
     val capturedMediaDir = File(baseDir, "captured_media").apply { mkdirs() }
-    private val helper = DbHelper(context.applicationContext, File(baseDir, "genealogy.db").absolutePath)
+    private val helper = DbHelper(context.applicationContext, File(baseDir, "genealogy.db").absolutePath).apply {
+        setWriteAheadLoggingEnabled(true)
+    }
 
     private val db: SQLiteDatabase get() = helper.writableDatabase
 
@@ -37,12 +39,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             }
     }
 
-    private class DbHelper(context: Context, dbPath: String) : SQLiteOpenHelper(context, dbPath, null, 1) {
-        override fun onConfigure(db: SQLiteDatabase) {
-            super.onConfigure(db)
-            db.enableWriteAheadLogging()
-        }
-
+    private class DbHelper(context: Context, dbPath: String) : SQLiteOpenHelper(context, dbPath, null, 2) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("""
                 CREATE TABLE people (
@@ -76,13 +73,13 @@ internal class GenealogyDatabase private constructor(context: Context) {
             db.execSQL("CREATE INDEX idx_people_birth_year ON people(birth_year)")
 
             db.execSQL("""
-                CREATE VIRTUAL TABLE people_fts USING fts5(
-                    person_id UNINDEXED,
+                CREATE VIRTUAL TABLE people_fts USING fts4(
+                    person_id,
                     full_name,
                     aka,
                     places,
                     notes_preview,
-                    tokenize='unicode61'
+                    tokenize=unicode61
                 )
             """.trimIndent())
 
@@ -202,7 +199,23 @@ internal class GenealogyDatabase private constructor(context: Context) {
             """.trimIndent())
         }
 
-        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            if (oldVersion < 2) {
+                runCatching { db.execSQL("DROP TABLE IF EXISTS people_fts") }
+                runCatching {
+                    db.execSQL("""
+                        CREATE VIRTUAL TABLE IF NOT EXISTS people_fts USING fts4(
+                            person_id,
+                            full_name,
+                            aka,
+                            places,
+                            notes_preview,
+                            tokenize=unicode61
+                        )
+                    """.trimIndent())
+                }
+            }
+        }
     }
 
     // --- Metadata helpers ---
@@ -500,7 +513,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             SELECT p.* FROM people p
             INNER JOIN people_fts f ON p.id = f.person_id
             WHERE people_fts MATCH ?
-            ORDER BY bm25(people_fts), p.birth_year ASC
+            ORDER BY p.surname COLLATE NOCASE, p.birth_year ASC
             LIMIT ?
         """.trimIndent()
         return runCatching {

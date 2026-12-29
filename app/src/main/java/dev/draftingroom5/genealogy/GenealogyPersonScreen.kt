@@ -113,14 +113,27 @@ internal fun GenealogyPersonScreen(
     var showAddEventDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(personId, reloadKey) {
-        withContext(Dispatchers.IO) {
-            val loaded = db.getPersonDetail(personId)
-            val rel = if (loaded != null) db.findRelationshipToHome(personId) else null
-            val stats = db.stats()
-            detail = loaded
-            relationship = rel
-            photosFolderUri = stats.photosFolderUri
-            isHome = stats.homePersonId == personId
+        data class LoadedPerson(
+            val detail: GenealogyPersonDetail?,
+            val rel: RelationshipResult?,
+            val photosUri: String?,
+            val isHome: Boolean,
+        )
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val d = db.getPersonDetail(personId)
+                val rel = if (d != null) db.findRelationshipToHome(personId) else null
+                val stats = db.stats()
+                LoadedPerson(d, rel, stats.photosFolderUri, stats.homePersonId == personId)
+            }
+        }
+        loaded.onSuccess { data ->
+            detail = data.detail
+            relationship = data.rel
+            photosFolderUri = data.photosUri
+            isHome = data.isHome
+        }.onFailure { err ->
+            statusMessage = "Could not load person: ${err.message ?: "Try again."}"
         }
     }
 

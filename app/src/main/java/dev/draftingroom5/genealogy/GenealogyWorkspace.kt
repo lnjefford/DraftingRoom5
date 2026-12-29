@@ -170,7 +170,8 @@ internal fun GenealogyWorkspaceScreen(
                 runCatching {
                     context.contentResolver.openInputStream(uri)?.use { stream ->
                         db.importGedcom(stream, fileName) { people, families ->
-                            importProgressText = "Importing $fileName… %,d people · %,d families".format(Locale.US, people, families)
+                            val msg = "Importing $fileName… %,d people · %,d families".format(Locale.US, people, families)
+                            scope.launch { importProgressText = msg }
                         }
                     } ?: error("Could not read selected file.")
                 }
@@ -183,8 +184,10 @@ internal fun GenealogyWorkspaceScreen(
                 )
                 reloadKey++
                 withContext(Dispatchers.IO) {
-                    db.runLocalAudit(maxProposalsToAdd = 35)
-                    GenealogyResearchWorker.schedulePeriodic(context, db.stats().agentEnabled)
+                    runCatching {
+                        db.runLocalAudit(maxProposalsToAdd = 35)
+                        GenealogyResearchWorker.schedulePeriodic(context, db.stats().agentEnabled)
+                    }
                 }
                 reloadKey++
             }.onFailure { err ->
@@ -237,26 +240,39 @@ internal fun GenealogyWorkspaceScreen(
             context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         scope.launch {
-            withContext(Dispatchers.IO) { db.setMeta("photos_folder_uri", uri.toString()) }
+            withContext(Dispatchers.IO) { runCatching { db.setMeta("photos_folder_uri", uri.toString()) } }
             bannerMessage = "Photos folder linked."
             reloadKey++
         }
     }
 
     LaunchedEffect(reloadKey, treeRootId, reviewFilter) {
-        withContext(Dispatchers.IO) {
-            val currentStats = db.stats()
-            stats = currentStats
-            val activeRoot = treeRootId ?: currentStats.homePersonId
-            if (activeRoot != null && currentStats.personCount > 0) {
-                pedigree = db.loadPedigree(activeRoot, generations = 3)
-                treeFocusDetail = db.getPersonDetail(activeRoot)
-            } else {
-                pedigree = null
-                treeFocusDetail = null
+        data class LoadedWorkspace(
+            val stats: GenealogyStats,
+            val pedigree: PedigreeNode?,
+            val focusDetail: GenealogyPersonDetail?,
+            val milestones: List<OnThisDayMilestone>,
+            val proposals: List<GenealogyProposal>,
+        )
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val currentStats = db.stats()
+                val activeRoot = treeRootId ?: currentStats.homePersonId
+                val ped = if (activeRoot != null && currentStats.personCount > 0) db.loadPedigree(activeRoot, generations = 3) else null
+                val focus = if (activeRoot != null && currentStats.personCount > 0) db.getPersonDetail(activeRoot) else null
+                val ms = if (currentStats.personCount > 0) db.onThisDay(LocalDate.now(), limit = 25) else emptyList()
+                val props = if (currentStats.personCount > 0) db.getPendingProposals(kind = reviewFilter, limit = 80) else emptyList()
+                LoadedWorkspace(currentStats, ped, focus, ms, props)
             }
-            milestones = if (currentStats.personCount > 0) db.onThisDay(LocalDate.now(), limit = 25) else emptyList()
-            proposals = if (currentStats.personCount > 0) db.getPendingProposals(kind = reviewFilter, limit = 80) else emptyList()
+        }
+        loaded.onSuccess { data ->
+            stats = data.stats
+            pedigree = data.pedigree
+            treeFocusDetail = data.focusDetail
+            milestones = data.milestones
+            proposals = data.proposals
+        }.onFailure { err ->
+            bannerMessage = "Could not load genealogy database: ${err.message ?: "Try again."}"
         }
     }
 
