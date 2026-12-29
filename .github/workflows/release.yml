@@ -8,29 +8,29 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-release:
+  build-phone:
+    name: Build phone APK & Play AAB
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
-      - name: Validate Watch Face Format
-        run: |
-          curl --fail --location --silent --show-error \
-            https://github.com/google/watchface/releases/download/latest/wff-validator.jar \
-            --output "$RUNNER_TEMP/wff-validator.jar"
-          java -jar "$RUNNER_TEMP/wff-validator.jar" 1 face/src/main/res/raw/watchface.xml
+      - uses: gradle/actions/setup-gradle@v6
       - name: Restore persistent signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           test -n "$KEYSTORE_BASE64" || { echo "Configure the Android signing secrets before releasing."; exit 1; }
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/distribution.jks"
-      - name: Build signed GitHub APKs and Google Play bundles
+      - name: Build signed phone APK and Play bundle
         env:
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/distribution.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -46,29 +46,162 @@ jobs:
           PHONE_CODE=$((BASE_CODE * 10))
           WEAR_CODE=$((BASE_CODE * 10 + 1))
           (( WEAR_CODE <= 2100000000 )) || { echo "Calculated version codes exceed Google Play's limit"; exit 1; }
-          ./gradlew :app:assembleRelease :wear:assembleRelease :face:assembleRelease :face:bundleRelease :app:bundlePlay :wear:bundlePlay \
+          ./gradlew --parallel --max-workers=4 :app:assembleRelease :app:bundlePlay \
             -PappVersionName="$VERSION" -PphoneVersionCode="$PHONE_CODE" -PwearVersionCode="$WEAR_CODE"
           PLAY_MANIFEST=app/build/intermediates/bundle_manifest/play/processApplicationManifestPlayForBundle/AndroidManifest.xml
           ! grep -q 'android.permission.REQUEST_INSTALL_PACKAGES' "$PLAY_MANIFEST"
           ! grep -q 'dev.draftingroom5.updates' "$PLAY_MANIFEST"
           cp app/build/outputs/apk/release/app-release.apk DraftingRoom5.apk
+          cp app/build/outputs/bundle/play/app-play.aab DraftingRoom5-Play.aab
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-phone
+          path: |
+            DraftingRoom5.apk
+            DraftingRoom5-Play.aab
+          if-no-files-found: error
+          retention-days: 1
+
+  build-wear:
+    name: Build Wear APK & Play AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Restore persistent signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "Configure the Android signing secrets before releasing."; exit 1; }
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/distribution.jks"
+      - name: Build signed Wear APK and Play bundle
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/distribution.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          VERSION="${GITHUB_REF_NAME#v}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Use a vMAJOR.MINOR.PATCH tag"; exit 1; }
+          IFS=. read -r MAJOR MINOR PATCH <<< "$VERSION"
+          (( MAJOR < 2000 && MINOR < 1000 && PATCH < 1000 )) || exit 1
+          BASE_CODE=$((10#$MAJOR * 1000000 + 10#$MINOR * 1000 + 10#$PATCH + 2))
+          PHONE_CODE=$((BASE_CODE * 10))
+          WEAR_CODE=$((BASE_CODE * 10 + 1))
+          (( WEAR_CODE <= 2100000000 )) || { echo "Calculated version codes exceed Google Play's limit"; exit 1; }
+          ./gradlew --parallel --max-workers=4 :wear:assembleRelease :wear:bundlePlay \
+            -PappVersionName="$VERSION" -PphoneVersionCode="$PHONE_CODE" -PwearVersionCode="$WEAR_CODE"
           cp wear/build/outputs/apk/release/wear-release.apk DraftingRoom5-Wear.apk
+          cp wear/build/outputs/bundle/play/wear-play.aab DraftingRoom5-Wear-Play.aab
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-wear
+          path: |
+            DraftingRoom5-Wear.apk
+            DraftingRoom5-Wear-Play.aab
+          if-no-files-found: error
+          retention-days: 1
+
+  build-face:
+    name: Validate & build Watch Face
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Validate Watch Face Format
+        run: |
+          curl --fail --location --silent --show-error \
+            https://github.com/google/watchface/releases/download/latest/wff-validator.jar \
+            --output "$RUNNER_TEMP/wff-validator.jar"
+          java -jar "$RUNNER_TEMP/wff-validator.jar" 1 face/src/main/res/raw/watchface.xml
+      - name: Restore persistent signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "Configure the Android signing secrets before releasing."; exit 1; }
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/distribution.jks"
+      - name: Build signed Face APK and Play bundle
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/distribution.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          VERSION="${GITHUB_REF_NAME#v}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Use a vMAJOR.MINOR.PATCH tag"; exit 1; }
+          IFS=. read -r MAJOR MINOR PATCH <<< "$VERSION"
+          (( MAJOR < 2000 && MINOR < 1000 && PATCH < 1000 )) || exit 1
+          BASE_CODE=$((10#$MAJOR * 1000000 + 10#$MINOR * 1000 + 10#$PATCH + 2))
+          PHONE_CODE=$((BASE_CODE * 10))
+          WEAR_CODE=$((BASE_CODE * 10 + 1))
+          (( WEAR_CODE <= 2100000000 )) || { echo "Calculated version codes exceed Google Play's limit"; exit 1; }
+          ./gradlew --parallel --max-workers=4 :face:assembleRelease :face:bundleRelease \
+            -PappVersionName="$VERSION" -PphoneVersionCode="$PHONE_CODE" -PwearVersionCode="$WEAR_CODE"
           cp face/build/outputs/apk/release/face-release.apk DraftingRoom5-Face.apk
           cp face/build/outputs/bundle/release/face-release.aab DraftingRoom5-Face-Play.aab
-          cp app/build/outputs/bundle/play/app-play.aab DraftingRoom5-Play.aab
-          cp wear/build/outputs/bundle/play/wear-play.aab DraftingRoom5-Wear-Play.aab
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v3
+      - uses: actions/upload-artifact@v7
         with:
-          generate_release_notes: true
-          files: |
+          name: release-face
+          path: |
+            DraftingRoom5-Face.apk
+            DraftingRoom5-Face-Play.aab
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-github:
+    name: Publish GitHub release
+    needs: [build-phone, build-wear, build-face]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ASSETS=(
             DraftingRoom5.apk
             DraftingRoom5-Wear.apk
             DraftingRoom5-Face.apk
             DraftingRoom5-Face-Play.aab
             DraftingRoom5-Play.aab
             DraftingRoom5-Wear-Play.aab
-      - name: Publish phone bundle to Google Play internal testing
+          )
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag
+          fi
+
+  publish-play-phone:
+    name: Publish phone to Google Play internal
+    needs: [build-phone]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-phone
+      - name: Upload phone bundle
         uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
         with:
           serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
@@ -77,7 +210,17 @@ jobs:
           releaseName: ${{ github.ref_name }}
           tracks: internal
           status: completed
-      - name: Publish watch bundle to Google Play Wear internal testing
+
+  publish-play-wear:
+    name: Publish Wear to Google Play internal
+    needs: [build-wear]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-wear
+      - name: Upload watch bundle
         uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
         with:
           serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}

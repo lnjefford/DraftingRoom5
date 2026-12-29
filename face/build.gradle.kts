@@ -10,8 +10,8 @@ android {
         applicationId = "dev.draftingroom5.face"
         minSdk = 33
         targetSdk = 37
-        versionCode = providers.gradleProperty("wearVersionCode").orElse("290331").get().toInt()
-        versionName = providers.gradleProperty("appVersionName").orElse("0.29.31").get()
+        versionCode = providers.gradleProperty("wearVersionCode").orElse("290341").get().toInt()
+        versionName = providers.gradleProperty("appVersionName").orElse("0.29.32").get()
     }
 
     signingConfigs {
