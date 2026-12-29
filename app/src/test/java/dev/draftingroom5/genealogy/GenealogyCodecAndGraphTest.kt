@@ -179,6 +179,23 @@ class GenealogyCodecAndGraphTest {
         assertEquals("27 JUN 1942", parsed[0].proposedChanges.getString("marriageDate"))
         assertEquals("Richard Deane", parsed[0].proposedChanges.getString("givenName"))
         assertEquals("Born in Hancock County, Indiana.", parsed[0].proposedChanges.getString("cleanedNote"))
+
+        // Grounded Gemini response with prose wrapper and groundingMetadata fallback citation
+        val groundedJson = """{"candidates":[{"content":{"parts":[{"text":"Here is the verified finding:\n```json\n{\"proposals\":[{\"headline\":\"Correct death date to 10 MAY 2010\",\"reasoning\":\"Obituary matches parents and 1922 birth.\",\"confidence\":92,\"deathDate\":\"10 MAY 2010\"}]}\n```"}]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://www.findagrave.com/memorial/12345","title":"Find A Grave"}}]}}]}"""
+        val grounded = GenealogyAiResearchEngine.parseGeminiValidationResponse(groundedJson)
+        assertEquals(1, grounded.size)
+        assertEquals("Find A Grave", grounded[0].sourceName)
+        assertEquals("https://www.findagrave.com/memorial/12345", grounded[0].sourceUrl)
+        assertEquals("10 MAY 2010", grounded[0].proposedChanges.getString("deathDate"))
+
+        // AI duplicate verdict response parsing
+        val dupVerdictJson = """{"candidates":[{"content":{"parts":[{"text":"{\"verdict\":\"DISTINCT\",\"confidence\":91,\"headline\":\"Different parents in 1880 census\",\"reasoning\":\"Profile A's father is John, Profile B's father is Samuel.\"}"}]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://www.familysearch.org/ark:/123","title":"FamilySearch"}}]}}]}"""
+        val verdict = GenealogyAiResearchEngine.parseGeminiDuplicateResponse(dupVerdictJson)
+        assertNotNull(verdict)
+        assertEquals("DISTINCT", verdict!!.verdict)
+        assertEquals(91, verdict.confidence)
+        assertEquals("FamilySearch", verdict.sourceName)
+        assertEquals("https://www.familysearch.org/ark:/123", verdict.sourceUrl)
     }
 
     @Test fun detectsAndCleansCommonGenealogyTypos() {

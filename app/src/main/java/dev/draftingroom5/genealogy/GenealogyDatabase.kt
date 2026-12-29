@@ -1032,6 +1032,37 @@ internal class GenealogyDatabase private constructor(context: Context) {
         )
     }
 
+    fun markProposalResolved(proposalId: String) {
+        db.update(
+            "proposals",
+            ContentValues().apply { put("status", ProposalStatus.APPROVED.name) },
+            "id = ?",
+            arrayOf(proposalId),
+        )
+    }
+
+    fun updateProposalAnalysis(
+        proposalId: String,
+        headline: String,
+        reasoning: String,
+        confidence: Int,
+        sourceName: String,
+        sourceUrl: String,
+    ) {
+        db.update(
+            "proposals",
+            ContentValues().apply {
+                put("headline", headline)
+                put("reasoning", reasoning)
+                put("confidence", confidence.coerceIn(10, 99))
+                put("source_name", sourceName)
+                put("source_url", sourceUrl)
+            },
+            "id = ?",
+            arrayOf(proposalId),
+        )
+    }
+
     fun approveProposal(proposalId: String): Boolean {
         val proposal = db.rawQuery("SELECT * FROM proposals WHERE id = ?", arrayOf(proposalId)).use { c ->
             if (c.moveToFirst()) c.toProposal() else null

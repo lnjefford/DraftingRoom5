@@ -35,12 +35,25 @@ internal data class ResearchRunReport(
     val proposalsAdded: Int,
     val usedGemini: Boolean,
     val error: String? = null,
+    val conflictsResolved: Int = 0,
+    val duplicatesVerified: Int = 0,
+    val summary: String? = null,
+)
+
+internal data class DuplicateAiVerdict(
+    val verdict: String, // "MERGE", "DISTINCT", or "UNCERTAIN"
+    val confidence: Int,
+    val headline: String,
+    val reasoning: String,
+    val sourceName: String,
+    val sourceUrl: String,
 )
 
 /**
  * Gemini-powered genealogy research & validation engine.
- * Evaluates candidate archive records against a person's existing timeline & family,
- * rejects false positives, and produces structured human-sign-off proposals.
+ * Combines open public archives with Gemini 2.5 Flash + live Google Search grounding to
+ * validate records, resolve timeline conflicts with supporting facts, verify duplicates,
+ * and produce structured human-sign-off proposals.
  */
 internal object GenealogyAiResearchEngine {
 
@@ -56,32 +69,228 @@ internal object GenealogyAiResearchEngine {
             ?: return@withContext ResearchRunReport(0, 0, 0, false, "Person not found.")
         val apiKey = GenealogyAiKeyStore(context).load()
         val findings = GenealogyExternalArchives.searchAllOpenArchives(detail.person)
-        var added = 0
         val evaluated = if (apiKey != null) {
-            runCatching { evaluateWithGemini(apiKey, detail, findings) }.getOrElse {
+            runCatching { evaluateWithGemini(apiKey, buildGeminiPrompt(detail, findings)) }.getOrElse {
                 fallbackEvaluateLocally(detail.person, findings)
             }
         } else {
             fallbackEvaluateLocally(detail.person, findings)
         }
 
+        val added = saveEvidenceProposals(db, detail.person, evaluated)
+        db.markResearched(detail.person.id)
+        ResearchRunReport(1, 0, added, usedGemini = apiKey != null)
+    }
+
+    /**
+     * Investigates a local timeline conflict using open archives + Gemini 2.5 Flash with Google Search grounding.
+     * When supporting evidence is found, inserts an actionable Evidence fix proposal and resolves the raw conflict card.
+     */
+    suspend fun investigateConflict(
+        context: Context,
+        db: GenealogyDatabase,
+        proposal: GenealogyProposal,
+    ): ResearchRunReport = withContext(Dispatchers.IO) {
+        val detail = db.getPersonDetail(proposal.personId)
+            ?: return@withContext ResearchRunReport(0, 0, 0, false, "Person not found.")
+        val apiKey = GenealogyAiKeyStore(context).load()
+            ?: return@withContext ResearchRunReport(
+                peopleChecked = 0,
+                localAuditAdded = 0,
+                proposalsAdded = 0,
+                usedGemini = false,
+                error = "Add your Gemini API key in Genealogy → Settings to investigate conflicts with AI.",
+            )
+
+        val findings = GenealogyExternalArchives.searchAllOpenArchives(detail.person)
+        val prompt = buildConflictInvestigationPrompt(detail, proposal, findings)
+        val result = runCatching { evaluateWithGemini(apiKey, prompt) }
+        if (result.isFailure) {
+            val msg = result.exceptionOrNull()?.message ?: "Gemini request failed."
+            return@withContext ResearchRunReport(1, 0, 0, true, error = "AI investigation failed: $msg")
+        }
+
+        val proposals = result.getOrDefault(emptyList())
+        val actionable = proposals.filter { it.confidence >= 65 && it.proposedChanges.length() > 0 }
+        val added = saveEvidenceProposals(db, detail.person, actionable)
+        db.markResearched(detail.person.id)
+
+        if (added > 0) {
+            db.markProposalResolved(proposal.id)
+            ResearchRunReport(
+                peopleChecked = 1,
+                localAuditAdded = 0,
+                proposalsAdded = added,
+                usedGemini = true,
+                conflictsResolved = 1,
+                summary = "AI found supporting evidence for ${detail.person.fullName} — review & approve the fix above.",
+            )
+        } else {
+            val note = proposals.firstOrNull()?.reasoning?.takeIf { it.isNotBlank() }
+                ?: "AI searched live web records and open archives but could not confirm a definitive replacement date yet."
+            val url = proposals.firstOrNull()?.sourceUrl.orEmpty()
+            val src = proposals.firstOrNull()?.sourceName?.takeIf { it.isNotBlank() } ?: "Gemini Checked"
+            db.updateProposalAnalysis(
+                proposalId = proposal.id,
+                headline = proposal.headline,
+                reasoning = "${proposal.reasoning}\n\nAI check: $note",
+                confidence = proposal.confidence,
+                sourceName = if (src == "Gemini Research") "Gemini Checked" else "$src · Checked",
+                sourceUrl = url.ifBlank { proposal.sourceUrl },
+            )
+            ResearchRunReport(
+                peopleChecked = 1,
+                localAuditAdded = 0,
+                proposalsAdded = 0,
+                usedGemini = true,
+                summary = "AI checked ${detail.person.fullName} — no definitive date confirmed yet. Notes added to card.",
+            )
+        }
+    }
+
+    /**
+     * Uses Gemini 2.5 Flash + Google Search grounding to compare two suspected duplicate profiles
+     * (parents, spouses, children, dates, places, notes) and attach a clear verdict with supporting facts.
+     */
+    suspend fun investigateDuplicate(
+        context: Context,
+        db: GenealogyDatabase,
+        proposal: GenealogyProposal,
+    ): ResearchRunReport = withContext(Dispatchers.IO) {
+        val secondaryId = proposal.secondaryPersonId
+            ?: return@withContext ResearchRunReport(0, 0, 0, false, "Missing secondary profile.")
+        val detailA = db.getPersonDetail(proposal.personId)
+            ?: return@withContext ResearchRunReport(0, 0, 0, false, "Primary profile not found.")
+        val detailB = db.getPersonDetail(secondaryId)
+            ?: return@withContext ResearchRunReport(0, 0, 0, false, "Secondary profile not found.")
+        val apiKey = GenealogyAiKeyStore(context).load()
+            ?: return@withContext ResearchRunReport(
+                peopleChecked = 0,
+                localAuditAdded = 0,
+                proposalsAdded = 0,
+                usedGemini = false,
+                error = "Add your Gemini API key in Genealogy → Settings to verify duplicates with AI.",
+            )
+
+        val findings = GenealogyExternalArchives.searchAllOpenArchives(detailA.person)
+        val prompt = buildDuplicateVerificationPrompt(detailA, detailB, findings)
+        val verdict = runCatching { evaluateDuplicateWithGemini(apiKey, prompt) }
+        if (verdict.isFailure) {
+            val msg = verdict.exceptionOrNull()?.message ?: "Gemini request failed."
+            return@withContext ResearchRunReport(1, 0, 0, true, error = "AI duplicate check failed: $msg")
+        }
+        val v = verdict.getOrNull()
+            ?: return@withContext ResearchRunReport(1, 0, 0, true, error = "AI returned no duplicate verdict.")
+
+        val headline = when (v.verdict.uppercase()) {
+            "MERGE" -> v.headline.ifBlank { "AI verified same person — safe to merge" }
+            "DISTINCT" -> v.headline.ifBlank { "AI found distinct people — recommend Dismiss" }
+            else -> v.headline.ifBlank { "AI check inconclusive — review details" }
+        }
+        db.updateProposalAnalysis(
+            proposalId = proposal.id,
+            headline = headline,
+            reasoning = v.reasoning,
+            confidence = v.confidence.coerceIn(20, 99),
+            sourceName = v.sourceName.ifBlank { "Gemini Verified" },
+            sourceUrl = v.sourceUrl,
+        )
+        ResearchRunReport(
+            peopleChecked = 2,
+            localAuditAdded = 0,
+            proposalsAdded = 0,
+            usedGemini = true,
+            duplicatesVerified = 1,
+            summary = "AI verdict for ${detailA.person.fullName}: ${v.verdict.lowercase().replaceFirstChar { it.uppercase() }} (${v.confidence}%).",
+        )
+    }
+
+    suspend fun runBatch(context: Context, maxPeople: Int = 5): ResearchRunReport = withContext(Dispatchers.IO) {
+        val db = GenealogyDatabase.get(context)
+        if (db.stats().personCount == 0) return@withContext ResearchRunReport(0, 0, 0, false)
+        val localAdded = runCatching { db.runLocalAudit(maxProposalsToAdd = 25) }.getOrDefault(0)
+        val hasKey = GenealogyAiKeyStore(context).hasKey()
+
+        var peopleChecked = 0
+        var proposalsAdded = 0
+        var conflictsResolved = 0
+        var duplicatesVerified = 0
+        var usedGemini = false
+
+        // 1. Prioritize investigating unexamined timeline conflicts with AI + live search
+        if (hasKey) {
+            val pendingConflicts = db.getPendingProposals(kind = ProposalKind.CONFLICT, limit = 15)
+                .filter { it.sourceName == "Local Tree Audit" }
+                .take(3)
+            for (conflict in pendingConflicts) {
+                val r = runCatching { investigateConflict(context, db, conflict) }.getOrNull()
+                if (r != null) {
+                    peopleChecked += r.peopleChecked
+                    proposalsAdded += r.proposalsAdded
+                    conflictsResolved += r.conflictsResolved
+                    usedGemini = usedGemini || r.usedGemini
+                }
+            }
+
+            // 2. Verify unexamined duplicate pairs with AI + supporting facts
+            val pendingDups = db.getPendingProposals(kind = ProposalKind.DUPLICATE, limit = 10)
+                .filter { it.sourceName == "Local Tree Audit" }
+                .take(2)
+            for (dup in pendingDups) {
+                val r = runCatching { investigateDuplicate(context, db, dup) }.getOrNull()
+                if (r != null) {
+                    peopleChecked += r.peopleChecked
+                    duplicatesVerified += r.duplicatesVerified
+                    usedGemini = usedGemini || r.usedGemini
+                }
+            }
+        }
+
+        // 3. Research next priority ancestors for missing records, photos, and typos
+        val ancestorBudget = (maxPeople - conflictsResolved).coerceAtLeast(2)
+        val targets = db.nextResearchTargets(limit = ancestorBudget)
+        for (person in targets) {
+            val report = runCatching { researchPerson(context, db, person.id) }.getOrNull()
+            if (report != null) {
+                peopleChecked += report.peopleChecked
+                proposalsAdded += report.proposalsAdded
+                usedGemini = usedGemini || report.usedGemini
+            }
+        }
+        db.setMeta("last_agent_run_at", System.currentTimeMillis().toString())
+        ResearchRunReport(
+            peopleChecked = peopleChecked,
+            localAuditAdded = localAdded,
+            proposalsAdded = proposalsAdded,
+            usedGemini = usedGemini,
+            conflictsResolved = conflictsResolved,
+            duplicatesVerified = duplicatesVerified,
+        )
+    }
+
+    private suspend fun saveEvidenceProposals(
+        db: GenealogyDatabase,
+        person: GenealogyPerson,
+        evaluated: List<AiValidationProposal>,
+    ): Int {
+        var added = 0
         for ((index, proposal) in evaluated.withIndex()) {
             if (proposal.confidence < 65) continue
             val localImage = proposal.imageUrl?.let { url ->
                 GenealogyExternalArchives.downloadEvidenceImage(
                     imageUrl = url,
                     destDir = db.capturedMediaDir,
-                    fileStem = "${detail.person.id.trim('@')}_${System.currentTimeMillis()}_$index",
+                    fileStem = "${person.id.trim('@')}_${System.currentTimeMillis()}_$index",
                 )?.absolutePath.orEmpty()
             }.orEmpty()
 
-            val id = "ev:${detail.person.id}:${proposal.sourceName.hashCode()}:${proposal.headline.hashCode()}"
+            val id = "ev:${person.id}:${proposal.sourceName.hashCode()}:${proposal.headline.hashCode()}"
             val inserted = db.insertProposalIfNew(
                 GenealogyProposal(
                     id = id,
                     kind = ProposalKind.EVIDENCE,
-                    personId = detail.person.id,
-                    personName = "${detail.person.fullName} (${detail.person.lifespanLabel})",
+                    personId = person.id,
+                    personName = "${person.fullName} (${person.lifespanLabel})",
                     confidence = proposal.confidence.coerceIn(50, 99),
                     sourceName = proposal.sourceName,
                     sourceUrl = proposal.sourceUrl,
@@ -93,38 +302,12 @@ internal object GenealogyAiResearchEngine {
             )
             if (inserted) added++
         }
-
-        db.markResearched(detail.person.id)
-        ResearchRunReport(1, 0, added, usedGemini = apiKey != null)
+        return added
     }
 
-    suspend fun runBatch(context: Context, maxPeople: Int = 5): ResearchRunReport = withContext(Dispatchers.IO) {
-        val db = GenealogyDatabase.get(context)
-        if (db.stats().personCount == 0) return@withContext ResearchRunReport(0, 0, 0, false)
-        val localAdded = runCatching { db.runLocalAudit(maxProposalsToAdd = 25) }.getOrDefault(0)
-        val targets = db.nextResearchTargets(limit = maxPeople)
-        var proposalsAdded = 0
-        var usedGemini = false
-        for (person in targets) {
-            val report = runCatching { researchPerson(context, db, person.id) }.getOrNull()
-            if (report != null) {
-                proposalsAdded += report.proposalsAdded
-                usedGemini = usedGemini || report.usedGemini
-            }
-        }
-        db.setMeta("last_agent_run_at", System.currentTimeMillis().toString())
-        ResearchRunReport(targets.size, localAdded, proposalsAdded, usedGemini)
-    }
-
-    internal fun buildGeminiPrompt(detail: GenealogyPersonDetail, findings: List<ArchiveFinding>): String {
+    private fun appendPersonContext(sb: StringBuilder, label: String, detail: GenealogyPersonDetail) {
         val p = detail.person
-        val sb = StringBuilder()
-        sb.appendLine("You are a rigorous forensic genealogist validating records and cleaning typos for a family tree.")
-        sb.appendLine("NEVER invent facts. Do TWO things:")
-        sb.appendLine("1) Compare CANDIDATE ARCHIVE FINDINGS against TARGET PERSON and propose verified missing facts/images.")
-        sb.appendLine("2) Audit TARGET PERSON's existing name, dates, places, and notes for clear typos, OCR glitches, stray characters (e.g. '2010l', 'gmail.com.com', 'Cemetary'), bad spacing/punctuation, or broken line-wrap splits — propose clean corrections while strictly preserving historical meaning.")
-        sb.appendLine()
-        sb.appendLine("TARGET PERSON:")
+        sb.appendLine("$label:")
         sb.appendLine("- Name: ${p.fullName} (Given: ${p.givenName}, Surname: ${p.surname}, AKA: ${p.aka.ifBlank { "none" }}, Sex: ${p.sex})")
         sb.appendLine("- Birth: ${p.birthDate.ifBlank { "unknown" }} | Place: ${p.birthPlace.ifBlank { "unknown" }}")
         sb.appendLine("- Death: ${p.deathDate.ifBlank { "unknown" }} | Place: ${p.deathPlace.ifBlank { "unknown" }}")
@@ -133,15 +316,38 @@ internal object GenealogyAiResearchEngine {
             sb.appendLine("- Parents: ${detail.parents.joinToString { "${it.fullName} (${it.lifespanLabel})" }}")
         }
         if (detail.spouseGroups.isNotEmpty()) {
-            sb.appendLine("- Spouses: ${detail.spouseGroups.mapNotNull { it.spouse }.joinToString { "${it.fullName} (${it.lifespanLabel})" }}")
+            val spousesText = detail.spouseGroups.joinToString("; ") { g ->
+                val sp = g.spouse?.let { "${it.fullName} (${it.lifespanLabel})" } ?: "Unknown spouse"
+                val kids = if (g.children.isNotEmpty()) " -> children: ${g.children.take(5).joinToString { "${it.fullName} (${it.lifespanLabel})" }}" else ""
+                "$sp$kids"
+            }
+            sb.appendLine("- Spouses & children: $spousesText")
+        }
+        if (detail.siblings.isNotEmpty()) {
+            sb.appendLine("- Siblings: ${detail.siblings.take(6).joinToString { "${it.fullName} (${it.lifespanLabel})" }}")
+        }
+        if (detail.events.isNotEmpty()) {
+            val evSummary = detail.events.take(6).joinToString("; ") { "${it.label} ${it.dateRaw} ${it.place}".trim() }
+            sb.appendLine("- Recorded events: $evSummary")
         }
         if (detail.notes.isNotEmpty()) {
-            sb.appendLine("- Notes excerpt (id=${detail.notes.first().id}): ${detail.notes.joinToString(" | ") { it.text }.take(1200)}")
+            sb.appendLine("- Notes excerpt: ${detail.notes.joinToString(" | ") { it.text }.take(1200)}")
         }
+    }
+
+    internal fun buildGeminiPrompt(detail: GenealogyPersonDetail, findings: List<ArchiveFinding>): String {
+        val sb = StringBuilder()
+        sb.appendLine("You are a rigorous forensic genealogist validating records and cleaning typos for a family tree.")
+        sb.appendLine("Use Google Search to check public genealogical records (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) for this person, and cross-check parents/spouses/locations to avoid namesakes.")
+        sb.appendLine("NEVER invent facts. Do TWO things:")
+        sb.appendLine("1) Propose verified missing or corrected facts/images backed by concrete supporting evidence and source URLs.")
+        sb.appendLine("2) Audit existing name, dates, places, and notes for clear typos, OCR glitches, stray characters (e.g. '2010l', 'Cemetary'), bad spacing, or broken line-wrap splits while strictly preserving historical meaning.")
         sb.appendLine()
-        sb.appendLine("CANDIDATE ARCHIVE FINDINGS:")
+        appendPersonContext(sb, "TARGET PERSON", detail)
+        sb.appendLine()
+        sb.appendLine("OPEN ARCHIVE FINDINGS:")
         if (findings.isEmpty()) {
-            sb.appendLine("(None returned; focus on auditing the person's existing fields & notes for typos or internal contradictions.)")
+            sb.appendLine("(None from local archive APIs; use Google Search and the person's existing context/notes.)")
         } else {
             findings.forEachIndexed { idx, f ->
                 sb.appendLine("${idx + 1}. [${f.sourceName}] ${f.title}")
@@ -151,59 +357,152 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY valid JSON: {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"1-2 sentences explaining the match or exact typo fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url from findings\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"cleanedNote\": \"\", \"note\": \"\"}]}.")
-        sb.appendLine("Only populate fields that are new or corrected. If nothing needs fixing or adding, return {\"proposals\": []}.")
+        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts (parents, spouse, location, census/obituary/grave details) explaining why this matches or what typo was fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"cleanedNote\": \"\", \"note\": \"\"}]}.")
+        sb.appendLine("Only populate fields that are new or corrected. If nothing can be verified or fixed, return {\"proposals\": []}.")
         return sb.toString()
     }
 
-    private fun evaluateWithGemini(
-        apiKey: String,
+    internal fun buildConflictInvestigationPrompt(
         detail: GenealogyPersonDetail,
+        conflict: GenealogyProposal,
         findings: List<ArchiveFinding>,
-    ): List<AiValidationProposal> {
-        val prompt = buildGeminiPrompt(detail, findings)
+    ): String {
+        val sb = StringBuilder()
+        sb.appendLine("You are a forensic genealogist resolving a specific timeline conflict in a family tree.")
+        sb.appendLine("The user does NOT personally know this ancestor and relies on you to gather supporting facts from Google Search (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) and the person's family context.")
+        sb.appendLine("NEVER guess or fabricate dates. Only propose a corrected date/place if supported by real records or unmistakable internal evidence (such as a clear note/event in the record).")
+        sb.appendLine()
+        sb.appendLine("CONFLICT TO RESOLVE:")
+        sb.appendLine("- Issue: ${conflict.headline}")
+        sb.appendLine("- Detail: ${conflict.reasoning}")
+        sb.appendLine()
+        appendPersonContext(sb, "PERSON WITH CONFLICT", detail)
+        sb.appendLine()
+        sb.appendLine("OPEN ARCHIVE FINDINGS:")
+        if (findings.isEmpty()) {
+            sb.appendLine("(None from direct APIs; search live public genealogy records via Google Search using the name, plausible dates, places, parents, and spouses above.)")
+        } else {
+            findings.forEachIndexed { idx, f ->
+                sb.appendLine("${idx + 1}. [${f.sourceName}] ${f.title} — ${f.snippet} (${f.url})")
+            }
+        }
+        sb.appendLine()
+        sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Correct death date to 10 May 2010\", \"reasoning\": \"2-3 sentences explaining the supporting evidence (source, matching spouse/parents/location, why the recorded date was wrong)\", \"confidence\": 88, \"sourceName\": \"e.g. Find A Grave\", \"sourceUrl\": \"https://...\", \"imageUrl\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"note\": \"\"}]}.")
+        sb.appendLine("If you could NOT verify a reliable correction from real evidence, return a single entry with confidence 40, empty change fields, and a brief reasoning summarizing what you searched and why it remains unverified.")
+        return sb.toString()
+    }
+
+    internal fun buildDuplicateVerificationPrompt(
+        detailA: GenealogyPersonDetail,
+        detailB: GenealogyPersonDetail,
+        findings: List<ArchiveFinding>,
+    ): String {
+        val sb = StringBuilder()
+        sb.appendLine("You are a forensic genealogist determining whether TWO profiles in a family tree represent the SAME person or TWO DISTINCT people.")
+        sb.appendLine("Compare parents, spouses, children, siblings, dates, places, notes, and use Google Search to cross-check public records if helpful. Never guess.")
+        sb.appendLine()
+        appendPersonContext(sb, "PROFILE A", detailA)
+        sb.appendLine()
+        appendPersonContext(sb, "PROFILE B", detailB)
+        if (findings.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("OPEN ARCHIVE FINDINGS:")
+            findings.take(4).forEachIndexed { idx, f ->
+                sb.appendLine("${idx + 1}. [${f.sourceName}] ${f.title} — ${f.snippet} (${f.url})")
+            }
+        }
+        sb.appendLine()
+        sb.appendLine("Return ONLY raw valid JSON: {\"verdict\": \"MERGE\" | \"DISTINCT\" | \"UNCERTAIN\", \"confidence\": 88, \"headline\": \"short verdict title\", \"reasoning\": \"2-3 sentences citing specific matching or contradicting facts (parents, spouses, dates, places, or records)\", \"sourceName\": \"Gemini Verified or archive name\", \"sourceUrl\": \"optional https url\"}.")
+        return sb.toString()
+    }
+
+    private fun callGeminiRaw(apiKey: String, prompt: String, useSearchGrounding: Boolean): String {
         val body = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().apply {
                 put("parts", JSONArray().put(JSONObject().put("text", prompt)))
             }))
+            if (useSearchGrounding) {
+                put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+            }
             put("generationConfig", JSONObject().apply {
-                put("responseMimeType", "application/json")
+                if (!useSearchGrounding) put("responseMimeType", "application/json")
                 put("temperature", 0.2)
             })
         }
         val connection = (URL(GEMINI_ENDPOINT).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
-            readTimeout = 30_000
+            readTimeout = 45_000
             requestMethod = "POST"
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("x-goog-api-key", apiKey)
         }
-        val responseText = try {
+        return try {
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             if (connection.responseCode !in 200..299) error("Gemini HTTP ${connection.responseCode}")
             connection.inputStream.bufferedReader().use { it.readText() }
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun evaluateWithGemini(apiKey: String, prompt: String): List<AiValidationProposal> {
+        val responseText = runCatching { callGeminiRaw(apiKey, prompt, useSearchGrounding = true) }
+            .getOrElse { callGeminiRaw(apiKey, prompt, useSearchGrounding = false) }
         return parseGeminiValidationResponse(responseText)
     }
 
-    internal fun parseGeminiValidationResponse(responseText: String): List<AiValidationProposal> {
-        val root = JSONObject(responseText)
-        val rawJsonText = root.optJSONArray("candidates")
+    private fun evaluateDuplicateWithGemini(apiKey: String, prompt: String): DuplicateAiVerdict? {
+        val responseText = runCatching { callGeminiRaw(apiKey, prompt, useSearchGrounding = true) }
+            .getOrElse { callGeminiRaw(apiKey, prompt, useSearchGrounding = false) }
+        return parseGeminiDuplicateResponse(responseText)
+    }
+
+    private fun extractGroundingCitation(root: JSONObject): Pair<String, String>? {
+        val chunks = root.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("groundingMetadata")
+            ?.optJSONArray("groundingChunks")
+            ?: return null
+        for (i in 0 until chunks.length()) {
+            val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: continue
+            val uri = web.optString("uri").takeIf { it.startsWith("http") } ?: continue
+            val title = web.optString("title").ifBlank { "Web Record" }
+            return title to uri
+        }
+        return null
+    }
+
+    private fun extractCandidateJsonObject(root: JSONObject): JSONObject? {
+        val parts = root.optJSONArray("candidates")
             ?.optJSONObject(0)
             ?.optJSONObject("content")
             ?.optJSONArray("parts")
-            ?.optJSONObject(0)
-            ?.optString("text")
-            ?.trim()
-            ?.removePrefix("```json")
-            ?.removePrefix("```")
-            ?.removeSuffix("```")
-            ?.trim()
-            ?: return emptyList()
-        val parsed = runCatching { JSONObject(rawJsonText) }.getOrNull() ?: return emptyList()
+            ?: return null
+        val combined = buildString {
+            for (i in 0 until parts.length()) {
+                val t = parts.optJSONObject(i)?.optString("text").orEmpty()
+                if (t.isNotBlank()) append(t)
+            }
+        }.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        if (combined.isBlank()) return null
+        runCatching { JSONObject(combined) }.getOrNull()?.let { return it }
+        val start = combined.indexOf('{')
+        val end = combined.lastIndexOf('}')
+        if (start in 0 until end) {
+            return runCatching { JSONObject(combined.substring(start, end + 1)) }.getOrNull()
+        }
+        return null
+    }
+
+    internal fun parseGeminiValidationResponse(responseText: String): List<AiValidationProposal> {
+        val root = runCatching { JSONObject(responseText) }.getOrNull() ?: return emptyList()
+        val grounding = extractGroundingCitation(root)
+        val parsed = extractCandidateJsonObject(root) ?: return emptyList()
         val arr = parsed.optJSONArray("proposals") ?: return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
             val obj = arr.optJSONObject(i) ?: return@mapNotNull null
@@ -218,16 +517,36 @@ internal object GenealogyAiResearchEngine {
                     "mediaTitle", "cleanedNote", "note",
                 ).forEach { key -> obj.optString(key).takeIf { it.isNotBlank() }?.let { put(key, it) } }
             }
+            val rawUrl = obj.optString("sourceUrl").takeIf { it.startsWith("http") }
+            val rawSource = obj.optString("sourceName").takeIf { it.isNotBlank() }
             AiValidationProposal(
                 headline = headline,
                 reasoning = reasoning,
                 confidence = confidence,
-                sourceName = obj.optString("sourceName").ifBlank { "Gemini Research" },
-                sourceUrl = obj.optString("sourceUrl"),
+                sourceName = rawSource ?: grounding?.first ?: "Gemini Research",
+                sourceUrl = rawUrl ?: grounding?.second.orEmpty(),
                 imageUrl = obj.optString("imageUrl").takeIf { it.startsWith("https://") },
                 proposedChanges = changes,
             )
         }
+    }
+
+    internal fun parseGeminiDuplicateResponse(responseText: String): DuplicateAiVerdict? {
+        val root = runCatching { JSONObject(responseText) }.getOrNull() ?: return null
+        val grounding = extractGroundingCitation(root)
+        val parsed = extractCandidateJsonObject(root) ?: return null
+        val verdict = parsed.optString("verdict").takeIf { it.isNotBlank() } ?: return null
+        val reasoning = parsed.optString("reasoning").takeIf { it.isNotBlank() } ?: return null
+        val rawUrl = parsed.optString("sourceUrl").takeIf { it.startsWith("http") }
+        val rawSource = parsed.optString("sourceName").takeIf { it.isNotBlank() }
+        return DuplicateAiVerdict(
+            verdict = verdict,
+            confidence = parsed.optInt("confidence", 70),
+            headline = parsed.optString("headline"),
+            reasoning = reasoning,
+            sourceName = rawSource ?: grounding?.first ?: "Gemini Verified",
+            sourceUrl = rawUrl ?: grounding?.second.orEmpty(),
+        )
     }
 
     internal fun fallbackEvaluateLocally(

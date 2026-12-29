@@ -158,6 +158,7 @@ internal fun GenealogyWorkspaceScreen(
     var importBusy by remember { mutableStateOf(false) }
     var importProgressText by remember { mutableStateOf<String?>(null) }
     var agentBusy by remember { mutableStateOf(false) }
+    var investigatingProposalId by remember { mutableStateOf<String?>(null) }
     var bannerMessage by remember { mutableStateOf<String?>(null) }
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -559,17 +560,40 @@ internal fun GenealogyWorkspaceScreen(
                                 stats = stats,
                                 hasGeminiKey = hasGeminiKey,
                                 agentBusy = agentBusy,
+                                investigatingProposalId = investigatingProposalId,
                                 filter = reviewFilter,
                                 proposals = proposals,
                                 onFilterChange = { reviewFilter = it },
                                 onRunNow = {
                                     agentBusy = true
-                                    bannerMessage = "AI Research Agent running on priority ancestors…"
+                                    bannerMessage = "AI Agent researching conflicts, duplicates & priority ancestors…"
                                     scope.launch {
                                         val report = GenealogyAiResearchEngine.runBatch(context, maxPeople = 5)
                                         agentBusy = false
-                                        bannerMessage = "Checked ${report.peopleChecked} ancestors · ${report.localAuditAdded} audit & ${report.proposalsAdded} evidence item(s) added."
+                                        val parts = buildList {
+                                            add("Checked ${report.peopleChecked}")
+                                            if (report.conflictsResolved > 0) add("${report.conflictsResolved} conflict(s) resolved with evidence")
+                                            if (report.duplicatesVerified > 0) add("${report.duplicatesVerified} duplicate(s) AI-verified")
+                                            add("${report.proposalsAdded} evidence fix(es) ready")
+                                        }
+                                        bannerMessage = parts.joinToString(" · ")
                                         reloadKey++
+                                    }
+                                },
+                                onInvestigate = { proposal ->
+                                    if (investigatingProposalId == null) {
+                                        investigatingProposalId = proposal.id
+                                        bannerMessage = "AI searching archives & web records for ${proposal.personName}…"
+                                        scope.launch {
+                                            val report = when (proposal.kind) {
+                                                ProposalKind.CONFLICT -> GenealogyAiResearchEngine.investigateConflict(context, db, proposal)
+                                                ProposalKind.DUPLICATE -> GenealogyAiResearchEngine.investigateDuplicate(context, db, proposal)
+                                                ProposalKind.EVIDENCE -> GenealogyAiResearchEngine.researchPerson(context, db, proposal.personId)
+                                            }
+                                            investigatingProposalId = null
+                                            bannerMessage = report.error ?: report.summary ?: "AI check finished."
+                                            reloadKey++
+                                        }
                                     }
                                 },
                                 onApprove = { proposal ->
@@ -1035,10 +1059,12 @@ private fun GenealogyReviewTab(
     stats: GenealogyStats,
     hasGeminiKey: Boolean,
     agentBusy: Boolean,
+    investigatingProposalId: String?,
     filter: ProposalKind?,
     proposals: List<GenealogyProposal>,
     onFilterChange: (ProposalKind?) -> Unit,
     onRunNow: () -> Unit,
+    onInvestigate: (GenealogyProposal) -> Unit,
     onApprove: (GenealogyProposal) -> Unit,
     onReject: (GenealogyProposal) -> Unit,
     onOpenPerson: (String) -> Unit,
@@ -1072,7 +1098,7 @@ private fun GenealogyReviewTab(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "${stats.researchedCount} ancestors checked · ${if (hasGeminiKey) "Gemini ready" else "Add Gemini key in Settings"}",
+                    text = "${stats.researchedCount} ancestors checked · ${if (hasGeminiKey) "Gemini + Web Search ready" else "Add Gemini key in Settings"}",
                     color = GenMuted,
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.clickable(enabled = !hasGeminiKey, onClick = onOpenSettings),
@@ -1119,7 +1145,7 @@ private fun GenealogyReviewTab(
                 Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = GenGold, modifier = Modifier.size(28.dp))
                 Text("Queue is clear", color = GenIvory, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Tap Run now to scan your next priority ancestors across open archives and check your tree for duplicates or timeline conflicts.",
+                    "Tap Run now to let Gemini investigate conflicts, verify duplicates, and gather supporting records & photos for your approval.",
                     color = GenMuted,
                     style = MaterialTheme.typography.bodySmall,
                     textAlign = TextAlign.Center,
@@ -1129,6 +1155,9 @@ private fun GenealogyReviewTab(
             proposals.forEach { proposal ->
                 ProposalCard(
                     proposal = proposal,
+                    isInvestigating = investigatingProposalId == proposal.id,
+                    anyInvestigating = investigatingProposalId != null,
+                    onInvestigate = { onInvestigate(proposal) },
                     onApprove = { onApprove(proposal) },
                     onReject = { onReject(proposal) },
                     onOpenPerson = { onOpenPerson(proposal.personId) },
@@ -1163,6 +1192,9 @@ private fun FilterChipPill(label: String, selected: Boolean, accent: Color, onCl
 @Composable
 private fun ProposalCard(
     proposal: GenealogyProposal,
+    isInvestigating: Boolean,
+    anyInvestigating: Boolean,
+    onInvestigate: () -> Unit,
     onApprove: () -> Unit,
     onReject: () -> Unit,
     onOpenPerson: () -> Unit,
@@ -1174,9 +1206,10 @@ private fun ProposalCard(
         ProposalKind.DUPLICATE -> GenGold
         ProposalKind.CONFLICT -> GenCoral
     }
+    val isDuplicateAiVerified = proposal.kind == ProposalKind.DUPLICATE && proposal.sourceName != "Local Tree Audit"
     val badgeText = when (proposal.kind) {
         ProposalKind.EVIDENCE -> "${proposal.confidence}% CONFIDENCE · EVIDENCE"
-        ProposalKind.DUPLICATE -> "${proposal.confidence}% · LIKELY DUPLICATE"
+        ProposalKind.DUPLICATE -> if (isDuplicateAiVerified) "${proposal.confidence}% · AI VERIFIED" else "${proposal.confidence}% · LIKELY DUPLICATE"
         ProposalKind.CONFLICT -> "${proposal.confidence}% · CONFLICT"
     }
     val thumb by produceState<Bitmap?>(initialValue = null, proposal.capturedImagePath) {
@@ -1206,27 +1239,39 @@ private fun ProposalCard(
             Text(proposal.sourceName, color = GenMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
 
-        Text(
-            text = proposal.personName,
-            color = GenIvory,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.clickable(onClick = onOpenPerson),
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenPerson),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = proposal.personName,
+                color = GenIvory,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(Icons.Default.ChevronRight, contentDescription = "Open profile", tint = GenMuted, modifier = Modifier.size(18.dp))
+        }
 
         if (proposal.kind == ProposalKind.DUPLICATE && !proposal.secondaryPersonName.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(GenBackground.copy(alpha = 0.6f))
-                    .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(proposal.personName, color = GenIvory, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                Text("↔", color = GenGold, fontWeight = FontWeight.Bold)
-                Text(proposal.secondaryPersonName, color = GenIvory, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(GenBackground.copy(alpha = 0.6f))
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(proposal.personName, color = GenIvory, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Text("↔", color = GenGold, fontWeight = FontWeight.Bold)
+                    Text(proposal.secondaryPersonName, color = GenIvory, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                }
+                if (isDuplicateAiVerified && proposal.headline.isNotBlank()) {
+                    Text(proposal.headline, color = GenGold, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                }
             }
         } else {
             val changeLines = remember(proposal.proposedChangesJson, proposal.headline) {
@@ -1282,28 +1327,101 @@ private fun ProposalCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Button(
-                onClick = onApprove,
-                shape = RoundedCornerShape(999.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = GenBackground),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            ) {
-                Text(
-                    text = when (proposal.kind) {
-                        ProposalKind.EVIDENCE -> "Approve & Apply"
-                        ProposalKind.DUPLICATE -> "Merge Profiles"
-                        ProposalKind.CONFLICT -> "Mark Reviewed"
-                    },
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.labelMedium,
-                )
-            }
-            OutlinedButton(
-                onClick = onReject,
-                shape = RoundedCornerShape(999.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            ) {
-                Text(if (proposal.kind == ProposalKind.EVIDENCE) "Reject" else "Dismiss", color = GenMuted, style = MaterialTheme.typography.labelMedium)
+            when (proposal.kind) {
+                ProposalKind.CONFLICT -> {
+                    Button(
+                        enabled = !anyInvestigating,
+                        onClick = onInvestigate,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        if (isInvestigating) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = GenBackground)
+                        } else {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isInvestigating) "Researching…" else "Fix with AI",
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    OutlinedButton(
+                        enabled = !isInvestigating,
+                        onClick = onReject,
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text("Dismiss", color = GenMuted, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                ProposalKind.DUPLICATE -> {
+                    if (!isDuplicateAiVerified) {
+                        Button(
+                            enabled = !anyInvestigating,
+                            onClick = onInvestigate,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            if (isInvestigating) {
+                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = GenBackground)
+                            } else {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (isInvestigating) "Verifying…" else "Verify with AI",
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                        OutlinedButton(
+                            enabled = !isInvestigating,
+                            onClick = onApprove,
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Text("Merge", color = GenIvory, style = MaterialTheme.typography.labelMedium)
+                        }
+                    } else {
+                        Button(
+                            onClick = onApprove,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Text("Merge Profiles", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    OutlinedButton(
+                        enabled = !isInvestigating,
+                        onClick = onReject,
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Dismiss", color = GenMuted, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                ProposalKind.EVIDENCE -> {
+                    Button(
+                        onClick = onApprove,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = GenBackground),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        Text("Approve & Apply", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                    }
+                    OutlinedButton(
+                        onClick = onReject,
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text("Reject", color = GenMuted, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
             }
             Spacer(Modifier.weight(1f))
             if (proposal.sourceUrl.isNotBlank()) {

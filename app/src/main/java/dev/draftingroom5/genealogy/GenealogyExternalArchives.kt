@@ -52,16 +52,28 @@ internal object GenealogyExternalArchives {
         }
     }
 
+    private fun plausibleBirthYear(person: GenealogyPerson): Int? =
+        person.birthYear?.takeIf { it in 1400..2026 }
+
+    private fun plausibleDeathYear(person: GenealogyPerson): Int? {
+        val d = person.deathYear?.takeIf { it in 1400..2026 } ?: return null
+        val b = plausibleBirthYear(person)
+        if (b != null && (d < b || d - b > 112)) return null
+        return d
+    }
+
     internal fun searchWikiTree(person: GenealogyPerson): List<ArchiveFinding> {
         val last = person.surname.trim()
         val first = person.givenName.substringBefore(' ').trim()
         if (last.isBlank() || first.isBlank()) return emptyList()
+        val bYear = plausibleBirthYear(person)
+        val dYear = plausibleDeathYear(person)
         val params = buildString {
             append("https://api.wikitree.com/api.php?action=searchPerson&format=json&limit=5")
             append("&FirstName=").append(enc(first))
             append("&LastName=").append(enc(last))
-            person.birthYear?.let { append("&BirthDate=").append(it) }
-            person.deathYear?.let { append("&DeathDate=").append(it) }
+            bYear?.let { append("&BirthDate=").append(it) }
+            dYear?.let { append("&DeathDate=").append(it) }
             append("&fields=Id,Name,RealName,FirstName,LastNameAtBirth,BirthDate,DeathDate,BirthLocation,DeathLocation,PhotoData")
         }
         val text = httpGetText(params, 512_000)
@@ -103,9 +115,11 @@ internal object GenealogyExternalArchives {
         val queryParts = mutableListOf("\"${person.fullName}\"")
         person.birthPlace.substringAfterLast(',').trim().takeIf { it.length in 2..20 }?.let { queryParts.add(it) }
         val q = enc(queryParts.joinToString(" "))
+        val bYear = plausibleBirthYear(person)
+        val dYear = plausibleDeathYear(person)
         val yearFilter = buildString {
-            person.birthYear?.let { start ->
-                val end = (person.deathYear ?: (start + 85)).coerceAtMost(1963)
+            bYear?.let { start ->
+                val end = (dYear ?: (start + 85)).coerceAtMost(1963)
                 if (start <= 1963 && end >= start) append("&dates=$start/$end")
             }
         }
