@@ -1144,6 +1144,59 @@ internal val TodayTeam.shortMark: String get() = when (this) {
     TodayTeam.WISCONSIN_FOOTBALL, TodayTeam.WISCONSIN_BASKETBALL -> "WI"
 }
 
+@Composable
+internal fun TodayOnThisDayCard(
+    milestones: List<dev.draftingroom5.genealogy.OnThisDayMilestone>,
+    onOpenGenealogy: () -> Unit,
+) {
+    if (milestones.isEmpty()) return
+    val shape = RoundedCornerShape(18.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(TodayCardSurface.copy(alpha = 0.85f))
+            .border(1.dp, TodayBorder.copy(alpha = 0.65f), shape)
+            .clickable(onClick = onOpenGenealogy)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(TodayCopper))
+                Text(
+                    text = "ON THIS DAY IN YOUR TREE",
+                    color = TodayLavender,
+                    style = MaterialTheme.typography.labelSmall,
+                    letterSpacing = 1.3.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Icon(Icons.Default.ChevronRight, contentDescription = "Open Genealogy", tint = TodayCopper, modifier = Modifier.size(18.dp))
+        }
+        milestones.take(2).forEachIndexed { idx, item ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(item.title, color = TodayText, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(item.subtitle, color = TodayLavender.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                item.relationshipLabel?.let { rel ->
+                    Text(rel, color = TodayCopper, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (idx < milestones.take(2).lastIndex) HorizontalDivider(color = TodayBorder.copy(alpha = 0.4f))
+        }
+    }
+}
+
 private val TodayTeam.shortDisplayName: String get() = when (this) {
     TodayTeam.BREWERS -> "Brewers"
     TodayTeam.PACKERS -> "Packers"

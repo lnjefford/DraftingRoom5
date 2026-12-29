@@ -1,0 +1,1295 @@
+package dev.draftingroom5.genealogy
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import org.json.JSONObject
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.time.LocalDate
+import java.util.ArrayDeque
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Private, no-backup SQLite + FTS5 genealogy store sized for 127,000+ people.
+ * Keeps private family data out of Android cloud backup and supports fast offline search,
+ * windowed pedigree walks, tree auditing, merging, and GEDCOM 7.0 streaming export.
+ */
+internal class GenealogyDatabase private constructor(context: Context) {
+
+    private val baseDir = File(context.noBackupFilesDir, "genealogy").apply { mkdirs() }
+    val capturedMediaDir = File(baseDir, "captured_media").apply { mkdirs() }
+    private val helper = DbHelper(context.applicationContext, File(baseDir, "genealogy.db").absolutePath)
+
+    private val db: SQLiteDatabase get() = helper.writableDatabase
+
+    companion object {
+        @Volatile
+        private var instance: GenealogyDatabase? = null
+
+        fun get(context: Context): GenealogyDatabase =
+            instance ?: synchronized(this) {
+                instance ?: GenealogyDatabase(context.applicationContext).also { instance = it }
+            }
+    }
+
+    private class DbHelper(context: Context, dbPath: String) : SQLiteOpenHelper(context, dbPath, null, 1) {
+        override fun onConfigure(db: SQLiteDatabase) {
+            super.onConfigure(db)
+            db.enableWriteAheadLogging()
+        }
+
+        override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL("""
+                CREATE TABLE people (
+                    id TEXT PRIMARY KEY,
+                    full_name TEXT NOT NULL,
+                    given_name TEXT NOT NULL,
+                    surname TEXT NOT NULL,
+                    suffix TEXT NOT NULL DEFAULT '',
+                    aka TEXT NOT NULL DEFAULT '',
+                    sex TEXT NOT NULL DEFAULT 'U',
+                    birth_date TEXT NOT NULL DEFAULT '',
+                    birth_year INTEGER,
+                    birth_month INTEGER,
+                    birth_day INTEGER,
+                    birth_place TEXT NOT NULL DEFAULT '',
+                    death_date TEXT NOT NULL DEFAULT '',
+                    death_year INTEGER,
+                    death_month INTEGER,
+                    death_day INTEGER,
+                    death_place TEXT NOT NULL DEFAULT '',
+                    burial_date TEXT NOT NULL DEFAULT '',
+                    burial_place TEXT NOT NULL DEFAULT '',
+                    primary_photo_file TEXT NOT NULL DEFAULT '',
+                    primary_photo_local TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_people_surname ON people(surname COLLATE NOCASE, given_name COLLATE NOCASE)")
+            db.execSQL("CREATE INDEX idx_people_birth_md ON people(birth_month, birth_day)")
+            db.execSQL("CREATE INDEX idx_people_death_md ON people(death_month, death_day)")
+            db.execSQL("CREATE INDEX idx_people_birth_year ON people(birth_year)")
+
+            db.execSQL("""
+                CREATE VIRTUAL TABLE people_fts USING fts5(
+                    person_id UNINDEXED,
+                    full_name,
+                    aka,
+                    places,
+                    notes_preview,
+                    tokenize='unicode61'
+                )
+            """.trimIndent())
+
+            db.execSQL("""
+                CREATE TABLE families (
+                    id TEXT PRIMARY KEY,
+                    husband_id TEXT,
+                    wife_id TEXT,
+                    marriage_date TEXT NOT NULL DEFAULT '',
+                    marriage_year INTEGER,
+                    marriage_month INTEGER,
+                    marriage_day INTEGER,
+                    marriage_place TEXT NOT NULL DEFAULT '',
+                    divorced INTEGER NOT NULL DEFAULT 0,
+                    divorce_date TEXT NOT NULL DEFAULT ''
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_families_husb ON families(husband_id)")
+            db.execSQL("CREATE INDEX idx_families_wife ON families(wife_id)")
+            db.execSQL("CREATE INDEX idx_families_marr_md ON families(marriage_month, marriage_day)")
+
+            db.execSQL("""
+                CREATE TABLE family_children (
+                    family_id TEXT NOT NULL,
+                    child_id TEXT NOT NULL,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (family_id, child_id)
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_fc_child ON family_children(child_id)")
+
+            db.execSQL("""
+                CREATE TABLE events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id TEXT,
+                    family_id TEXT,
+                    tag TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    date_raw TEXT NOT NULL DEFAULT '',
+                    year INTEGER,
+                    month INTEGER,
+                    day INTEGER,
+                    place TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT ''
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_events_person ON events(person_id)")
+            db.execSQL("CREATE INDEX idx_events_family ON events(family_id)")
+
+            db.execSQL("""
+                CREATE TABLE notes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id TEXT NOT NULL,
+                    text TEXT NOT NULL
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_notes_owner ON notes(owner_id)")
+
+            db.execSQL("""
+                CREATE TABLE media (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id TEXT NOT NULL,
+                    file_path TEXT NOT NULL DEFAULT '',
+                    file_name TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    is_primary INTEGER NOT NULL DEFAULT 0,
+                    local_cached_path TEXT NOT NULL DEFAULT '',
+                    source_url TEXT NOT NULL DEFAULT ''
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_media_owner ON media(owner_id)")
+
+            db.execSQL("""
+                CREATE TABLE sources (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL DEFAULT '',
+                    publication TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT ''
+                )
+            """.trimIndent())
+
+            db.execSQL("""
+                CREATE TABLE proposals (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    person_id TEXT NOT NULL,
+                    person_name TEXT NOT NULL,
+                    secondary_person_id TEXT,
+                    secondary_person_name TEXT,
+                    confidence INTEGER NOT NULL,
+                    source_name TEXT NOT NULL,
+                    source_url TEXT NOT NULL DEFAULT '',
+                    headline TEXT NOT NULL,
+                    reasoning TEXT NOT NULL,
+                    proposed_changes_json TEXT NOT NULL DEFAULT '{}',
+                    captured_image_path TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_proposals_status ON proposals(status, created_at DESC)")
+
+            db.execSQL("""
+                CREATE TABLE researched (
+                    person_id TEXT PRIMARY KEY,
+                    checked_at INTEGER NOT NULL
+                )
+            """.trimIndent())
+
+            db.execSQL("""
+                CREATE TABLE meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """.trimIndent())
+        }
+
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    }
+
+    // --- Metadata helpers ---
+
+    fun getMeta(key: String): String? =
+        db.rawQuery("SELECT value FROM meta WHERE key = ?", arrayOf(key)).use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+
+    fun setMeta(key: String, value: String?) {
+        if (value == null) db.delete("meta", "key = ?", arrayOf(key))
+        else db.insertWithOnConflict("meta", null, ContentValues().apply {
+            put("key", key)
+            put("value", value)
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun stats(): GenealogyStats {
+        val people = countTable("people")
+        val families = countTable("families")
+        val notes = countTable("notes")
+        val media = countTable("media")
+        val pending = db.rawQuery("SELECT COUNT(*) FROM proposals WHERE status = 'PENDING'", null).use {
+            if (it.moveToFirst()) it.getInt(0) else 0
+        }
+        val researched = countTable("researched")
+        return GenealogyStats(
+            personCount = people,
+            familyCount = families,
+            noteCount = notes,
+            mediaCount = media,
+            pendingProposalCount = pending,
+            researchedCount = researched,
+            homePersonId = getMeta("home_person_id"),
+            photosFolderUri = getMeta("photos_folder_uri"),
+            lastImportFile = getMeta("last_import_file"),
+            lastBackupAtMillis = getMeta("last_backup_at")?.toLongOrNull(),
+            agentEnabled = getMeta("agent_enabled")?.toBooleanStrictOrNull() ?: true,
+            lastAgentRunAtMillis = getMeta("last_agent_run_at")?.toLongOrNull(),
+        )
+    }
+
+    private fun countTable(table: String): Int =
+        db.rawQuery("SELECT COUNT(*) FROM $table", null).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+
+    // --- Streaming GEDCOM 5.5.1 / 7.0 Import ---
+
+    fun importGedcom(
+        inputStream: InputStream,
+        sourceFileName: String,
+        onProgress: (people: Int, families: Int) -> Unit = { _, _ -> },
+    ): GedcomImportSummary {
+        val database = db
+        val personStmt = database.compileStatement("""
+            INSERT OR REPLACE INTO people (
+                id, full_name, given_name, surname, suffix, aka, sex,
+                birth_date, birth_year, birth_month, birth_day, birth_place,
+                death_date, death_year, death_month, death_day, death_place,
+                burial_date, burial_place, primary_photo_file, primary_photo_local, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """.trimIndent())
+        val ftsStmt = database.compileStatement(
+            "INSERT INTO people_fts (person_id, full_name, aka, places, notes_preview) VALUES (?,?,?,?,?)",
+        )
+        val familyStmt = database.compileStatement("""
+            INSERT OR REPLACE INTO families (
+                id, husband_id, wife_id, marriage_date, marriage_year, marriage_month, marriage_day,
+                marriage_place, divorced, divorce_date
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        """.trimIndent())
+        val childStmt = database.compileStatement(
+            "INSERT OR IGNORE INTO family_children (family_id, child_id, position) VALUES (?,?,?)",
+        )
+        val eventStmt = database.compileStatement("""
+            INSERT INTO events (person_id, family_id, tag, label, date_raw, year, month, day, place, description)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+        """.trimIndent())
+        val noteStmt = database.compileStatement("INSERT INTO notes (owner_id, text) VALUES (?,?)")
+        val mediaStmt = database.compileStatement("""
+            INSERT INTO media (owner_id, file_path, file_name, title, note, is_primary, local_cached_path, source_url)
+            VALUES (?,?,?,?,?,?,?,?)
+        """.trimIndent())
+        val sourceStmt = database.compileStatement(
+            "INSERT OR REPLACE INTO sources (id, title, author, publication, url) VALUES (?,?,?,?,?)",
+        )
+
+        var firstPersonId: String? = null
+        var opsInTx = 0
+
+        fun maybeCommitBatch() {
+            opsInTx++
+            if (opsInTx >= 2000) {
+                database.setTransactionSuccessful()
+                database.endTransaction()
+                database.beginTransactionNonExclusive()
+                opsInTx = 0
+            }
+        }
+
+        database.beginTransactionNonExclusive()
+        try {
+            listOf("people", "people_fts", "families", "family_children", "events", "notes", "media", "sources", "proposals", "researched")
+                .forEach { database.execSQL("DELETE FROM $it") }
+
+            val summary = GedcomCodec.importAuto(
+                inputStream = inputStream,
+                extractedMediaDir = capturedMediaDir,
+                sink = object : GedcomRecordSink {
+                    override fun onPerson(
+                        person: GenealogyPerson,
+                        events: List<GenealogyEvent>,
+                        notes: List<GenealogyNote>,
+                        media: List<GenealogyMedia>,
+                    ) {
+                        if (firstPersonId == null) firstPersonId = person.id
+                        val matchedLocal = person.primaryPhotoFileName.takeIf { it.isNotBlank() }?.let { fn ->
+                            File(capturedMediaDir, fn).takeIf { it.isFile }?.absolutePath.orEmpty()
+                        }.orEmpty()
+
+                        personStmt.clearBindings()
+                        personStmt.bindString(1, person.id)
+                        personStmt.bindString(2, person.fullName)
+                        personStmt.bindString(3, person.givenName)
+                        personStmt.bindString(4, person.surname)
+                        personStmt.bindString(5, person.suffix)
+                        personStmt.bindString(6, person.aka)
+                        personStmt.bindString(7, person.sex)
+                        personStmt.bindString(8, person.birthDate)
+                        bindNullableInt(personStmt, 9, person.birthYear)
+                        bindNullableInt(personStmt, 10, person.birthMonth)
+                        bindNullableInt(personStmt, 11, person.birthDay)
+                        personStmt.bindString(12, person.birthPlace)
+                        personStmt.bindString(13, person.deathDate)
+                        bindNullableInt(personStmt, 14, person.deathYear)
+                        bindNullableInt(personStmt, 15, person.deathMonth)
+                        bindNullableInt(personStmt, 16, person.deathDay)
+                        personStmt.bindString(17, person.deathPlace)
+                        personStmt.bindString(18, person.burialDate)
+                        personStmt.bindString(19, person.burialPlace)
+                        personStmt.bindString(20, person.primaryPhotoFileName)
+                        personStmt.bindString(21, matchedLocal)
+                        personStmt.bindLong(22, person.updatedAtMillis)
+                        personStmt.executeInsert()
+
+                        val places = listOf(person.birthPlace, person.deathPlace, person.burialPlace)
+                            .filter { it.isNotBlank() }.distinct().joinToString(" ")
+                        val notePreview = notes.firstOrNull()?.text?.take(320).orEmpty()
+                        ftsStmt.clearBindings()
+                        ftsStmt.bindString(1, person.id)
+                        ftsStmt.bindString(2, person.fullName)
+                        ftsStmt.bindString(3, person.aka)
+                        ftsStmt.bindString(4, places)
+                        ftsStmt.bindString(5, notePreview)
+                        ftsStmt.executeInsert()
+
+                        events.forEach { ev ->
+                            eventStmt.clearBindings()
+                            eventStmt.bindString(1, person.id)
+                            eventStmt.bindNull(2)
+                            eventStmt.bindString(3, ev.tag)
+                            eventStmt.bindString(4, ev.label)
+                            eventStmt.bindString(5, ev.dateRaw)
+                            bindNullableInt(eventStmt, 6, ev.year)
+                            bindNullableInt(eventStmt, 7, ev.month)
+                            bindNullableInt(eventStmt, 8, ev.day)
+                            eventStmt.bindString(9, ev.place)
+                            eventStmt.bindString(10, ev.description)
+                            eventStmt.executeInsert()
+                        }
+                        notes.forEach { note ->
+                            noteStmt.clearBindings()
+                            noteStmt.bindString(1, person.id)
+                            noteStmt.bindString(2, note.text)
+                            noteStmt.executeInsert()
+                        }
+                        media.forEach { m ->
+                            val localFile = m.fileName.takeIf { it.isNotBlank() }?.let { fn ->
+                                File(capturedMediaDir, fn).takeIf { it.isFile }?.absolutePath.orEmpty()
+                            }.orEmpty()
+                            mediaStmt.clearBindings()
+                            mediaStmt.bindString(1, person.id)
+                            mediaStmt.bindString(2, m.filePath)
+                            mediaStmt.bindString(3, m.fileName)
+                            mediaStmt.bindString(4, m.title)
+                            mediaStmt.bindString(5, m.note)
+                            mediaStmt.bindLong(6, if (m.isPrimary) 1L else 0L)
+                            mediaStmt.bindString(7, localFile)
+                            mediaStmt.bindString(8, m.sourceUrl)
+                            mediaStmt.executeInsert()
+                        }
+                        maybeCommitBatch()
+                    }
+
+                    override fun onFamily(
+                        family: GenealogyFamily,
+                        events: List<GenealogyEvent>,
+                        notes: List<GenealogyNote>,
+                    ) {
+                        familyStmt.clearBindings()
+                        familyStmt.bindString(1, family.id)
+                        bindNullableString(familyStmt, 2, family.husbandId)
+                        bindNullableString(familyStmt, 3, family.wifeId)
+                        familyStmt.bindString(4, family.marriageDate)
+                        bindNullableInt(familyStmt, 5, family.marriageYear)
+                        bindNullableInt(familyStmt, 6, family.marriageMonth)
+                        bindNullableInt(familyStmt, 7, family.marriageDay)
+                        familyStmt.bindString(8, family.marriagePlace)
+                        familyStmt.bindLong(9, if (family.divorced) 1L else 0L)
+                        familyStmt.bindString(10, family.divorceDate)
+                        familyStmt.executeInsert()
+
+                        family.childIds.forEachIndexed { idx, childId ->
+                            childStmt.clearBindings()
+                            childStmt.bindString(1, family.id)
+                            childStmt.bindString(2, childId)
+                            childStmt.bindLong(3, idx.toLong())
+                            childStmt.executeInsert()
+                        }
+                        events.forEach { ev ->
+                            eventStmt.clearBindings()
+                            eventStmt.bindNull(1)
+                            eventStmt.bindString(2, family.id)
+                            eventStmt.bindString(3, ev.tag)
+                            eventStmt.bindString(4, ev.label)
+                            eventStmt.bindString(5, ev.dateRaw)
+                            bindNullableInt(eventStmt, 6, ev.year)
+                            bindNullableInt(eventStmt, 7, ev.month)
+                            bindNullableInt(eventStmt, 8, ev.day)
+                            eventStmt.bindString(9, ev.place)
+                            eventStmt.bindString(10, ev.description)
+                            eventStmt.executeInsert()
+                        }
+                        notes.forEach { note ->
+                            noteStmt.clearBindings()
+                            noteStmt.bindString(1, family.id)
+                            noteStmt.bindString(2, note.text)
+                            noteStmt.executeInsert()
+                        }
+                        maybeCommitBatch()
+                    }
+
+                    override fun onSource(source: GenealogySourceRecord) {
+                        sourceStmt.clearBindings()
+                        sourceStmt.bindString(1, source.id)
+                        sourceStmt.bindString(2, source.title)
+                        sourceStmt.bindString(3, source.author)
+                        sourceStmt.bindString(4, source.publication)
+                        sourceStmt.bindString(5, source.url)
+                        sourceStmt.executeInsert()
+                    }
+                },
+                onProgress = onProgress,
+            )
+
+            database.setTransactionSuccessful()
+            database.endTransaction()
+
+            val existingHome = getMeta("home_person_id")?.takeIf { getPerson(it) != null }
+            if (existingHome == null && firstPersonId != null) {
+                setMeta("home_person_id", firstPersonId)
+            }
+            setMeta("last_import_file", sourceFileName)
+            return summary
+        } catch (t: Throwable) {
+            if (database.inTransaction()) database.endTransaction()
+            throw t
+        } finally {
+            personStmt.close()
+            ftsStmt.close()
+            familyStmt.close()
+            childStmt.close()
+            eventStmt.close()
+            noteStmt.close()
+            mediaStmt.close()
+            sourceStmt.close()
+        }
+    }
+
+    // --- Queries ---
+
+    fun getPerson(id: String): GenealogyPerson? =
+        db.rawQuery("SELECT * FROM people WHERE id = ?", arrayOf(id)).use { c ->
+            if (c.moveToFirst()) c.toPerson() else null
+        }
+
+    fun searchPeople(query: String, limit: Int = 50): List<GenealogyPerson> {
+        val clean = query.trim()
+        if (clean.isEmpty()) return emptyList()
+        val ftsTokens = clean.split(Regex("\\s+"))
+            .map { it.replace(Regex("[^\\p{L}\\p{N}]"), "") }
+            .filter { it.isNotEmpty() }
+        if (ftsTokens.isEmpty()) return emptyList()
+        val matchExpr = ftsTokens.joinToString(" ") { "$it*" }
+        val sql = """
+            SELECT p.* FROM people p
+            INNER JOIN people_fts f ON p.id = f.person_id
+            WHERE people_fts MATCH ?
+            ORDER BY bm25(people_fts), p.birth_year ASC
+            LIMIT ?
+        """.trimIndent()
+        return runCatching {
+            db.rawQuery(sql, arrayOf(matchExpr, limit.toString())).use { c ->
+                val list = mutableListOf<GenealogyPerson>()
+                while (c.moveToNext()) list.add(c.toPerson())
+                list
+            }
+        }.getOrElse {
+            val like = "%$clean%"
+            db.rawQuery(
+                "SELECT * FROM people WHERE full_name LIKE ? OR aka LIKE ? OR birth_place LIKE ? LIMIT ?",
+                arrayOf(like, like, like, limit.toString()),
+            ).use { c ->
+                val list = mutableListOf<GenealogyPerson>()
+                while (c.moveToNext()) list.add(c.toPerson())
+                list
+            }
+        }
+    }
+
+    fun getParentRoles(personId: String): List<Pair<String, String>> {
+        val sql = """
+            SELECT f.husband_id, f.wife_id FROM families f
+            INNER JOIN family_children fc ON f.id = fc.family_id
+            WHERE fc.child_id = ?
+        """.trimIndent()
+        val parents = mutableListOf<Pair<String, String>>()
+        db.rawQuery(sql, arrayOf(personId)).use { c ->
+            while (c.moveToNext()) {
+                c.getString(0)?.takeIf { it.isNotBlank() }?.let { parents.add(it to "FATHER") }
+                c.getString(1)?.takeIf { it.isNotBlank() }?.let { parents.add(it to "MOTHER") }
+            }
+        }
+        return parents.distinctBy { it.first }
+    }
+
+    fun getChildIds(personId: String): List<String> {
+        val sql = """
+            SELECT DISTINCT fc.child_id FROM family_children fc
+            INNER JOIN families f ON f.id = fc.family_id
+            WHERE f.husband_id = ? OR f.wife_id = ?
+            ORDER BY fc.position ASC
+        """.trimIndent()
+        val out = mutableListOf<String>()
+        db.rawQuery(sql, arrayOf(personId, personId)).use { c ->
+            while (c.moveToNext()) out.add(c.getString(0))
+        }
+        return out
+    }
+
+    fun getSpouseIds(personId: String): List<String> {
+        val out = mutableListOf<String>()
+        db.rawQuery(
+            "SELECT husband_id, wife_id FROM families WHERE husband_id = ? OR wife_id = ?",
+            arrayOf(personId, personId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val h = c.getString(0)
+                val w = c.getString(1)
+                if (h == personId && !w.isNullOrBlank()) out.add(w)
+                else if (w == personId && !h.isNullOrBlank()) out.add(h)
+            }
+        }
+        return out.distinct()
+    }
+
+    fun loadPedigree(rootId: String, generations: Int = 3): PedigreeNode? {
+        val person = getPerson(rootId) ?: return null
+        if (generations <= 1) return PedigreeNode(person)
+        val parentRoles = getParentRoles(rootId)
+        val fatherId = parentRoles.firstOrNull { it.second == "FATHER" }?.first
+        val motherId = parentRoles.firstOrNull { it.second == "MOTHER" }?.first
+        return PedigreeNode(
+            person = person,
+            father = fatherId?.let { loadPedigree(it, generations - 1) },
+            mother = motherId?.let { loadPedigree(it, generations - 1) },
+        )
+    }
+
+    fun getPersonDetail(personId: String): GenealogyPersonDetail? {
+        val person = getPerson(personId) ?: return null
+        val events = mutableListOf<GenealogyEvent>()
+        db.rawQuery("SELECT * FROM events WHERE person_id = ? ORDER BY COALESCE(year, 9999), COALESCE(month, 99), COALESCE(day, 99)", arrayOf(personId)).use { c ->
+            while (c.moveToNext()) events.add(c.toEvent())
+        }
+        val notes = mutableListOf<GenealogyNote>()
+        db.rawQuery("SELECT * FROM notes WHERE owner_id = ?", arrayOf(personId)).use { c ->
+            while (c.moveToNext()) notes.add(GenealogyNote(c.getLong(0), c.getString(1), c.getString(2)))
+        }
+        val media = mutableListOf<GenealogyMedia>()
+        db.rawQuery("SELECT * FROM media WHERE owner_id = ? ORDER BY is_primary DESC, id ASC", arrayOf(personId)).use { c ->
+            while (c.moveToNext()) media.add(c.toMedia())
+        }
+
+        val parentIds = getParentRoles(personId).map { it.first }
+        val parents = parentIds.mapNotNull(::getPerson)
+
+        // Families where this person is a spouse
+        val spouseGroups = mutableListOf<GenealogySpouseGroup>()
+        db.rawQuery(
+            "SELECT * FROM families WHERE husband_id = ? OR wife_id = ?",
+            arrayOf(personId, personId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val fam = c.toFamily(emptyList())
+                val spouseId = if (fam.husbandId == personId) fam.wifeId else fam.husbandId
+                val spouse = spouseId?.let(::getPerson)
+                val childIds = mutableListOf<String>()
+                db.rawQuery("SELECT child_id FROM family_children WHERE family_id = ? ORDER BY position ASC", arrayOf(fam.id)).use { cc ->
+                    while (cc.moveToNext()) childIds.add(cc.getString(0))
+                }
+                val children = childIds.mapNotNull(::getPerson)
+                spouseGroups.add(GenealogySpouseGroup(fam.copy(childIds = childIds), spouse, children))
+                // Add marriage event into timeline if present
+                if (fam.marriageDate.isNotBlank() || fam.marriagePlace.isNotBlank()) {
+                    events.add(
+                        GenealogyEvent(
+                            familyId = fam.id,
+                            tag = "MARR",
+                            label = "Marriage",
+                            dateRaw = fam.marriageDate,
+                            year = fam.marriageYear,
+                            month = fam.marriageMonth,
+                            day = fam.marriageDay,
+                            place = fam.marriagePlace,
+                            description = spouse?.let { "Married ${it.fullName}" }.orEmpty(),
+                        ),
+                    )
+                }
+            }
+        }
+
+        // Siblings (other children in the same parent families)
+        val siblingIds = LinkedHashSet<String>()
+        db.rawQuery(
+            "SELECT fc2.child_id FROM family_children fc1 INNER JOIN family_children fc2 ON fc1.family_id = fc2.family_id WHERE fc1.child_id = ? AND fc2.child_id != ?",
+            arrayOf(personId, personId),
+        ).use { c ->
+            while (c.moveToNext()) siblingIds.add(c.getString(0))
+        }
+        val siblings = siblingIds.mapNotNull(::getPerson)
+
+        val sortedEvents = events.sortedWith(compareBy({ it.year ?: 9999 }, { it.month ?: 99 }, { it.day ?: 99 }))
+        return GenealogyPersonDetail(person, sortedEvents, notes, media, parents, spouseGroups, siblings)
+    }
+
+    fun findRelationshipToHome(targetId: String): RelationshipResult? {
+        val homeId = getMeta("home_person_id") ?: return null
+        return GenealogyGraph.findRelationship(
+            homeId = homeId,
+            targetId = targetId,
+            getPerson = ::getPerson,
+            getParents = ::getParentRoles,
+            getChildren = ::getChildIds,
+            getSpouses = ::getSpouseIds,
+        )
+    }
+
+    fun onThisDay(date: LocalDate, limit: Int = 20): List<OnThisDayMilestone> {
+        val m = date.monthValue.toString()
+        val d = date.dayOfMonth.toString()
+        val yearNow = date.year
+        val homeId = getMeta("home_person_id")
+        val results = mutableListOf<Pair<Int, OnThisDayMilestone>>()
+
+        // Births on this day
+        db.rawQuery(
+            "SELECT * FROM people WHERE birth_month = ? AND birth_day = ? ORDER BY COALESCE(birth_year, 9999) DESC LIMIT 60",
+            arrayOf(m, d),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val p = c.toPerson()
+                val rel = if (homeId != null) findRelationshipToHome(p.id) else null
+                val priority = rel?.distance ?: 100
+                val yearsAgo = p.birthYear?.let { yearNow - it }?.takeIf { it >= 0 }
+                val sub = buildString {
+                    append("Born ")
+                    append(p.birthYear?.toString() ?: p.birthDate)
+                    if (yearsAgo != null) append(" · $yearsAgo yrs ago")
+                }
+                results.add(priority to OnThisDayMilestone(p.id, p.fullName, sub, p.birthYear, yearsAgo, MilestoneKind.BIRTH, rel?.label))
+            }
+        }
+
+        // Marriages on this day
+        db.rawQuery(
+            "SELECT * FROM families WHERE marriage_month = ? AND marriage_day = ? ORDER BY COALESCE(marriage_year, 9999) DESC LIMIT 30",
+            arrayOf(m, d),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val fam = c.toFamily(emptyList())
+                val h = fam.husbandId?.let(::getPerson)
+                val w = fam.wifeId?.let(::getPerson)
+                val primary = h ?: w ?: continue
+                val title = when {
+                    h != null && w != null -> "${h.givenName.ifBlank { h.fullName }} & ${w.givenName.ifBlank { w.fullName }} ${h.surname}".trim()
+                    else -> primary.fullName
+                }
+                val rel = if (homeId != null) findRelationshipToHome(primary.id) else null
+                val priority = (rel?.distance ?: 100)
+                val yearsAgo = fam.marriageYear?.let { yearNow - it }?.takeIf { it >= 0 }
+                val sub = buildString {
+                    append("Married ")
+                    append(fam.marriageYear?.toString() ?: fam.marriageDate)
+                    if (yearsAgo != null) append(" · $yearsAgo yrs ago")
+                }
+                results.add(priority to OnThisDayMilestone(primary.id, title, sub, fam.marriageYear, yearsAgo, MilestoneKind.ANNIVERSARY, rel?.label))
+            }
+        }
+
+        return results.sortedWith(compareBy<Pair<Int, OnThisDayMilestone>>({ it.first }, { -(it.second.year ?: 0) }))
+            .map { it.second }
+            .distinctBy { "${it.kind}:${it.personId}" }
+            .take(limit)
+    }
+
+    // --- Priority Queue for Background Research Agent ---
+
+    fun nextResearchTargets(limit: Int = 5): List<GenealogyPerson> {
+        val checked = HashSet<String>()
+        db.rawQuery("SELECT person_id FROM researched", null).use { c ->
+            while (c.moveToNext()) checked.add(c.getString(0))
+        }
+        val homeId = getMeta("home_person_id")
+        val picked = mutableListOf<GenealogyPerson>()
+        if (homeId != null) {
+            val visited = HashSet<String>().apply { add(homeId) }
+            val queue = ArrayDeque<String>().apply { add(homeId) }
+            while (queue.isNotEmpty() && picked.size < limit) {
+                val id = queue.removeFirst()
+                val person = getPerson(id)
+                if (person != null && id !in checked && isResearchWorthy(person)) {
+                    picked.add(person)
+                }
+                for ((pid, _) in getParentRoles(id)) {
+                    if (visited.add(pid)) queue.add(pid)
+                }
+                if (visited.size < 400) {
+                    for (sid in getSpouseIds(id)) {
+                        if (visited.add(sid)) queue.add(sid)
+                    }
+                }
+            }
+        }
+        if (picked.size < limit) {
+            val remaining = limit - picked.size
+            val sql = """
+                SELECT p.* FROM people p
+                LEFT JOIN researched r ON p.id = r.person_id
+                WHERE r.person_id IS NULL AND p.birth_year IS NOT NULL AND p.birth_year <= 1945
+                ORDER BY p.birth_year DESC
+                LIMIT ?
+            """.trimIndent()
+            db.rawQuery(sql, arrayOf(remaining.toString())).use { c ->
+                while (c.moveToNext()) {
+                    val p = c.toPerson()
+                    if (picked.none { it.id == p.id }) picked.add(p)
+                }
+            }
+        }
+        return picked
+    }
+
+    private fun isResearchWorthy(person: GenealogyPerson): Boolean {
+        // Focus public-archive searches on deceased or historical ancestors (privacy + public record availability).
+        val by = person.birthYear
+        return person.deathYear != null || person.deathDate.isNotBlank() || (by != null && by <= 1945)
+    }
+
+    fun markResearched(personId: String) {
+        db.insertWithOnConflict("researched", null, ContentValues().apply {
+            put("person_id", personId)
+            put("checked_at", System.currentTimeMillis())
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    // --- Local Offline Tree Health Audit (Conflicts + Duplicates) ---
+
+    fun runLocalAudit(maxProposalsToAdd: Int = 40): Int {
+        var added = 0
+        val homeId = getMeta("home_person_id")
+
+        // 1. Audit ancestors & relatives near Home first, then sample broader tree for timeline conflicts.
+        val candidateIds = LinkedHashSet<String>()
+        if (homeId != null) {
+            val queue = ArrayDeque<String>().apply { add(homeId) }
+            while (queue.isNotEmpty() && candidateIds.size < 600) {
+                val id = queue.removeFirst()
+                if (!candidateIds.add(id)) continue
+                getParentRoles(id).forEach { (pid, _) -> if (pid !in candidateIds) queue.add(pid) }
+                getChildIds(id).forEach { cid -> if (cid !in candidateIds && candidateIds.size < 600) queue.add(cid) }
+            }
+        }
+        // Also find obvious global SQL conflicts (death < birth or lifespan > 112)
+        db.rawQuery(
+            "SELECT id FROM people WHERE birth_year IS NOT NULL AND death_year IS NOT NULL AND (death_year < birth_year OR death_year - birth_year > 112) LIMIT 40",
+            null,
+        ).use { c -> while (c.moveToNext()) candidateIds.add(c.getString(0)) }
+
+        for (id in candidateIds) {
+            if (added >= maxProposalsToAdd) break
+            val p = getPerson(id) ?: continue
+            val parents = getParentRoles(id).mapNotNull { getPerson(it.first) }
+            val marriageYears = mutableListOf<Int>()
+            db.rawQuery(
+                "SELECT marriage_year FROM families WHERE (husband_id = ? OR wife_id = ?) AND marriage_year IS NOT NULL",
+                arrayOf(id, id),
+            ).use { c -> while (c.moveToNext()) marriageYears.add(c.getInt(0)) }
+
+            GenealogyGraph.auditPerson(p, parents, marriageYears).forEach { conflict ->
+                val propId = "conflict:${conflict.personId}:${conflict.headline.hashCode()}"
+                if (insertProposalIfNew(
+                        GenealogyProposal(
+                            id = propId,
+                            kind = ProposalKind.CONFLICT,
+                            personId = conflict.personId,
+                            personName = "${p.fullName} (${p.lifespanLabel})",
+                            confidence = conflict.confidence,
+                            sourceName = "Local Tree Audit",
+                            headline = conflict.headline,
+                            reasoning = conflict.reasoning,
+                        ),
+                    )
+                ) added++
+            }
+        }
+
+        // 2. Fast indexed duplicate scan across surname + birth year buckets
+        val dupSql = """
+            SELECT p1.id, p2.id
+            FROM people p1
+            INNER JOIN people p2
+              ON p1.surname = p2.surname COLLATE NOCASE
+              AND p1.id < p2.id
+              AND p1.birth_year IS NOT NULL AND p2.birth_year IS NOT NULL
+              AND ABS(p1.birth_year - p2.birth_year) <= 2
+            WHERE p1.surname != ''
+            LIMIT 250
+        """.trimIndent()
+        db.rawQuery(dupSql, null).use { c ->
+            while (c.moveToNext() && added < maxProposalsToAdd) {
+                val a = getPerson(c.getString(0)) ?: continue
+                val b = getPerson(c.getString(1)) ?: continue
+                val match = GenealogyGraph.scoreDuplicatePair(a, b) ?: continue
+                val propId = "dup:${match.primaryId}:${match.secondaryId}"
+                if (insertProposalIfNew(
+                        GenealogyProposal(
+                            id = propId,
+                            kind = ProposalKind.DUPLICATE,
+                            personId = match.primaryId,
+                            personName = match.primaryName,
+                            secondaryPersonId = match.secondaryId,
+                            secondaryPersonName = match.secondaryName,
+                            confidence = match.confidence,
+                            sourceName = "Local Tree Audit",
+                            headline = "Likely duplicate profiles",
+                            reasoning = match.reasoning,
+                        ),
+                    )
+                ) added++
+            }
+        }
+        return added
+    }
+
+    // --- Proposals (Review Queue) ---
+
+    fun insertProposalIfNew(proposal: GenealogyProposal): Boolean {
+        val exists = db.rawQuery("SELECT 1 FROM proposals WHERE id = ?", arrayOf(proposal.id)).use { it.moveToFirst() }
+        if (exists) return false
+        db.insert("proposals", null, ContentValues().apply {
+            put("id", proposal.id)
+            put("kind", proposal.kind.name)
+            put("status", proposal.status.name)
+            put("person_id", proposal.personId)
+            put("person_name", proposal.personName)
+            put("secondary_person_id", proposal.secondaryPersonId)
+            put("secondary_person_name", proposal.secondaryPersonName)
+            put("confidence", proposal.confidence)
+            put("source_name", proposal.sourceName)
+            put("source_url", proposal.sourceUrl)
+            put("headline", proposal.headline)
+            put("reasoning", proposal.reasoning)
+            put("proposed_changes_json", proposal.proposedChangesJson)
+            put("captured_image_path", proposal.capturedImagePath)
+            put("created_at", proposal.createdAtMillis)
+        })
+        return true
+    }
+
+    fun getPendingProposals(kind: ProposalKind? = null, limit: Int = 100): List<GenealogyProposal> {
+        val sql = if (kind == null) {
+            "SELECT * FROM proposals WHERE status = 'PENDING' ORDER BY confidence DESC, created_at DESC LIMIT ?"
+        } else {
+            "SELECT * FROM proposals WHERE status = 'PENDING' AND kind = ? ORDER BY confidence DESC, created_at DESC LIMIT ?"
+        }
+        val args = if (kind == null) arrayOf(limit.toString()) else arrayOf(kind.name, limit.toString())
+        val list = mutableListOf<GenealogyProposal>()
+        db.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) list.add(c.toProposal())
+        }
+        return list
+    }
+
+    fun rejectProposal(proposalId: String) {
+        db.update(
+            "proposals",
+            ContentValues().apply { put("status", ProposalStatus.REJECTED.name) },
+            "id = ?",
+            arrayOf(proposalId),
+        )
+    }
+
+    fun approveProposal(proposalId: String): Boolean {
+        val proposal = db.rawQuery("SELECT * FROM proposals WHERE id = ?", arrayOf(proposalId)).use { c ->
+            if (c.moveToFirst()) c.toProposal() else null
+        } ?: return false
+
+        when (proposal.kind) {
+            ProposalKind.DUPLICATE -> {
+                val secondary = proposal.secondaryPersonId
+                if (!secondary.isNullOrBlank()) mergePeople(proposal.personId, secondary)
+            }
+            ProposalKind.EVIDENCE -> {
+                applyEvidenceChanges(proposal)
+            }
+            ProposalKind.CONFLICT -> {
+                // Conflict acknowledged/cleared; user can also edit directly on profile.
+            }
+        }
+        db.update(
+            "proposals",
+            ContentValues().apply { put("status", ProposalStatus.APPROVED.name) },
+            "id = ?",
+            arrayOf(proposalId),
+        )
+        return true
+    }
+
+    private fun applyEvidenceChanges(proposal: GenealogyProposal) {
+        val person = getPerson(proposal.personId) ?: return
+        val changes = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrDefault(JSONObject())
+        var updated = person
+        changes.optString("birthDate").takeIf { it.isNotBlank() }?.let { raw ->
+            val parsed = parseGedcomDate(raw)
+            updated = updated.copy(birthDate = raw, birthYear = parsed.year ?: updated.birthYear, birthMonth = parsed.month ?: updated.birthMonth, birthDay = parsed.day ?: updated.birthDay)
+        }
+        changes.optString("birthPlace").takeIf { it.isNotBlank() }?.let { updated = updated.copy(birthPlace = it) }
+        changes.optString("deathDate").takeIf { it.isNotBlank() }?.let { raw ->
+            val parsed = parseGedcomDate(raw)
+            updated = updated.copy(deathDate = raw, deathYear = parsed.year ?: updated.deathYear, deathMonth = parsed.month ?: updated.deathMonth, deathDay = parsed.day ?: updated.deathDay)
+        }
+        changes.optString("deathPlace").takeIf { it.isNotBlank() }?.let { updated = updated.copy(deathPlace = it) }
+        if (proposal.capturedImagePath.isNotBlank()) {
+            val fileName = extractFileName(proposal.capturedImagePath)
+            addMedia(
+                GenealogyMedia(
+                    ownerId = person.id,
+                    filePath = "media/$fileName",
+                    fileName = fileName,
+                    title = changes.optString("mediaTitle").ifBlank { "${proposal.sourceName}: ${proposal.headline}" },
+                    note = proposal.reasoning,
+                    isPrimary = person.primaryPhotoLocalPath.isBlank(),
+                    localCachedPath = proposal.capturedImagePath,
+                    sourceUrl = proposal.sourceUrl,
+                ),
+            )
+            if (updated.primaryPhotoLocalPath.isBlank()) {
+                updated = updated.copy(primaryPhotoFileName = fileName, primaryPhotoLocalPath = proposal.capturedImagePath)
+            }
+        }
+        if (updated != person) updatePerson(updated)
+
+        val noteText = changes.optString("note").takeIf { it.isNotBlank() }
+            ?: "${proposal.headline}\nSource: ${proposal.sourceName}${if (proposal.sourceUrl.isNotBlank()) " (${proposal.sourceUrl})" else ""}\n${proposal.reasoning}"
+        addNote(person.id, noteText)
+
+        val marrDate = changes.optString("marriageDate").takeIf { it.isNotBlank() }
+        val marrPlace = changes.optString("marriagePlace").takeIf { it.isNotBlank() }
+        if (marrDate != null || marrPlace != null) {
+            addEvent(
+                GenealogyEvent(
+                    personId = person.id,
+                    tag = "MARR",
+                    label = "Marriage",
+                    dateRaw = marrDate.orEmpty(),
+                    year = parseGedcomDate(marrDate).year,
+                    month = parseGedcomDate(marrDate).month,
+                    day = parseGedcomDate(marrDate).day,
+                    place = marrPlace.orEmpty(),
+                    description = "Verified via ${proposal.sourceName}",
+                ),
+            )
+        }
+    }
+
+    // --- In-App Editing & Merging ---
+
+    fun updatePerson(person: GenealogyPerson) {
+        val values = ContentValues().apply {
+            put("full_name", person.fullName)
+            put("given_name", person.givenName)
+            put("surname", person.surname)
+            put("suffix", person.suffix)
+            put("aka", person.aka)
+            put("sex", person.sex)
+            put("birth_date", person.birthDate)
+            putNullableInt("birth_year", person.birthYear)
+            putNullableInt("birth_month", person.birthMonth)
+            putNullableInt("birth_day", person.birthDay)
+            put("birth_place", person.birthPlace)
+            put("death_date", person.deathDate)
+            putNullableInt("death_year", person.deathYear)
+            putNullableInt("death_month", person.deathMonth)
+            putNullableInt("death_day", person.deathDay)
+            put("death_place", person.deathPlace)
+            put("burial_date", person.burialDate)
+            put("burial_place", person.burialPlace)
+            put("primary_photo_file", person.primaryPhotoFileName)
+            put("primary_photo_local", person.primaryPhotoLocalPath)
+            put("updated_at", System.currentTimeMillis())
+        }
+        db.update("people", values, "id = ?", arrayOf(person.id))
+        refreshFtsRow(person.id)
+    }
+
+    fun addNote(ownerId: String, text: String) {
+        if (text.isBlank()) return
+        db.insert("notes", null, ContentValues().apply {
+            put("owner_id", ownerId)
+            put("text", text.trim())
+        })
+        refreshFtsRow(ownerId)
+    }
+
+    fun addEvent(event: GenealogyEvent) {
+        db.insert("events", null, ContentValues().apply {
+            put("person_id", event.personId)
+            put("family_id", event.familyId)
+            put("tag", event.tag)
+            put("label", event.label)
+            put("date_raw", event.dateRaw)
+            putNullableInt("year", event.year)
+            putNullableInt("month", event.month)
+            putNullableInt("day", event.day)
+            put("place", event.place)
+            put("description", event.description)
+        })
+    }
+
+    fun addMedia(media: GenealogyMedia) {
+        db.insert("media", null, ContentValues().apply {
+            put("owner_id", media.ownerId)
+            put("file_path", media.filePath)
+            put("file_name", media.fileName)
+            put("title", media.title)
+            put("note", media.note)
+            put("is_primary", if (media.isPrimary) 1 else 0)
+            put("local_cached_path", media.localCachedPath)
+            put("source_url", media.sourceUrl)
+        })
+    }
+
+    fun mergePeople(keepId: String, mergeId: String): Boolean {
+        if (keepId == mergeId) return false
+        val keep = getPerson(keepId) ?: return false
+        val merge = getPerson(mergeId) ?: return false
+        db.beginTransactionNonExclusive()
+        try {
+            val combined = keep.copy(
+                aka = keep.aka.ifBlank { merge.aka },
+                birthDate = keep.birthDate.ifBlank { merge.birthDate },
+                birthYear = keep.birthYear ?: merge.birthYear,
+                birthMonth = keep.birthMonth ?: merge.birthMonth,
+                birthDay = keep.birthDay ?: merge.birthDay,
+                birthPlace = keep.birthPlace.ifBlank { merge.birthPlace },
+                deathDate = keep.deathDate.ifBlank { merge.deathDate },
+                deathYear = keep.deathYear ?: merge.deathYear,
+                deathMonth = keep.deathMonth ?: merge.deathMonth,
+                deathDay = keep.deathDay ?: merge.deathDay,
+                deathPlace = keep.deathPlace.ifBlank { merge.deathPlace },
+                burialDate = keep.burialDate.ifBlank { merge.burialDate },
+                burialPlace = keep.burialPlace.ifBlank { merge.burialPlace },
+                primaryPhotoFileName = keep.primaryPhotoFileName.ifBlank { merge.primaryPhotoFileName },
+                primaryPhotoLocalPath = keep.primaryPhotoLocalPath.ifBlank { merge.primaryPhotoLocalPath },
+            )
+            updatePerson(combined)
+            db.execSQL("UPDATE events SET person_id = ? WHERE person_id = ?", arrayOf(keepId, mergeId))
+            db.execSQL("UPDATE notes SET owner_id = ? WHERE owner_id = ?", arrayOf(keepId, mergeId))
+            db.execSQL("UPDATE media SET owner_id = ? WHERE owner_id = ?", arrayOf(keepId, mergeId))
+            db.execSQL("UPDATE families SET husband_id = ? WHERE husband_id = ?", arrayOf(keepId, mergeId))
+            db.execSQL("UPDATE families SET wife_id = ? WHERE wife_id = ?", arrayOf(keepId, mergeId))
+            db.execSQL("INSERT OR IGNORE INTO family_children (family_id, child_id, position) SELECT family_id, ?, position FROM family_children WHERE child_id = ?", arrayOf(keepId, mergeId))
+            db.execSQL("DELETE FROM family_children WHERE child_id = ?", arrayOf(mergeId))
+            db.execSQL("DELETE FROM people WHERE id = ?", arrayOf(mergeId))
+            db.execSQL("DELETE FROM people_fts WHERE person_id = ?", arrayOf(mergeId))
+            if (getMeta("home_person_id") == mergeId) setMeta("home_person_id", keepId)
+            refreshFtsRow(keepId)
+            db.setTransactionSuccessful()
+            return true
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun refreshFtsRow(personId: String) {
+        val person = getPerson(personId) ?: return
+        val notePreview = db.rawQuery("SELECT text FROM notes WHERE owner_id = ? LIMIT 1", arrayOf(personId)).use { c ->
+            if (c.moveToFirst()) c.getString(0).take(320) else ""
+        }
+        val places = listOf(person.birthPlace, person.deathPlace, person.burialPlace)
+            .filter { it.isNotBlank() }.distinct().joinToString(" ")
+        db.execSQL("DELETE FROM people_fts WHERE person_id = ?", arrayOf(personId))
+        db.execSQL(
+            "INSERT INTO people_fts (person_id, full_name, aka, places, notes_preview) VALUES (?,?,?,?,?)",
+            arrayOf(personId, person.fullName, person.aka, places, notePreview),
+        )
+    }
+
+    // --- Streaming GEDCOM 7.0 (.ged & .gdz) Export ---
+
+    fun exportGedcom7(outputStream: OutputStream, asGdzArchive: Boolean) {
+        val capturedFiles = capturedMediaDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val writeBody: (OutputStream) -> Unit = { out ->
+            GedcomCodec.writeGedcom7(
+                outputStream = out,
+                forEachPerson = { emit ->
+                    db.rawQuery("SELECT * FROM people ORDER BY id ASC", null).use { c ->
+                        while (c.moveToNext()) {
+                            val person = c.toPerson()
+                            val events = mutableListOf<GenealogyEvent>()
+                            db.rawQuery("SELECT * FROM events WHERE person_id = ?", arrayOf(person.id)).use { ec ->
+                                while (ec.moveToNext()) events.add(ec.toEvent())
+                            }
+                            val notes = mutableListOf<GenealogyNote>()
+                            db.rawQuery("SELECT * FROM notes WHERE owner_id = ?", arrayOf(person.id)).use { nc ->
+                                while (nc.moveToNext()) notes.add(GenealogyNote(nc.getLong(0), nc.getString(1), nc.getString(2)))
+                            }
+                            val media = mutableListOf<GenealogyMedia>()
+                            db.rawQuery("SELECT * FROM media WHERE owner_id = ?", arrayOf(person.id)).use { mc ->
+                                while (mc.moveToNext()) media.add(mc.toMedia())
+                            }
+                            val famc = mutableListOf<String>()
+                            db.rawQuery("SELECT family_id FROM family_children WHERE child_id = ?", arrayOf(person.id)).use { fc ->
+                                while (fc.moveToNext()) famc.add(fc.getString(0))
+                            }
+                            val fams = mutableListOf<String>()
+                            db.rawQuery("SELECT id FROM families WHERE husband_id = ? OR wife_id = ?", arrayOf(person.id, person.id)).use { fs ->
+                                while (fs.moveToNext()) fams.add(fs.getString(0))
+                            }
+                            emit(person, events, notes, media, famc, fams)
+                        }
+                    }
+                },
+                forEachFamily = { emit ->
+                    db.rawQuery("SELECT * FROM families ORDER BY id ASC", null).use { c ->
+                        while (c.moveToNext()) {
+                            val famId = c.getString(0)
+                            val children = mutableListOf<String>()
+                            db.rawQuery("SELECT child_id FROM family_children WHERE family_id = ? ORDER BY position ASC", arrayOf(famId)).use { cc ->
+                                while (cc.moveToNext()) children.add(cc.getString(0))
+                            }
+                            val notes = mutableListOf<GenealogyNote>()
+                            db.rawQuery("SELECT * FROM notes WHERE owner_id = ?", arrayOf(famId)).use { nc ->
+                                while (nc.moveToNext()) notes.add(GenealogyNote(nc.getLong(0), nc.getString(1), nc.getString(2)))
+                            }
+                            emit(c.toFamily(children), notes)
+                        }
+                    }
+                },
+                forEachSource = { emit ->
+                    db.rawQuery("SELECT * FROM sources ORDER BY id ASC", null).use { c ->
+                        while (c.moveToNext()) {
+                            emit(GenealogySourceRecord(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4)))
+                        }
+                    }
+                },
+                mediaArchivePathMapper = { m ->
+                    if (asGdzArchive && m.localCachedPath.isNotBlank() && File(m.localCachedPath).isFile) {
+                        "media/${File(m.localCachedPath).name}"
+                    } else m.filePath.ifBlank { m.fileName }
+                },
+            )
+        }
+        if (asGdzArchive) {
+            GedcomCodec.writeGdzArchive(outputStream, capturedFiles, writeBody)
+        } else {
+            writeBody(outputStream)
+        }
+        setMeta("last_backup_at", System.currentTimeMillis().toString())
+    }
+
+    fun newId(prefix: String): String = "@$prefix${UUID.randomUUID().toString().replace("-", "").take(10).uppercase(Locale.ROOT)}@"
+
+    // --- Cursor mapping helpers ---
+
+    private fun Cursor.toPerson() = GenealogyPerson(
+        id = getString(0),
+        fullName = getString(1),
+        givenName = getString(2),
+        surname = getString(3),
+        suffix = getString(4),
+        aka = getString(5),
+        sex = getString(6),
+        birthDate = getString(7),
+        birthYear = if (isNull(8)) null else getInt(8),
+        birthMonth = if (isNull(9)) null else getInt(9),
+        birthDay = if (isNull(10)) null else getInt(10),
+        birthPlace = getString(11),
+        deathDate = getString(12),
+        deathYear = if (isNull(13)) null else getInt(13),
+        deathMonth = if (isNull(14)) null else getInt(14),
+        deathDay = if (isNull(15)) null else getInt(15),
+        deathPlace = getString(16),
+        burialDate = getString(17),
+        burialPlace = getString(18),
+        primaryPhotoFileName = getString(19),
+        primaryPhotoLocalPath = getString(20),
+        updatedAtMillis = getLong(21),
+    )
+
+    private fun Cursor.toFamily(childIds: List<String>) = GenealogyFamily(
+        id = getString(0),
+        husbandId = if (isNull(1)) null else getString(1),
+        wifeId = if (isNull(2)) null else getString(2),
+        marriageDate = getString(3),
+        marriageYear = if (isNull(4)) null else getInt(4),
+        marriageMonth = if (isNull(5)) null else getInt(5),
+        marriageDay = if (isNull(6)) null else getInt(6),
+        marriagePlace = getString(7),
+        divorced = getInt(8) != 0,
+        divorceDate = getString(9),
+        childIds = childIds,
+    )
+
+    private fun Cursor.toEvent() = GenealogyEvent(
+        id = getLong(0),
+        personId = if (isNull(1)) null else getString(1),
+        familyId = if (isNull(2)) null else getString(2),
+        tag = getString(3),
+        label = getString(4),
+        dateRaw = getString(5),
+        year = if (isNull(6)) null else getInt(6),
+        month = if (isNull(7)) null else getInt(7),
+        day = if (isNull(8)) null else getInt(8),
+        place = getString(9),
+        description = getString(10),
+    )
+
+    private fun Cursor.toMedia() = GenealogyMedia(
+        id = getLong(0),
+        ownerId = getString(1),
+        filePath = getString(2),
+        fileName = getString(3),
+        title = getString(4),
+        note = getString(5),
+        isPrimary = getInt(6) != 0,
+        localCachedPath = getString(7),
+        sourceUrl = getString(8),
+    )
+
+    private fun Cursor.toProposal() = GenealogyProposal(
+        id = getString(0),
+        kind = runCatching { ProposalKind.valueOf(getString(1)) }.getOrDefault(ProposalKind.EVIDENCE),
+        status = runCatching { ProposalStatus.valueOf(getString(2)) }.getOrDefault(ProposalStatus.PENDING),
+        personId = getString(3),
+        personName = getString(4),
+        secondaryPersonId = if (isNull(5)) null else getString(5),
+        secondaryPersonName = if (isNull(6)) null else getString(6),
+        confidence = getInt(7),
+        sourceName = getString(8),
+        sourceUrl = getString(9),
+        headline = getString(10),
+        reasoning = getString(11),
+        proposedChangesJson = getString(12),
+        capturedImagePath = getString(13),
+        createdAtMillis = getLong(14),
+    )
+
+    private fun ContentValues.putNullableInt(key: String, value: Int?) {
+        if (value == null) putNull(key) else put(key, value)
+    }
+
+    private fun bindNullableInt(stmt: android.database.sqlite.SQLiteStatement, index: Int, value: Int?) {
+        if (value == null) stmt.bindNull(index) else stmt.bindLong(index, value.toLong())
+    }
+
+    private fun bindNullableString(stmt: android.database.sqlite.SQLiteStatement, index: Int, value: String?) {
+        if (value == null) stmt.bindNull(index) else stmt.bindString(index, value)
+    }
+}

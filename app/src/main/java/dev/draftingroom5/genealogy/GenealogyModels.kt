@@ -1,0 +1,273 @@
+package dev.draftingroom5.genealogy
+
+import java.util.Locale
+
+internal data class ParsedGedcomDate(
+    val raw: String,
+    val year: Int?,
+    val month: Int?,
+    val day: Int?,
+    val approximate: Boolean = false,
+)
+
+private val GEDCOM_MONTHS = mapOf(
+    "JAN" to 1, "FEB" to 2, "MAR" to 3, "APR" to 4,
+    "MAY" to 5, "JUN" to 6, "JUL" to 7, "AUG" to 8,
+    "SEP" to 9, "OCT" to 10, "NOV" to 11, "DEC" to 12,
+    "JANUARY" to 1, "FEBRUARY" to 2, "MARCH" to 3, "APRIL" to 4,
+    "JUNE" to 6, "JULY" to 7, "AUGUST" to 8, "SEPTEMBER" to 9,
+    "OCTOBER" to 10, "NOVEMBER" to 11, "DECEMBER" to 12,
+)
+
+private val YEAR_REGEX = Regex("\\b(1\\d{3}|20\\d{2}|[5-9]\\d{2})\\b")
+private val DAY_MONTH_YEAR_REGEX = Regex("\\b(\\d{1,2})\\s+([A-Z]{3,9})\\s+(\\d{3,4})\\b")
+private val MONTH_DAY_YEAR_REGEX = Regex("\\b([A-Z]{3,9})\\s+(\\d{1,2}),?\\s+(\\d{3,4})\\b")
+private val MONTH_YEAR_REGEX = Regex("\\b([A-Z]{3,9})\\s+(\\d{3,4})\\b")
+private val ISO_DATE_REGEX = Regex("\\b(\\d{4})-(\\d{2})-(\\d{2})\\b")
+
+internal fun parseGedcomDate(raw: String?): ParsedGedcomDate {
+    val clean = raw?.trim().orEmpty()
+    if (clean.isEmpty()) return ParsedGedcomDate("", null, null, null)
+    val upper = clean.uppercase(Locale.ROOT)
+    val approx = upper.startsWith("ABT") || upper.startsWith("EST") || upper.startsWith("CAL") ||
+        upper.startsWith("BEF") || upper.startsWith("AFT") || upper.startsWith("BET") || upper.startsWith("~")
+
+    ISO_DATE_REGEX.find(upper)?.let { m ->
+        val y = m.groupValues[1].toIntOrNull()
+        val mo = m.groupValues[2].toIntOrNull()?.takeIf { it in 1..12 }
+        val d = m.groupValues[3].toIntOrNull()?.takeIf { it in 1..31 }
+        return ParsedGedcomDate(clean, y, mo, d, approx)
+    }
+    DAY_MONTH_YEAR_REGEX.find(upper)?.let { m ->
+        val mo = GEDCOM_MONTHS[m.groupValues[2]]
+        if (mo != null) {
+            return ParsedGedcomDate(
+                clean,
+                m.groupValues[3].toIntOrNull(),
+                mo,
+                m.groupValues[1].toIntOrNull()?.takeIf { it in 1..31 },
+                approx,
+            )
+        }
+    }
+    MONTH_DAY_YEAR_REGEX.find(upper)?.let { m ->
+        val mo = GEDCOM_MONTHS[m.groupValues[1]]
+        if (mo != null) {
+            return ParsedGedcomDate(
+                clean,
+                m.groupValues[3].toIntOrNull(),
+                mo,
+                m.groupValues[2].toIntOrNull()?.takeIf { it in 1..31 },
+                approx,
+            )
+        }
+    }
+    MONTH_YEAR_REGEX.find(upper)?.let { m ->
+        val mo = GEDCOM_MONTHS[m.groupValues[1]]
+        if (mo != null) {
+            return ParsedGedcomDate(clean, m.groupValues[2].toIntOrNull(), mo, null, approx)
+        }
+    }
+    val year = YEAR_REGEX.find(upper)?.groupValues?.get(1)?.toIntOrNull()
+    return ParsedGedcomDate(clean, year, null, null, approx)
+}
+
+internal fun parseGedcomNameParts(raw: String): Triple<String, String, String> {
+    val clean = raw.trim().replace(Regex("\\s+"), " ")
+    if (clean.isEmpty()) return Triple("Unknown", "", "")
+    val firstSlash = clean.indexOf('/')
+    val secondSlash = if (firstSlash >= 0) clean.indexOf('/', firstSlash + 1) else -1
+    return if (firstSlash >= 0 && secondSlash > firstSlash) {
+        val given = clean.substring(0, firstSlash).trim()
+        val surname = clean.substring(firstSlash + 1, secondSlash).trim()
+        val suffix = clean.substring(secondSlash + 1).trim()
+        val display = listOf(given, surname, suffix).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Unknown" }
+        Triple(display, given, surname)
+    } else {
+        val normalized = clean.replace("/", "").trim()
+        val parts = normalized.split(' ').filter { it.isNotBlank() }
+        val surname = if (parts.size > 1) parts.last() else ""
+        val given = if (parts.size > 1) parts.dropLast(1).joinToString(" ") else normalized
+        Triple(normalized.ifBlank { "Unknown" }, given, surname)
+    }
+}
+
+internal fun extractFileName(rawPath: String): String {
+    val trimmed = rawPath.trim()
+    val slash = maxOf(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+    return if (slash >= 0 && slash < trimmed.lastIndex) trimmed.substring(slash + 1) else trimmed
+}
+
+internal data class GenealogyPerson(
+    val id: String,
+    val fullName: String,
+    val givenName: String,
+    val surname: String,
+    val suffix: String = "",
+    val aka: String = "",
+    val sex: String = "U",
+    val birthDate: String = "",
+    val birthYear: Int? = null,
+    val birthMonth: Int? = null,
+    val birthDay: Int? = null,
+    val birthPlace: String = "",
+    val deathDate: String = "",
+    val deathYear: Int? = null,
+    val deathMonth: Int? = null,
+    val deathDay: Int? = null,
+    val deathPlace: String = "",
+    val burialDate: String = "",
+    val burialPlace: String = "",
+    val primaryPhotoFileName: String = "",
+    val primaryPhotoLocalPath: String = "",
+    val updatedAtMillis: Long = 0L,
+) {
+    val lifespanLabel: String
+        get() = when {
+            birthYear != null && deathYear != null -> "$birthYear – $deathYear"
+            birthYear != null && deathDate.isNotBlank() -> "$birthYear – ${deathDate.take(12)}"
+            birthYear != null -> if (birthYear <= 1916) "b. $birthYear" else "$birthYear – Living"
+            deathYear != null -> "d. $deathYear"
+            else -> "Dates unknown"
+        }
+
+    val ageLabel: String?
+        get() = if (birthYear != null && deathYear != null && deathYear >= birthYear && deathYear - birthYear <= 125) {
+            "Age ${deathYear - birthYear}"
+        } else null
+
+    val initials: String
+        get() {
+            val g = givenName.firstOrNull { it.isLetter() }
+            val s = surname.firstOrNull { it.isLetter() }
+            return when {
+                g != null && s != null -> "${g.uppercaseChar()}${s.uppercaseChar()}"
+                fullName.isNotBlank() -> fullName.filter { it.isLetter() }.take(2).uppercase(Locale.ROOT).ifBlank { "?" }
+                else -> "?"
+            }
+        }
+}
+
+internal data class GenealogyFamily(
+    val id: String,
+    val husbandId: String? = null,
+    val wifeId: String? = null,
+    val marriageDate: String = "",
+    val marriageYear: Int? = null,
+    val marriageMonth: Int? = null,
+    val marriageDay: Int? = null,
+    val marriagePlace: String = "",
+    val divorced: Boolean = false,
+    val divorceDate: String = "",
+    val childIds: List<String> = emptyList(),
+)
+
+internal data class GenealogyEvent(
+    val id: Long = 0L,
+    val personId: String? = null,
+    val familyId: String? = null,
+    val tag: String,
+    val label: String,
+    val dateRaw: String = "",
+    val year: Int? = null,
+    val month: Int? = null,
+    val day: Int? = null,
+    val place: String = "",
+    val description: String = "",
+)
+
+internal data class GenealogyNote(
+    val id: Long = 0L,
+    val ownerId: String,
+    val text: String,
+)
+
+internal data class GenealogyMedia(
+    val id: Long = 0L,
+    val ownerId: String,
+    val filePath: String = "",
+    val fileName: String = "",
+    val title: String = "",
+    val note: String = "",
+    val isPrimary: Boolean = false,
+    val localCachedPath: String = "",
+    val sourceUrl: String = "",
+)
+
+internal data class GenealogySourceRecord(
+    val id: String,
+    val title: String,
+    val author: String = "",
+    val publication: String = "",
+    val url: String = "",
+)
+
+internal data class GenealogySpouseGroup(
+    val family: GenealogyFamily,
+    val spouse: GenealogyPerson?,
+    val children: List<GenealogyPerson>,
+)
+
+internal data class GenealogyPersonDetail(
+    val person: GenealogyPerson,
+    val events: List<GenealogyEvent>,
+    val notes: List<GenealogyNote>,
+    val media: List<GenealogyMedia>,
+    val parents: List<GenealogyPerson>,
+    val spouseGroups: List<GenealogySpouseGroup>,
+    val siblings: List<GenealogyPerson>,
+)
+
+internal data class PedigreeNode(
+    val person: GenealogyPerson,
+    val father: PedigreeNode? = null,
+    val mother: PedigreeNode? = null,
+)
+
+internal enum class MilestoneKind { BIRTH, ANNIVERSARY, DEATH }
+
+internal data class OnThisDayMilestone(
+    val personId: String,
+    val title: String,
+    val subtitle: String,
+    val year: Int?,
+    val yearsAgo: Int?,
+    val kind: MilestoneKind,
+    val relationshipLabel: String? = null,
+)
+
+internal enum class ProposalKind { EVIDENCE, DUPLICATE, CONFLICT }
+internal enum class ProposalStatus { PENDING, APPROVED, REJECTED }
+
+internal data class GenealogyProposal(
+    val id: String,
+    val kind: ProposalKind,
+    val status: ProposalStatus = ProposalStatus.PENDING,
+    val personId: String,
+    val personName: String,
+    val secondaryPersonId: String? = null,
+    val secondaryPersonName: String? = null,
+    val confidence: Int,
+    val sourceName: String,
+    val sourceUrl: String = "",
+    val headline: String,
+    val reasoning: String,
+    val proposedChangesJson: String = "{}",
+    val capturedImagePath: String = "",
+    val createdAtMillis: Long = System.currentTimeMillis(),
+)
+
+internal data class GenealogyStats(
+    val personCount: Int = 0,
+    val familyCount: Int = 0,
+    val noteCount: Int = 0,
+    val mediaCount: Int = 0,
+    val pendingProposalCount: Int = 0,
+    val researchedCount: Int = 0,
+    val homePersonId: String? = null,
+    val photosFolderUri: String? = null,
+    val lastImportFile: String? = null,
+    val lastBackupAtMillis: Long? = null,
+    val agentEnabled: Boolean = true,
+    val lastAgentRunAtMillis: Long? = null,
+)

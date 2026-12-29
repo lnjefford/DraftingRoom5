@@ -1,0 +1,1463 @@
+package dev.draftingroom5.genealogy
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Cake
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.draftingroom5.AppWorkspace
+import dev.draftingroom5.AutomaticBackupStatus
+import dev.draftingroom5.AppUpdateStatus
+import dev.draftingroom5.BrandTitle
+import dev.draftingroom5.BuildConfig
+import dev.draftingroom5.UpdateSettingsPresentation
+import dev.draftingroom5.WorkspaceDrawer
+import dev.draftingroom5.updateSettingsPresentation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+internal enum class GenealogyTab(val label: String) {
+    HOME("Home"),
+    TREE("Tree"),
+    REVIEW("Review"),
+    ON_THIS_DAY("On This Day"),
+}
+
+@Composable
+@OptIn(ExperimentalMaterial3Api::class)
+internal fun GenealogyWorkspaceScreen(
+    onSwitchWorkspace: (AppWorkspace) -> Unit,
+    onOpenPerson: (String) -> Unit,
+    initialTab: GenealogyTab = GenealogyTab.HOME,
+    initialTreeRootId: String? = null,
+    backupStatus: AutomaticBackupStatus = AutomaticBackupStatus(),
+    backupActionMessage: String? = null,
+    onAutomaticBackupChange: (Boolean) -> Unit = {},
+    onBackUpNow: () -> Unit = {},
+    onRestoreLatest: () -> Unit = {},
+    onOpenBackupSettings: () -> Unit = {},
+    updatePresentation: UpdateSettingsPresentation = updateSettingsPresentation(AppUpdateStatus(), false, null, BuildConfig.VERSION_NAME),
+    onUpdate: () -> Unit = {},
+) {
+    val context = LocalContext.current
+    val db = remember { GenealogyDatabase.get(context) }
+    val keyStore = remember { GenealogyAiKeyStore(context) }
+    val scope = rememberCoroutineScope()
+
+    var selectedTab by rememberSaveable { mutableStateOf(initialTab) }
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var treeRootId by rememberSaveable(initialTreeRootId) { mutableStateOf(initialTreeRootId) }
+    var reviewFilter by rememberSaveable { mutableStateOf<ProposalKind?>(null) }
+    LaunchedEffect(initialTab) { selectedTab = initialTab }
+    LaunchedEffect(initialTreeRootId) { if (initialTreeRootId != null) treeRootId = initialTreeRootId }
+
+    var reloadKey by remember { mutableIntStateOf(0) }
+    var stats by remember { mutableStateOf(GenealogyStats()) }
+    var hasGeminiKey by remember { mutableStateOf(keyStore.hasKey()) }
+    var searchResults by remember { mutableStateOf<List<GenealogyPerson>>(emptyList()) }
+    var pedigree by remember { mutableStateOf<PedigreeNode?>(null) }
+    var treeFocusDetail by remember { mutableStateOf<GenealogyPersonDetail?>(null) }
+    var milestones by remember { mutableStateOf<List<OnThisDayMilestone>>(emptyList()) }
+    var proposals by remember { mutableStateOf<List<GenealogyProposal>>(emptyList()) }
+
+    var importBusy by remember { mutableStateOf(false) }
+    var importProgressText by remember { mutableStateOf<String?>(null) }
+    var agentBusy by remember { mutableStateOf(false) }
+    var bannerMessage by remember { mutableStateOf<String?>(null) }
+
+    val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importBusy = true
+        importProgressText = "Starting import…"
+        bannerMessage = null
+        scope.launch {
+            val fileName = resolveDisplayName(context, uri) ?: "family-tree.ged"
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        db.importGedcom(stream, fileName) { people, families ->
+                            importProgressText = "Importing $fileName… %,d people · %,d families".format(Locale.US, people, families)
+                        }
+                    } ?: error("Could not read selected file.")
+                }
+            }
+            importBusy = false
+            importProgressText = null
+            result.onSuccess { summary ->
+                bannerMessage = "Imported %,d people & %,d families (GEDCOM ${summary.gedcomVersion}). Running initial audit…".format(
+                    Locale.US, summary.personCount, summary.familyCount,
+                )
+                reloadKey++
+                withContext(Dispatchers.IO) {
+                    db.runLocalAudit(maxProposalsToAdd = 35)
+                    GenealogyResearchWorker.schedulePeriodic(context, db.stats().agentEnabled)
+                }
+                reloadKey++
+            }.onFailure { err ->
+                bannerMessage = "Import failed: ${err.message ?: "Unrecognized GEDCOM file."}"
+            }
+        }
+    }
+
+    val exportGdzPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        bannerMessage = "Exporting GEDCOM 7.0 (.gdz) archive…"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        db.exportGedcom7(out, asGdzArchive = true)
+                    } ?: error("Could not open backup destination.")
+                }
+            }
+            bannerMessage = res.fold(
+                onSuccess = { "GEDCOM 7.0 (.gdz) backup saved." },
+                onFailure = { "Backup failed: ${it.message ?: "Try again."}" },
+            )
+            reloadKey++
+        }
+    }
+
+    val exportGedPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        bannerMessage = "Exporting GEDCOM 7.0 (.ged)…"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        db.exportGedcom7(out, asGdzArchive = false)
+                    } ?: error("Could not open backup destination.")
+                }
+            }
+            bannerMessage = res.fold(
+                onSuccess = { "GEDCOM 7.0 (.ged) backup saved." },
+                onFailure = { "Backup failed: ${it.message ?: "Try again."}" },
+            )
+            reloadKey++
+        }
+    }
+
+    val photosFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        scope.launch {
+            withContext(Dispatchers.IO) { db.setMeta("photos_folder_uri", uri.toString()) }
+            bannerMessage = "Photos folder linked."
+            reloadKey++
+        }
+    }
+
+    LaunchedEffect(reloadKey, treeRootId, reviewFilter) {
+        withContext(Dispatchers.IO) {
+            val currentStats = db.stats()
+            stats = currentStats
+            val activeRoot = treeRootId ?: currentStats.homePersonId
+            if (activeRoot != null && currentStats.personCount > 0) {
+                pedigree = db.loadPedigree(activeRoot, generations = 3)
+                treeFocusDetail = db.getPersonDetail(activeRoot)
+            } else {
+                pedigree = null
+                treeFocusDetail = null
+            }
+            milestones = if (currentStats.personCount > 0) db.onThisDay(LocalDate.now(), limit = 25) else emptyList()
+            proposals = if (currentStats.personCount > 0) db.getPendingProposals(kind = reviewFilter, limit = 80) else emptyList()
+        }
+    }
+
+    LaunchedEffect(searchQuery, reloadKey) {
+        if (searchQuery.isBlank()) {
+            searchResults = emptyList()
+        } else {
+            delay(150)
+            searchResults = withContext(Dispatchers.IO) { db.searchPeople(searchQuery, limit = 40) }
+        }
+    }
+
+    BackHandler(settingsOpen) { settingsOpen = false }
+
+    WorkspaceDrawer(
+        active = AppWorkspace.GENEALOGY,
+        onSelect = onSwitchWorkspace,
+        updatePresentation = updatePresentation,
+        onUpdate = onUpdate,
+        backupStatus = backupStatus,
+        backupActionMessage = backupActionMessage,
+        onAutomaticBackupChange = onAutomaticBackupChange,
+        onBackUpNow = onBackUpNow,
+        onRestoreLatest = onRestoreLatest,
+        onOpenBackupSettings = onOpenBackupSettings,
+    ) { openDrawer ->
+        Scaffold(
+            modifier = Modifier.fillMaxSize().background(GenBackground),
+            containerColor = GenBackground,
+            topBar = {
+                TopAppBar(
+                    title = {
+                        if (settingsOpen) Text("Genealogy settings")
+                        else BrandTitle("Genealogy", onLogoClick = openDrawer, activeWorkspace = AppWorkspace.GENEALOGY)
+                    },
+                    navigationIcon = {
+                        if (settingsOpen) IconButton(onClick = { settingsOpen = false }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = GenIvory)
+                        }
+                    },
+                    actions = {
+                        if (!settingsOpen) {
+                            IconButton(onClick = { settingsOpen = true }) {
+                                Icon(Icons.Default.Settings, contentDescription = "Genealogy settings", tint = GenMuted)
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = GenBackground),
+                )
+            },
+        ) { padding ->
+            if (settingsOpen) {
+                GenealogySettingsContent(
+                    modifier = Modifier.fillMaxSize().padding(padding),
+                    stats = stats,
+                    hasGeminiKey = hasGeminiKey,
+                    onSaveGeminiKey = { key ->
+                        val ok = keyStore.save(key)
+                        hasGeminiKey = keyStore.hasKey()
+                        bannerMessage = if (ok) "Gemini API key encrypted & saved." else "Enter a valid API key."
+                        ok
+                    },
+                    onClearGeminiKey = {
+                        keyStore.clear()
+                        hasGeminiKey = false
+                        bannerMessage = "Gemini API key removed."
+                    },
+                    onToggleAgent = { enabled ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                db.setMeta("agent_enabled", enabled.toString())
+                                GenealogyResearchWorker.schedulePeriodic(context, enabled)
+                            }
+                            reloadKey++
+                        }
+                    },
+                    onRunAuditNow = {
+                        agentBusy = true
+                        scope.launch {
+                            val added = withContext(Dispatchers.IO) { db.runLocalAudit(maxProposalsToAdd = 40) }
+                            agentBusy = false
+                            bannerMessage = "Local tree audit complete — $added new item(s) added to Review."
+                            reloadKey++
+                        }
+                    },
+                    onLinkPhotos = { photosFolderPicker.launch(null) },
+                    onImportGedcom = { importPicker.launch(arrayOf("*/*")) },
+                    onExportGdz = { exportGdzPicker.launch("genealogy-backup-gedcom7.gdz") },
+                    onExportGed = { exportGedPicker.launch("genealogy-backup-gedcom7.ged") },
+                )
+            } else {
+                Column(Modifier.fillMaxSize().padding(padding)) {
+                    // Instant Search Bar
+                    if (stats.personCount > 0) {
+                        TextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = {
+                                Text(
+                                    "Search %,d people, places, notes…".format(Locale.US, stats.personCount),
+                                    color = GenMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = GenMuted) },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(Icons.Default.Clear, contentDescription = "Clear search", tint = GenMuted)
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = GenSurface,
+                                unfocusedContainerColor = GenSurface,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent,
+                                focusedTextColor = GenIvory,
+                                unfocusedTextColor = GenIvory,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .border(1.dp, GenBorder, RoundedCornerShape(999.dp)),
+                        )
+                    }
+
+                    // 4-Tab Bar
+                    if (searchQuery.isBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            GenealogyTab.entries.forEach { tab ->
+                                val active = tab == selectedTab
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { selectedTab = tab }
+                                        .padding(vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = tab.label,
+                                            color = if (active) GenGold else GenMuted,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (tab == GenealogyTab.REVIEW && stats.pendingProposalCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(GenGold)
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                                            ) {
+                                                Text(
+                                                    text = stats.pendingProposalCount.coerceAtMost(99).toString(),
+                                                    color = GenBackground,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Box(
+                                        Modifier.fillMaxWidth(0.75f).height(2.dp)
+                                            .background(if (active) GenGold else Color.Transparent),
+                                    )
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = GenBorder.copy(alpha = 0.7f))
+                    }
+
+                    // Live Import / Status Banner
+                    if (importBusy || bannerMessage != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(GenSurfaceRaised)
+                                .border(1.dp, GenGold.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (importBusy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = GenGold)
+                            Text(
+                                text = importProgressText ?: bannerMessage.orEmpty(),
+                                color = GenIvory,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (!importBusy) {
+                                IconButton(onClick = { bannerMessage = null }, modifier = Modifier.size(24.dp)) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Dismiss", tint = GenMuted, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    // Body
+                    if (searchQuery.isNotBlank()) {
+                        SearchResultsList(
+                            results = searchResults,
+                            photosFolderUri = stats.photosFolderUri,
+                            onOpenPerson = onOpenPerson,
+                        )
+                    } else if (stats.personCount == 0 && !importBusy) {
+                        EmptyGenealogyOnboarding(
+                            onImport = { importPicker.launch(arrayOf("*/*")) },
+                            onOpenSettings = { settingsOpen = true },
+                        )
+                    } else {
+                        when (selectedTab) {
+                            GenealogyTab.HOME -> GenealogyHomeTab(
+                                stats = stats,
+                                pedigree = pedigree,
+                                milestones = milestones,
+                                onOpenPerson = onOpenPerson,
+                                onOpenTree = { selectedTab = GenealogyTab.TREE },
+                                onOpenOnThisDay = { selectedTab = GenealogyTab.ON_THIS_DAY },
+                                onImport = { importPicker.launch(arrayOf("*/*")) },
+                                onBackupGdz = { exportGdzPicker.launch("genealogy-backup-gedcom7.gdz") },
+                            )
+                            GenealogyTab.TREE -> GenealogyTreeTab(
+                                pedigree = pedigree,
+                                focusDetail = treeFocusDetail,
+                                homePersonId = stats.homePersonId,
+                                photosFolderUri = stats.photosFolderUri,
+                                onFocusPerson = { treeRootId = it },
+                                onOpenPerson = onOpenPerson,
+                                onReturnHome = { treeRootId = stats.homePersonId },
+                            )
+                            GenealogyTab.REVIEW -> GenealogyReviewTab(
+                                stats = stats,
+                                hasGeminiKey = hasGeminiKey,
+                                agentBusy = agentBusy,
+                                filter = reviewFilter,
+                                proposals = proposals,
+                                onFilterChange = { reviewFilter = it },
+                                onRunNow = {
+                                    agentBusy = true
+                                    bannerMessage = "AI Research Agent running on priority ancestors…"
+                                    scope.launch {
+                                        val report = GenealogyAiResearchEngine.runBatch(context, maxPeople = 5)
+                                        agentBusy = false
+                                        bannerMessage = "Checked ${report.peopleChecked} ancestors · ${report.localAuditAdded} audit & ${report.proposalsAdded} evidence item(s) added."
+                                        reloadKey++
+                                    }
+                                },
+                                onApprove = { proposal ->
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { db.approveProposal(proposal.id) }
+                                        bannerMessage = if (proposal.kind == ProposalKind.DUPLICATE) "Profiles merged." else "Evidence applied to ${proposal.personName}."
+                                        reloadKey++
+                                    }
+                                },
+                                onReject = { proposal ->
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { db.rejectProposal(proposal.id) }
+                                        reloadKey++
+                                    }
+                                },
+                                onOpenPerson = onOpenPerson,
+                                onOpenSettings = { settingsOpen = true },
+                                onOpenUrl = { url -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
+                            )
+                            GenealogyTab.ON_THIS_DAY -> GenealogyOnThisDayTab(
+                                milestones = milestones,
+                                onOpenPerson = onOpenPerson,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyGenealogyOnboarding(onImport: () -> Unit, onOpenSettings: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(72.dp)
+                .clip(CircleShape)
+                .background(GenSurfaceRaised)
+                .border(1.5.dp, GenGold, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Default.AccountTree, contentDescription = null, tint = GenGold, modifier = Modifier.size(36.dp))
+        }
+        Spacer(Modifier.height(18.dp))
+        Text("Your Family Archive", color = GenIvory, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Import a GEDCOM 5.5.1 or 7.0 (.ged / .gdz) file directly from your phone or Google Drive. All 127k+ records stay indexed privately on-device for instant search, pedigree walks, AI validation, and GEDCOM 7.0 backups.",
+            color = GenMuted,
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(24.dp))
+        Button(
+            onClick = onImport,
+            shape = RoundedCornerShape(999.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
+        ) {
+            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Import .ged or .gdz file", fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(10.dp))
+        TextButton(onClick = onOpenSettings) {
+            Text("Configure Gemini AI key & Photos folder", color = GenGold)
+        }
+    }
+}
+
+@Composable
+private fun SearchResultsList(
+    results: List<GenealogyPerson>,
+    photosFolderUri: String?,
+    onOpenPerson: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (results.isEmpty()) {
+            Text("No matching people found.", color = GenMuted, style = MaterialTheme.typography.bodyMedium)
+        } else {
+            Text("${results.size} matches", color = GenMuted, style = MaterialTheme.typography.labelSmall)
+            results.forEach { person ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(GenSurface)
+                        .border(1.dp, GenBorder.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                        .clickable { onOpenPerson(person.id) }
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    GenealogyPortraitAvatar(
+                        initials = person.initials,
+                        localPath = person.primaryPhotoLocalPath,
+                        fileName = person.primaryPhotoFileName,
+                        photosFolderUri = photosFolderUri,
+                        size = 40.dp,
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(person.fullName, color = GenIvory, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val place = person.birthPlace.ifBlank { person.deathPlace }
+                        Text(
+                            listOf(person.lifespanLabel, place).filter { it.isNotBlank() }.joinToString(" · "),
+                            color = GenMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = GenMuted, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenealogyHomeTab(
+    stats: GenealogyStats,
+    pedigree: PedigreeNode?,
+    milestones: List<OnThisDayMilestone>,
+    onOpenPerson: (String) -> Unit,
+    onOpenTree: () -> Unit,
+    onOpenOnThisDay: () -> Unit,
+    onImport: () -> Unit,
+    onBackupGdz: () -> Unit,
+) {
+    val todayLabel = remember {
+        LocalDate.now().format(DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())).uppercase()
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        // Tier 1: Visual 3-Generation Lineage Card
+        if (pedigree != null) {
+            PedigreeHeroCard(
+                root = pedigree,
+                photosFolderUri = stats.photosFolderUri,
+                onTapPerson = onOpenPerson,
+                onOpenFullTree = onOpenTree,
+            )
+        }
+
+        // Tier 2: On This Day Card
+        val shape = RoundedCornerShape(18.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(GenSurface)
+                .border(1.dp, GenBorder.copy(alpha = 0.8f), shape)
+                .clickable(onClick = onOpenOnThisDay)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(GenGold))
+                    Text("ON THIS DAY  ·  $todayLabel", color = GenGold, style = MaterialTheme.typography.labelMedium, letterSpacing = 1.3.sp, fontWeight = FontWeight.SemiBold)
+                }
+                if (milestones.size > 2) {
+                    Text("See all (${milestones.size}) >", color = GenMuted, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            if (milestones.isEmpty()) {
+                Text("No recorded birthdays or anniversaries on $todayLabel.", color = GenMuted, style = MaterialTheme.typography.bodySmall)
+            } else {
+                milestones.take(3).forEachIndexed { idx, item ->
+                    MilestoneRow(item, onClick = { onOpenPerson(item.personId) })
+                    if (idx < milestones.take(3).lastIndex) HorizontalDivider(color = GenBorder.copy(alpha = 0.4f))
+                }
+            }
+        }
+
+        // Tier 3: Library & GEDCOM 7.0 Backup Strip
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(GenSurface)
+                .border(1.dp, GenBorder.copy(alpha = 0.75f), shape)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("LIBRARY & GEDCOM 7.0 BACKUP", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.3.sp, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(GenMint))
+                Text(
+                    "%,d people  ·  %,d families".format(Locale.US, stats.personCount, stats.familyCount),
+                    color = GenIvory,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            val backupNote = stats.lastBackupAtMillis?.let { ts ->
+                val formatted = Instant.ofEpochMilli(ts).atZone(ZoneId.systemDefault())
+                    .format(DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.getDefault()))
+                "Last GEDCOM 7.0 backup: $formatted"
+            } ?: "Export .gdz to Google Drive to back up research & captured images"
+            Text(backupNote, color = GenMuted, style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = onImport,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                ) {
+                    Text("Import .ged", color = GenGold, style = MaterialTheme.typography.labelMedium)
+                }
+                Button(
+                    onClick = onBackupGdz,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = GenSurfaceRaised, contentColor = GenIvory),
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                ) {
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, tint = GenMint, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Backup .gdz", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun PedigreeHeroCard(
+    root: PedigreeNode,
+    photosFolderUri: String?,
+    onTapPerson: (String) -> Unit,
+    onOpenFullTree: () -> Unit,
+) {
+    val shape = RoundedCornerShape(20.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Brush.verticalGradient(listOf(GenSurfaceRaised, GenSurface)))
+            .border(1.dp, GenGold.copy(alpha = 0.5f), shape)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("YOUR LINEAGE  ·  3 GENERATIONS", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.3.sp, fontWeight = FontWeight.SemiBold)
+            Text("Walk tree >", color = GenGold, style = MaterialTheme.typography.labelSmall, modifier = Modifier.clickable(onClick = onOpenFullTree))
+        }
+        PedigreeDiagram(root = root, photosFolderUri = photosFolderUri, onTapPerson = onTapPerson)
+    }
+}
+
+@Composable
+private fun PedigreeDiagram(
+    root: PedigreeNode,
+    photosFolderUri: String?,
+    onTapPerson: (String) -> Unit,
+) {
+    val father = root.father
+    val mother = root.mother
+    val pgf = father?.father
+    val pgm = father?.mother
+    val mgf = mother?.father
+    val mgm = mother?.mother
+
+    Box(Modifier.fillMaxWidth().height(258.dp)) {
+        // Curved antique-gold Bezier branch connectors
+        Canvas(Modifier.fillMaxSize()) {
+            val col1End = size.width * 0.30f
+            val col2Start = size.width * 0.36f
+            val col2End = size.width * 0.63f
+            val col3Start = size.width * 0.69f
+
+            val rootY = size.height * 0.50f
+            val fatherY = size.height * 0.25f
+            val motherY = size.height * 0.75f
+            val gpYs = listOf(0.125f, 0.375f, 0.625f, 0.875f).map { size.height * it }
+
+            fun drawBranch(x1: Float, y1: Float, x2: Float, y2: Float) {
+                val midX = (x1 + x2) / 2f
+                val path = Path().apply {
+                    moveTo(x1, y1)
+                    cubicTo(midX, y1, midX, y2, x2, y2)
+                }
+                drawPath(path, GenGold.copy(alpha = 0.65f), style = Stroke(width = 1.6.dp.toPx()))
+            }
+            if (father != null) drawBranch(col1End, rootY, col2Start, fatherY)
+            if (mother != null) drawBranch(col1End, rootY, col2Start, motherY)
+            if (pgf != null) drawBranch(col2End, fatherY, col3Start, gpYs[0])
+            if (pgm != null) drawBranch(col2End, fatherY, col3Start, gpYs[1])
+            if (mgf != null) drawBranch(col2End, motherY, col3Start, gpYs[2])
+            if (mgm != null) drawBranch(col2End, motherY, col3Start, gpYs[3])
+        }
+
+        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+            // Generation 1 (Focus / Home)
+            Box(Modifier.weight(0.32f), contentAlignment = Alignment.Center) {
+                PedigreeMiniCard(root.person, photosFolderUri, highlighted = true, onClick = { onTapPerson(root.person.id) })
+            }
+            Spacer(Modifier.weight(0.04f))
+            // Generation 2 (Parents)
+            Column(Modifier.weight(0.29f).fillMaxSize(), verticalArrangement = Arrangement.SpaceEvenly) {
+                PedigreeSlot(father?.person, "Father unknown", photosFolderUri, onTapPerson)
+                PedigreeSlot(mother?.person, "Mother unknown", photosFolderUri, onTapPerson)
+            }
+            Spacer(Modifier.weight(0.04f))
+            // Generation 3 (Grandparents)
+            Column(Modifier.weight(0.31f).fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
+                PedigreeCompactSlot(pgf?.person, "Unknown", onTapPerson)
+                PedigreeCompactSlot(pgm?.person, "Unknown", onTapPerson)
+                PedigreeCompactSlot(mgf?.person, "Unknown", onTapPerson)
+                PedigreeCompactSlot(mgm?.person, "Unknown", onTapPerson)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PedigreeMiniCard(
+    person: GenealogyPerson,
+    photosFolderUri: String?,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (highlighted) Color(0xFF1F2A4A) else GenSurface)
+            .border(if (highlighted) 1.5.dp else 1.dp, if (highlighted) GenGold else GenBorder, shape)
+            .clickable(onClick = onClick)
+            .padding(8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        GenealogyPortraitAvatar(
+            initials = person.initials,
+            localPath = person.primaryPhotoLocalPath,
+            fileName = person.primaryPhotoFileName,
+            photosFolderUri = photosFolderUri,
+            size = if (highlighted) 34.dp else 26.dp,
+            highlighted = highlighted,
+        )
+        Text(
+            text = person.fullName,
+            color = GenIvory,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = person.birthYear?.let { "b. $it" } ?: "",
+            color = GenMuted,
+            fontSize = 10.sp,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun PedigreeSlot(
+    person: GenealogyPerson?,
+    emptyLabel: String,
+    photosFolderUri: String?,
+    onTap: (String) -> Unit,
+) {
+    if (person != null) {
+        PedigreeMiniCard(person, photosFolderUri, highlighted = false, onClick = { onTap(person.id) })
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(GenBackground.copy(alpha = 0.5f))
+                .border(1.dp, GenBorder.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                .padding(8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(emptyLabel, color = GenMuted.copy(alpha = 0.65f), fontSize = 10.sp, textAlign = TextAlign.Center)
+        }
+    }
+}
+
+@Composable
+private fun PedigreeCompactSlot(person: GenealogyPerson?, emptyLabel: String, onTap: (String) -> Unit) {
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .clip(shape)
+            .background(if (person != null) GenSurface else GenBackground.copy(alpha = 0.4f))
+            .border(1.dp, GenBorder.copy(alpha = if (person != null) 0.8f else 0.4f), shape)
+            .then(if (person != null) Modifier.clickable { onTap(person.id) } else Modifier)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(
+            text = person?.fullName ?: emptyLabel,
+            color = if (person != null) GenIvory else GenMuted.copy(alpha = 0.55f),
+            fontSize = 11.sp,
+            fontWeight = if (person != null) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (person != null) {
+            Text(person.lifespanLabel, color = GenMuted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun GenealogyTreeTab(
+    pedigree: PedigreeNode?,
+    focusDetail: GenealogyPersonDetail?,
+    homePersonId: String?,
+    photosFolderUri: String?,
+    onFocusPerson: (String) -> Unit,
+    onOpenPerson: (String) -> Unit,
+    onReturnHome: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        if (pedigree == null) {
+            Text("Select a Home person or search to explore your tree.", color = GenMuted)
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("CENTERED ON", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.2.sp)
+                    Text(pedigree.person.fullName, color = GenIvory, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
+                if (homePersonId != null && pedigree.person.id != homePersonId) {
+                    OutlinedButton(onClick = onReturnHome, shape = RoundedCornerShape(999.dp)) {
+                        Icon(Icons.Default.Home, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Home", color = GenGold)
+                    }
+                }
+            }
+            Text("Tap any ancestor to walk upward, or open the profile below.", color = GenMuted, style = MaterialTheme.typography.labelSmall)
+            PedigreeDiagram(
+                root = pedigree,
+                photosFolderUri = photosFolderUri,
+                onTapPerson = { id -> if (id == pedigree.person.id) onOpenPerson(id) else onFocusPerson(id) },
+            )
+            Button(
+                onClick = { onOpenPerson(pedigree.person.id) },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+            ) {
+                Text("Open ${pedigree.person.givenName.ifBlank { pedigree.person.fullName }}'s profile", fontWeight = FontWeight.Bold)
+            }
+            if (focusDetail != null && focusDetail.spouseGroups.isNotEmpty()) {
+                val descendants = focusDetail.spouseGroups.flatMap { it.children }.distinctBy { it.id }
+                if (descendants.isNotEmpty()) {
+                    Text("WALK DOWN TO CHILDREN (${descendants.size})", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.2.sp)
+                    descendants.forEach { child ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(GenSurface)
+                                .border(1.dp, GenBorder.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                                .clickable { onFocusPerson(child.id) }
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            GenealogyPortraitAvatar(child.initials, child.primaryPhotoLocalPath, child.primaryPhotoFileName, photosFolderUri, size = 34.dp)
+                            Column(Modifier.weight(1f)) {
+                                Text(child.fullName, color = GenIvory, style = MaterialTheme.typography.bodyMedium)
+                                Text(child.lifespanLabel, color = GenMuted, style = MaterialTheme.typography.labelSmall)
+                            }
+                            Text("Center >", color = GenGold, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun GenealogyReviewTab(
+    stats: GenealogyStats,
+    hasGeminiKey: Boolean,
+    agentBusy: Boolean,
+    filter: ProposalKind?,
+    proposals: List<GenealogyProposal>,
+    onFilterChange: (ProposalKind?) -> Unit,
+    onRunNow: () -> Unit,
+    onApprove: (GenealogyProposal) -> Unit,
+    onReject: (GenealogyProposal) -> Unit,
+    onOpenPerson: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenUrl: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // AI Research Agent Status Strip
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(GenSurface)
+                .border(1.dp, GenBorder.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(Modifier.size(9.dp).clip(CircleShape).background(if (stats.agentEnabled) GenMint else GenMuted))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = if (stats.agentEnabled) "AI Agent · Wi-Fi & charging" else "AI Agent · Paused",
+                    color = GenIvory,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "${stats.researchedCount} ancestors checked · ${if (hasGeminiKey) "Gemini ready" else "Add Gemini key in Settings"}",
+                    color = GenMuted,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.clickable(enabled = !hasGeminiKey, onClick = onOpenSettings),
+                )
+            }
+            OutlinedButton(
+                enabled = !agentBusy,
+                onClick = onRunNow,
+                shape = RoundedCornerShape(999.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                if (agentBusy) {
+                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = GenGold)
+                } else {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                }
+                Spacer(Modifier.width(4.dp))
+                Text(if (agentBusy) "Running" else "Run now", color = GenGold, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+
+        // Filter Chips
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChipPill("All", filter == null, GenGold) { onFilterChange(null) }
+            FilterChipPill("Evidence", filter == ProposalKind.EVIDENCE, GenMint) { onFilterChange(ProposalKind.EVIDENCE) }
+            FilterChipPill("Duplicates", filter == ProposalKind.DUPLICATE, GenGold) { onFilterChange(ProposalKind.DUPLICATE) }
+            FilterChipPill("Conflicts", filter == ProposalKind.CONFLICT, GenCoral) { onFilterChange(ProposalKind.CONFLICT) }
+        }
+
+        if (proposals.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(GenSurface)
+                    .border(1.dp, GenBorder.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = GenGold, modifier = Modifier.size(28.dp))
+                Text("Queue is clear", color = GenIvory, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Tap Run now to scan your next priority ancestors across open archives and check your tree for duplicates or timeline conflicts.",
+                    color = GenMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        } else {
+            proposals.forEach { proposal ->
+                ProposalCard(
+                    proposal = proposal,
+                    onApprove = { onApprove(proposal) },
+                    onReject = { onReject(proposal) },
+                    onOpenPerson = { onOpenPerson(proposal.personId) },
+                    onOpenSource = { if (proposal.sourceUrl.isNotBlank()) onOpenUrl(proposal.sourceUrl) },
+                )
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun FilterChipPill(label: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (selected) accent else GenSurface)
+            .border(1.dp, if (selected) accent else GenBorder, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text = label,
+            color = if (selected) GenBackground else GenIvory,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        )
+    }
+}
+
+@Composable
+private fun ProposalCard(
+    proposal: GenealogyProposal,
+    onApprove: () -> Unit,
+    onReject: () -> Unit,
+    onOpenPerson: () -> Unit,
+    onOpenSource: () -> Unit,
+) {
+    val context = LocalContext.current
+    val accent = when (proposal.kind) {
+        ProposalKind.EVIDENCE -> GenMint
+        ProposalKind.DUPLICATE -> GenGold
+        ProposalKind.CONFLICT -> GenCoral
+    }
+    val badgeText = when (proposal.kind) {
+        ProposalKind.EVIDENCE -> "${proposal.confidence}% CONFIDENCE · EVIDENCE"
+        ProposalKind.DUPLICATE -> "${proposal.confidence}% · LIKELY DUPLICATE"
+        ProposalKind.CONFLICT -> "${proposal.confidence}% · CONFLICT"
+    }
+    val thumb by produceState<Bitmap?>(initialValue = null, proposal.capturedImagePath) {
+        value = if (proposal.capturedImagePath.isNotBlank()) {
+            loadGenealogyBitmap(context, proposal.capturedImagePath, "", null, maxDim = 256)
+        } else null
+    }
+    val shape = RoundedCornerShape(18.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(GenSurface)
+            .border(1.2.dp, accent.copy(alpha = 0.55f), shape)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(accent.copy(alpha = 0.18f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text(badgeText, color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.7.sp)
+            }
+            Text(proposal.sourceName, color = GenMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+
+        Text(
+            text = proposal.personName,
+            color = GenIvory,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.clickable(onClick = onOpenPerson),
+        )
+
+        if (proposal.kind == ProposalKind.DUPLICATE && !proposal.secondaryPersonName.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(GenBackground.copy(alpha = 0.6f))
+                    .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(proposal.personName, color = GenIvory, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                Text("↔", color = GenGold, fontWeight = FontWeight.Bold)
+                Text(proposal.secondaryPersonName, color = GenIvory, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+            }
+        } else {
+            val changeLines = remember(proposal.proposedChangesJson, proposal.headline) {
+                val obj = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
+                buildList {
+                    add("+ ${proposal.headline}")
+                    obj?.optString("birthDate")?.takeIf { it.isNotBlank() }?.let { add("+ Birth: $it") }
+                    obj?.optString("birthPlace")?.takeIf { it.isNotBlank() }?.let { add("+ Birthplace: $it") }
+                    obj?.optString("deathDate")?.takeIf { it.isNotBlank() }?.let { add("+ Death: $it") }
+                    obj?.optString("marriageDate")?.takeIf { it.isNotBlank() }?.let { add("+ Marriage: $it") }
+                    if (proposal.capturedImagePath.isNotBlank()) add("+ Captured evidence image saved")
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(accent.copy(alpha = 0.1f))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                changeLines.forEach { line ->
+                    Text(line, color = GenIvory, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (thumb != null) {
+                Image(
+                    bitmap = thumb!!.asImageBitmap(),
+                    contentDescription = "Captured evidence",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(64.dp).clip(RoundedCornerShape(10.dp)).border(1.dp, GenBorder, RoundedCornerShape(10.dp)),
+                )
+            }
+            Text(proposal.reasoning, color = GenMuted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onApprove,
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = GenBackground),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = when (proposal.kind) {
+                        ProposalKind.EVIDENCE -> "Approve & Apply"
+                        ProposalKind.DUPLICATE -> "Merge Profiles"
+                        ProposalKind.CONFLICT -> "Mark Reviewed"
+                    },
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+            OutlinedButton(
+                onClick = onReject,
+                shape = RoundedCornerShape(999.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Text(if (proposal.kind == ProposalKind.EVIDENCE) "Reject" else "Dismiss", color = GenMuted, style = MaterialTheme.typography.labelMedium)
+            }
+            Spacer(Modifier.weight(1f))
+            if (proposal.sourceUrl.isNotBlank()) {
+                Row(
+                    modifier = Modifier.clickable(onClick = onOpenSource).padding(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text("Source", color = GenGold, style = MaterialTheme.typography.labelSmall)
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = GenGold, modifier = Modifier.size(14.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenealogyOnThisDayTab(milestones: List<OnThisDayMilestone>, onOpenPerson: (String) -> Unit) {
+    val todayLabel = remember {
+        LocalDate.now().format(DateTimeFormatter.ofPattern("MMMM d", Locale.getDefault()))
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("FAMILY MILESTONES · ${todayLabel.uppercase()}", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.3.sp, fontWeight = FontWeight.SemiBold)
+        if (milestones.isEmpty()) {
+            Text("No recorded birthdays or wedding anniversaries on $todayLabel.", color = GenMuted, style = MaterialTheme.typography.bodyMedium)
+        } else {
+            milestones.forEach { item ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(GenSurface)
+                        .border(1.dp, GenBorder.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                ) {
+                    MilestoneRow(item, onClick = { onOpenPerson(item.personId) })
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+internal fun MilestoneRow(item: OnThisDayMilestone, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = if (item.kind == MilestoneKind.ANNIVERSARY) Icons.Default.Favorite else Icons.Default.Cake,
+            contentDescription = null,
+            tint = GenGold,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(Modifier.weight(1f)) {
+            Text(item.title, color = GenIvory, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(item.subtitle, color = GenMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        item.relationshipLabel?.let { rel ->
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(GenGold.copy(alpha = 0.16f))
+                    .border(1.dp, GenGold.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(rel, color = GenGold, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenealogySettingsContent(
+    modifier: Modifier,
+    stats: GenealogyStats,
+    hasGeminiKey: Boolean,
+    onSaveGeminiKey: (String) -> Boolean,
+    onClearGeminiKey: () -> Unit,
+    onToggleAgent: (Boolean) -> Unit,
+    onRunAuditNow: () -> Unit,
+    onLinkPhotos: () -> Unit,
+    onImportGedcom: () -> Unit,
+    onExportGdz: () -> Unit,
+    onExportGed: () -> Unit,
+) {
+    var apiKeyDraft by remember { mutableStateOf("") }
+    Column(
+        modifier = modifier.verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        Text("AI RESEARCH & VALIDATION", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.5.sp)
+        Text(
+            if (hasGeminiKey) "Gemini API key is encrypted in Android Keystore."
+            else "Add your personal Gemini API key to enable deep AI evidence validation.",
+            color = GenMuted,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        OutlinedTextField(
+            value = apiKeyDraft,
+            onValueChange = { apiKeyDraft = it },
+            label = { Text(if (hasGeminiKey) "Replace Gemini API key" else "Gemini API key") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                enabled = apiKeyDraft.isNotBlank(),
+                onClick = { if (onSaveGeminiKey(apiKeyDraft)) apiKeyDraft = "" },
+                colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+            ) { Text("Save key", fontWeight = FontWeight.Bold) }
+            if (hasGeminiKey) {
+                OutlinedButton(onClick = onClearGeminiKey) { Text("Clear key", color = GenCoral) }
+            }
+        }
+
+        HorizontalDivider(color = GenBorder)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Ongoing background AI agent", color = GenIvory, style = MaterialTheme.typography.titleSmall)
+                Text("Automatically searches open archives on Wi-Fi while charging and queues proposals for your approval.", color = GenMuted, style = MaterialTheme.typography.bodySmall)
+            }
+            Switch(checked = stats.agentEnabled, onCheckedChange = onToggleAgent)
+        }
+        OutlinedButton(onClick = onRunAuditNow, modifier = Modifier.fillMaxWidth()) {
+            Text("Run local tree audit (conflicts & duplicates)", color = GenGold)
+        }
+
+        HorizontalDivider(color = GenBorder)
+        Text("PHOTOS & PERMANENT BACKUPS", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.5.sp)
+        OutlinedButton(onClick = onLinkPhotos, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(if (stats.photosFolderUri != null) "Change Photos folder (linked)" else "Link Photos folder", color = GenIvory)
+        }
+        OutlinedButton(onClick = onImportGedcom, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.Download, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Import GEDCOM 5.5.1 / 7.0 (.ged or .gdz)", color = GenIvory)
+        }
+        Button(
+            onClick = onExportGdz,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+        ) {
+            Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Backup GEDCOM 7.0 + Photos (.gdz)", fontWeight = FontWeight.Bold)
+        }
+        OutlinedButton(onClick = onExportGed, modifier = Modifier.fillMaxWidth()) {
+            Text("Export plain GEDCOM 7.0 (.ged)", color = GenMuted)
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+private fun resolveDisplayName(context: android.content.Context, uri: Uri): String? = runCatching {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) c.getString(0) else null
+    }
+}.getOrNull()

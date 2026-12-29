@@ -45,13 +45,22 @@ internal sealed interface AppRoute {
     data object RetirementForecastSettings : AppRoute
     data class RetirementForecastRisk(val generation: Long, val planRevision: Long) : AppRoute
     data class RetirementScenarioDetail(val generation: Long, val planRevision: Long, val scenarioId: String) : AppRoute
+    data object Genealogy : AppRoute
+    data class GenealogyPerson(val personId: String) : AppRoute
 }
 
-internal enum class AppWorkspace(val label: String) { TODAY("Today"), FITNESS("Fitness"), RETIREMENT("Finance") }
+internal enum class AppWorkspace(val label: String) {
+    TODAY("Today"),
+    FITNESS("Fitness"),
+    RETIREMENT("Finance"),
+    GENEALOGY("Genealogy"),
+}
 
 internal val AppRoute.workspace: AppWorkspace
     get() = when (this) {
         AppRoute.Today -> AppWorkspace.TODAY
+        AppRoute.Genealogy,
+        is AppRoute.GenealogyPerson -> AppWorkspace.GENEALOGY
         AppRoute.RetirementOverview,
         AppRoute.RetirementForecast,
         AppRoute.RetirementAssets,
@@ -85,6 +94,7 @@ internal class AppNavigationState(
     initialTodayStack: List<AppRoute>? = null,
     initialFitnessStack: List<AppRoute>? = null,
     initialRetirementStack: List<AppRoute>? = null,
+    initialGenealogyStack: List<AppRoute>? = null,
 ) {
     private var todayStack by mutableStateOf(
         normalizeRouteStack(if (initialWorkspace == AppWorkspace.TODAY) initialStack else initialTodayStack.orEmpty(), AppWorkspace.TODAY),
@@ -95,6 +105,9 @@ internal class AppNavigationState(
     private var retirementStack by mutableStateOf(
         normalizeRouteStack(if (initialWorkspace == AppWorkspace.RETIREMENT) initialStack else initialRetirementStack ?: initialInactiveStack.orEmpty(), AppWorkspace.RETIREMENT),
     )
+    private var genealogyStack by mutableStateOf(
+        normalizeRouteStack(if (initialWorkspace == AppWorkspace.GENEALOGY) initialStack else initialGenealogyStack.orEmpty(), AppWorkspace.GENEALOGY),
+    )
     var activeWorkspace by mutableStateOf(initialWorkspace)
         private set
 
@@ -103,6 +116,7 @@ internal class AppNavigationState(
             AppWorkspace.TODAY -> todayStack
             AppWorkspace.FITNESS -> fitnessStack
             AppWorkspace.RETIREMENT -> retirementStack
+            AppWorkspace.GENEALOGY -> genealogyStack
         }
 
     val current: AppRoute get() = backStack.last()
@@ -128,6 +142,11 @@ internal class AppNavigationState(
         activeWorkspace = workspace
     }
 
+    fun openGenealogyRoot() {
+        activeWorkspace = AppWorkspace.GENEALOGY
+        genealogyStack = listOf(AppRoute.Genealogy)
+    }
+
     fun selectRetirementTab(route: AppRoute) {
         require(route in retirementTopLevelRoutes)
         activeWorkspace = AppWorkspace.RETIREMENT
@@ -144,6 +163,7 @@ internal class AppNavigationState(
             AppWorkspace.TODAY -> todayStack = stack
             AppWorkspace.FITNESS -> fitnessStack = stack
             AppWorkspace.RETIREMENT -> retirementStack = stack
+            AppWorkspace.GENEALOGY -> genealogyStack = stack
         }
     }
 
@@ -153,7 +173,8 @@ internal class AppNavigationState(
                 listOf("workspace:${state.activeWorkspace.name}") +
                     state.todayStack.map { "today:${encodeAppRoute(it)}" } +
                     state.fitnessStack.map { "fitness:${encodeAppRoute(it)}" } +
-                    state.retirementStack.map { "retirement:${encodeAppRoute(it)}" }
+                    state.retirementStack.map { "retirement:${encodeAppRoute(it)}" } +
+                    state.genealogyStack.map { "genealogy:${encodeAppRoute(it)}" }
             },
             restore = { encoded ->
                 val workspace = encoded.firstOrNull()?.removePrefix("workspace:")
@@ -161,17 +182,20 @@ internal class AppNavigationState(
                 val today = encoded.filter { it.startsWith("today:") }.mapNotNull { decodeAppRoute(it.removePrefix("today:")) }
                 val fitness = encoded.filter { it.startsWith("fitness:") }.mapNotNull { decodeAppRoute(it.removePrefix("fitness:")) }
                 val retirement = encoded.filter { it.startsWith("retirement:") }.mapNotNull { decodeAppRoute(it.removePrefix("retirement:")) }
+                val genealogy = encoded.filter { it.startsWith("genealogy:") }.mapNotNull { decodeAppRoute(it.removePrefix("genealogy:")) }
                 AppNavigationState(
                     initialStack = when (workspace) {
                         AppWorkspace.TODAY -> today
                         AppWorkspace.FITNESS -> fitness
                         AppWorkspace.RETIREMENT -> retirement
+                        AppWorkspace.GENEALOGY -> genealogy
                     },
                     initialWorkspace = workspace,
                     initialInactiveStack = if (workspace == AppWorkspace.FITNESS) retirement else fitness,
                     initialTodayStack = today,
                     initialFitnessStack = fitness,
                     initialRetirementStack = retirement,
+                    initialGenealogyStack = genealogy,
                 )
             },
         )
@@ -194,6 +218,7 @@ internal fun normalizeRouteStack(routes: List<AppRoute>, workspace: AppWorkspace
         AppWorkspace.TODAY -> AppRoute.Today
         AppWorkspace.FITNESS -> AppRoute.Dashboard
         AppWorkspace.RETIREMENT -> AppRoute.RetirementOverview
+        AppWorkspace.GENEALOGY -> AppRoute.Genealogy
     }
     val matching = routes.filter { it.workspace == workspace }
     if (matching.isEmpty()) return listOf(root)
@@ -233,6 +258,8 @@ internal fun encodeAppRoute(route: AppRoute): String = when (route) {
     AppRoute.RetirementForecastSettings -> "retirement-forecast-settings"
     is AppRoute.RetirementForecastRisk -> "retirement-forecast-risk:${route.generation}:${route.planRevision}"
     is AppRoute.RetirementScenarioDetail -> "retirement-scenario:${route.generation}:${route.planRevision}:${route.scenarioId}"
+    AppRoute.Genealogy -> "genealogy"
+    is AppRoute.GenealogyPerson -> "genealogy-person:${route.personId}"
 }
 
 internal fun decodeAppRoute(value: String): AppRoute? {
@@ -288,6 +315,8 @@ internal fun decodeAppRoute(value: String): AppRoute? {
             val revision = parts[2].toLongOrNull()
             if (generation != null && generation >= 0 && revision != null && revision > 0) AppRoute.RetirementScenarioDetail(generation, revision, parts[3]) else null
         } else null
+        "genealogy" -> AppRoute.Genealogy.takeIf { parts.size == 1 }
+        "genealogy-person" -> value.removePrefix("genealogy-person:").takeIf(String::isNotBlank)?.let(AppRoute::GenealogyPerson)
         else -> null
     }
 }

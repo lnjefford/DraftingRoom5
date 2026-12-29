@@ -1,0 +1,189 @@
+package dev.draftingroom5.genealogy
+
+import dev.draftingroom5.AppRoute
+import dev.draftingroom5.AppWorkspace
+import dev.draftingroom5.decodeAppRoute
+import dev.draftingroom5.encodeAppRoute
+import dev.draftingroom5.workspace
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+
+class GenealogyCodecAndGraphTest {
+
+    @Test fun parsesVariedGedcomDateFormats() {
+        val exact = parseGedcomDate("27 JUN 1942")
+        assertEquals(1942, exact.year)
+        assertEquals(6, exact.month)
+        assertEquals(27, exact.day)
+
+        val approx = parseGedcomDate("ABT 1852")
+        assertEquals(1852, approx.year)
+        assertNull(approx.month)
+        assertTrue(approx.approximate)
+
+        val iso = parseGedcomDate("1918-06-14")
+        assertEquals(1918, iso.year)
+        assertEquals(6, iso.month)
+        assertEquals(14, iso.day)
+    }
+
+    @Test fun importsGedcom551AndRoundTripsThroughGedcom7AndGdz() {
+        val sample551 = """
+            0 HEAD
+            1 GEDC
+            2 VERS 5.5.1
+            1 CHAR UTF-8
+            0 @I1@ INDI
+            1 NAME Richard Deane /Jefford/
+            2 _AKA Dick
+            2 NSFX II
+            1 SEX M
+            1 BIRT
+            2 DATE 14 JUN 1918
+            2 PLAC Greenfield, Indiana
+            1 NOTE First line
+            2 CONT Second line
+            2 CONC  continued
+            1 OBJE
+            2 FILE C:\Program Files\FamilySearch\Photos\Deane.jpg
+            2 TITL Deane portrait
+            2 _PRIM Y
+            0 @I2@ INDI
+            1 NAME Glendyl /Burgener/
+            1 SEX F
+            1 BIRT
+            2 DATE 1921
+            0 @F1@ FAM
+            1 HUSB @I1@
+            1 WIFE @I2@
+            1 MARR
+            2 DATE 27 JUN 1942
+            2 PLAC Hancock County, Indiana
+            0 TRLR
+        """.trimIndent()
+
+        val people = mutableListOf<GenealogyPerson>()
+        val allEvents = mutableMapOf<String, List<GenealogyEvent>>()
+        val allNotes = mutableMapOf<String, List<GenealogyNote>>()
+        val allMedia = mutableMapOf<String, List<GenealogyMedia>>()
+        val families = mutableListOf<GenealogyFamily>()
+
+        val summary = GedcomCodec.importAuto(
+            ByteArrayInputStream(sample551.toByteArray(Charsets.UTF_8)),
+            sink = object : GedcomRecordSink {
+                override fun onPerson(person: GenealogyPerson, events: List<GenealogyEvent>, notes: List<GenealogyNote>, media: List<GenealogyMedia>) {
+                    people.add(person); allEvents[person.id] = events; allNotes[person.id] = notes; allMedia[person.id] = media
+                }
+                override fun onFamily(family: GenealogyFamily, events: List<GenealogyEvent>, notes: List<GenealogyNote>) {
+                    families.add(family)
+                }
+                override fun onSource(source: GenealogySourceRecord) = Unit
+            },
+        )
+
+        assertEquals("5.5.1", summary.gedcomVersion)
+        assertEquals(2, people.size)
+        assertEquals(1, families.size)
+        assertEquals("Richard Deane Jefford II", people[0].fullName)
+        assertEquals("Dick", people[0].aka)
+        assertEquals(1918, people[0].birthYear)
+        assertEquals("Deane.jpg", people[0].primaryPhotoFileName)
+        assertEquals("First line\nSecond line continued", allNotes["@I1@"]!!.first().text)
+        assertEquals(1942, families[0].marriageYear)
+
+        // Export to GEDCOM 7.0 .gdz archive and re-import via importAuto
+        val gdzOut = ByteArrayOutputStream()
+        GedcomCodec.writeGdzArchive(gdzOut, emptyList()) { bodyOut ->
+            GedcomCodec.writeGedcom7(
+                outputStream = bodyOut,
+                forEachPerson = { emit ->
+                    people.forEach { p ->
+                        emit(p, allEvents[p.id].orEmpty(), allNotes[p.id].orEmpty(), allMedia[p.id].orEmpty(), emptyList(), listOf("@F1@"))
+                    }
+                },
+                forEachFamily = { emit -> families.forEach { f -> emit(f, emptyList()) } },
+                forEachSource = {},
+            )
+        }
+
+        val reimported = mutableListOf<GenealogyPerson>()
+        val roundTripSummary = GedcomCodec.importAuto(
+            ByteArrayInputStream(gdzOut.toByteArray()),
+            sink = object : GedcomRecordSink {
+                override fun onPerson(person: GenealogyPerson, events: List<GenealogyEvent>, notes: List<GenealogyNote>, media: List<GenealogyMedia>) {
+                    reimported.add(person)
+                }
+                override fun onFamily(family: GenealogyFamily, events: List<GenealogyEvent>, notes: List<GenealogyNote>) = Unit
+                override fun onSource(source: GenealogySourceRecord) = Unit
+            },
+        )
+        assertEquals("7.0", roundTripSummary.gedcomVersion)
+        assertEquals(2, reimported.size)
+        assertEquals("Richard Deane Jefford II", reimported[0].fullName)
+    }
+
+    @Test fun findsExactGenealogicalRelationshipsAndAuditsConflicts() {
+        val people = mapOf(
+            "me" to GenealogyPerson("me", "Alex Jefford", "Alex", "Jefford", sex = "M", birthYear = 1980),
+            "dad" to GenealogyPerson("dad", "Bob Jefford", "Bob", "Jefford", sex = "M", birthYear = 1950),
+            "gf" to GenealogyPerson("gf", "Deane Jefford", "Deane", "Jefford", sex = "M", birthYear = 1918, deathYear = 1998),
+            "uncle" to GenealogyPerson("uncle", "Sam Jefford", "Sam", "Jefford", sex = "M", birthYear = 1952),
+            "cousin" to GenealogyPerson("cousin", "Pat Jefford", "Pat", "Jefford", sex = "F", birthYear = 1982),
+        )
+        val parents = mapOf(
+            "me" to listOf("dad" to "FATHER"),
+            "dad" to listOf("gf" to "FATHER"),
+            "uncle" to listOf("gf" to "FATHER"),
+            "cousin" to listOf("uncle" to "FATHER"),
+        )
+        val children = mapOf("gf" to listOf("dad", "uncle"), "dad" to listOf("me"), "uncle" to listOf("cousin"))
+
+        val gfRel = GenealogyGraph.findRelationship("me", "gf", people::get, { parents[it].orEmpty() }, { children[it].orEmpty() }, { emptyList() })
+        assertEquals("Paternal Grandfather", gfRel?.label)
+        assertEquals(3, gfRel?.steps?.size)
+
+        val cousinRel = GenealogyGraph.findRelationship("me", "cousin", people::get, { parents[it].orEmpty() }, { children[it].orEmpty() }, { emptyList() })
+        assertEquals("1st Cousin", cousinRel?.label)
+
+        // Audit catches impossible timelines
+        val broken = GenealogyPerson("x", "Test Person", "Test", "Person", sex = "M", birthYear = 1920, deathYear = 1910)
+        val conflicts = GenealogyGraph.auditPerson(broken, listOf(people.getValue("dad")), listOf(1925))
+        assertTrue(conflicts.any { it.headline.contains("precedes birth") })
+        assertTrue(conflicts.any { it.headline.contains("Marriage") })
+        assertTrue(conflicts.any { it.headline.contains("too close to parent") })
+
+        // Duplicate scorer detects near-identical entries
+        val dupA = GenealogyPerson("@I1@", "John Jefford", "John", "Jefford", birthYear = 1852, birthPlace = "Indiana")
+        val dupB = GenealogyPerson("@I2@", "John H Jefford", "John H", "Jefford", birthYear = 1853, birthPlace = "Greenfield, Indiana")
+        val match = GenealogyGraph.scoreDuplicatePair(dupA, dupB)
+        assertNotNull(match)
+        assertTrue(match!!.confidence >= 76)
+    }
+
+    @Test fun parsesArchiveAndGeminiValidationResponses() {
+        val wikiTreeJson = """[{"matches":[{"Name":"Jefford-12","RealName":"Deane Jefford","BirthDate":"1918-06-14","DeathDate":"1998-04-02","BirthLocation":"Indiana"}]}]"""
+        val wt = GenealogyExternalArchives.parseWikiTreeResponse(wikiTreeJson)
+        assertEquals(1, wt.size)
+        assertEquals("Deane Jefford", wt[0].title)
+        assertEquals("1918-06-14", wt[0].birthDate)
+
+        val geminiJson = """{"candidates":[{"content":{"parts":[{"text":"{\"proposals\":[{\"headline\":\"Confirm 1942 marriage\",\"reasoning\":\"Matches county records.\",\"confidence\":94,\"sourceName\":\"Library of Congress\",\"sourceUrl\":\"https://www.loc.gov/item/123\",\"marriageDate\":\"27 JUN 1942\"}]}"}]}}]}"""
+        val parsed = GenealogyAiResearchEngine.parseGeminiValidationResponse(geminiJson)
+        assertEquals(1, parsed.size)
+        assertEquals(94, parsed[0].confidence)
+        assertEquals("27 JUN 1942", parsed[0].proposedChanges.getString("marriageDate"))
+    }
+
+    @Test fun encodesAndDecodesGenealogyRoutes() {
+        assertEquals(AppWorkspace.GENEALOGY, AppRoute.Genealogy.workspace)
+        assertEquals(AppRoute.Genealogy, decodeAppRoute(encodeAppRoute(AppRoute.Genealogy)))
+        val personRoute = AppRoute.GenealogyPerson("@I123@")
+        assertEquals(AppWorkspace.GENEALOGY, personRoute.workspace)
+        assertEquals(personRoute, decodeAppRoute(encodeAppRoute(personRoute)))
+    }
+}

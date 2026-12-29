@@ -18,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.FitnessCenter
 import androidx.compose.material.icons.filled.Home
@@ -103,6 +104,7 @@ internal val WorkspaceChoices = listOf(
     WorkspaceChoice(AppWorkspace.TODAY, Icons.Default.WbSunny),
     WorkspaceChoice(AppWorkspace.FITNESS, Icons.Default.FitnessCenter),
     WorkspaceChoice(AppWorkspace.RETIREMENT, Icons.Default.Savings),
+    WorkspaceChoice(AppWorkspace.GENEALOGY, Icons.Default.AccountTree),
 )
 
 private data class RetirementTab(val route: AppRoute, val label: String, val icon: ImageVector)

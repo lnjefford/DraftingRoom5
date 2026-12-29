@@ -97,6 +97,7 @@ internal fun TodayWorkspaceScreen(
     document: AppDocument,
     onSwitchWorkspace: (AppWorkspace) -> Unit,
     onStartWorkout: (DashboardSession) -> Unit = { onSwitchWorkspace(AppWorkspace.FITNESS) },
+    onOpenGenealogyOnThisDay: () -> Unit = { onSwitchWorkspace(AppWorkspace.GENEALOGY) },
     backupStatus: AutomaticBackupStatus = AutomaticBackupStatus(),
     backupActionMessage: String? = null,
     onAutomaticBackupChange: (Boolean) -> Unit = {},
@@ -149,6 +150,17 @@ internal fun TodayWorkspaceScreen(
                 today = LocalDate.now()
                 now = Instant.now()
                 delay(60_000)
+            }
+        }
+    }
+    var familyMilestones by remember { mutableStateOf<List<dev.draftingroom5.genealogy.OnThisDayMilestone>>(emptyList()) }
+    LaunchedEffect(today, previewDate) {
+        if (previewDate == null) {
+            familyMilestones = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val gdb = dev.draftingroom5.genealogy.GenealogyDatabase.get(context)
+                    if (gdb.stats().personCount > 0) gdb.onThisDay(today, limit = 3) else emptyList()
+                }.getOrDefault(emptyList())
             }
         }
     }
@@ -452,6 +464,10 @@ internal fun TodayWorkspaceScreen(
                                 )
                             }
                         }
+                        TodayOnThisDayCard(
+                            milestones = familyMilestones,
+                            onOpenGenealogy = onOpenGenealogyOnThisDay,
+                        )
                         TodayOffseasonPill(
                             offseason = teamPriority.offseason,
                             onOpen = { team -> context.openTodayLink(team.scheduleUrl) },

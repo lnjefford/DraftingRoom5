@@ -624,11 +624,17 @@ private fun DraftingRoom5App(window: Window) {
                 dismissButton = { TextButton(onClick = { confirmDataReset = false }) { Text("Cancel") } },
             )
         }
+        var genealogyInitialTab by rememberSaveable { mutableStateOf(dev.draftingroom5.genealogy.GenealogyTab.HOME) }
+        var genealogyTreeRoot by rememberSaveable { mutableStateOf<String?>(null) }
         screenState.SaveableStateProvider(encodeAppRoute(screen)) {
         when (screen) {
             AppRoute.Today -> TodayTheme { TodayWorkspaceScreen(
                 document = appDocument,
                 onSwitchWorkspace = navigation::switchWorkspace,
+                onOpenGenealogyOnThisDay = {
+                    genealogyInitialTab = dev.draftingroom5.genealogy.GenealogyTab.ON_THIS_DAY
+                    navigation.openGenealogyRoot()
+                },
                 onStartWorkout = { session ->
                     when (session.routine.execution) {
                         RoutineExecution.RUN -> {
@@ -687,6 +693,58 @@ private fun DraftingRoom5App(window: Window) {
                         .onFailure { backupActionMessage = "Could not open Android backup settings: ${it.message ?: "Try again."}" }
                 },
             ) }
+            AppRoute.Genealogy -> dev.draftingroom5.genealogy.GenealogyTheme {
+                dev.draftingroom5.genealogy.GenealogyWorkspaceScreen(
+                    onSwitchWorkspace = navigation::switchWorkspace,
+                    onOpenPerson = { personId -> navigation.navigate(AppRoute.GenealogyPerson(personId)) },
+                    initialTab = genealogyInitialTab,
+                    initialTreeRootId = genealogyTreeRoot,
+                    updatePresentation = updateSettingsPresentation(updateStatus, updateBusy, updateActionMessage, BuildConfig.VERSION_NAME),
+                    onUpdate = checkAndInstallUpdate,
+                    backupStatus = backupStatus,
+                    backupActionMessage = backupActionMessage,
+                    onAutomaticBackupChange = { enabled ->
+                        runCatching { backupManager.setEnabled(enabled) }.onSuccess {
+                            (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
+                            backupStatus = backupManager.status()
+                            backupActionMessage = if (enabled) "Automatic backups enabled." else "Automatic backups disabled."
+                        }.onFailure { backupActionMessage = it.message ?: "Could not save backup settings." }
+                    },
+                    onBackUpNow = {
+                        val result = backupManager.createBackup()
+                        if (result.isFailure) backupManager.requestBackup()
+                        backupStatus = backupManager.status()
+                        backupActionMessage = if (result.isSuccess) "Fitness and Finance recovery snapshot saved." else backupFailureMessage(backupStatus.enabled)
+                    },
+                    onRestoreLatest = {
+                        backupManager.restoreLatest().onSuccess {
+                            (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
+                            backupActionMessage = "Restored Fitness and Finance from the latest recovery snapshot."
+                        }.onFailure { error -> backupActionMessage = error.message ?: "Could not restore the latest snapshot." }
+                        backupStatus = backupManager.status()
+                    },
+                    onOpenBackupSettings = {
+                        runCatching { openAndroidBackupSettings(context) }
+                            .onFailure { backupActionMessage = "Could not open Android backup settings: ${it.message ?: "Try again."}" }
+                    },
+                )
+            }
+            is AppRoute.GenealogyPerson -> dev.draftingroom5.genealogy.GenealogyTheme {
+                dev.draftingroom5.genealogy.GenealogyPersonScreen(
+                    personId = screen.personId,
+                    onBack = { navigation.back() },
+                    onOpenPerson = { id -> navigation.navigate(AppRoute.GenealogyPerson(id)) },
+                    onViewInTree = { id ->
+                        genealogyTreeRoot = id
+                        genealogyInitialTab = dev.draftingroom5.genealogy.GenealogyTab.TREE
+                        navigation.openGenealogyRoot()
+                    },
+                    onOpenReview = {
+                        genealogyInitialTab = dev.draftingroom5.genealogy.GenealogyTab.REVIEW
+                        navigation.openGenealogyRoot()
+                    },
+                )
+            }
             AppRoute.Dashboard -> Dashboard(
                 healthUi = healthUi,
                 dashboardLayout = dashboardLayout,
