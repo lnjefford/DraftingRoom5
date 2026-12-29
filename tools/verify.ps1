@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Fast', 'Changed', 'Commit', 'Release')]
     [string]$Tier = 'Fast',
-    [ValidateSet('Auto', 'App', 'Wear', 'Face', 'All')]
+    [ValidateSet('Auto', 'App', 'All')]
     [string]$Scope = 'Auto',
     [string[]]$Tests = @(),
     [switch]$PlanOnly
@@ -84,7 +84,7 @@ function Get-ChangedFiles {
 }
 
 function Test-VersionMetadataOnly([string]$Path) {
-    if ($Path -notin @('app/build.gradle.kts', 'wear/build.gradle.kts', 'face/build.gradle.kts')) { return $false }
+    if ($Path -ne 'app/build.gradle.kts') { return $false }
     $changedLines = @(& git -C $repositoryRoot diff --unified=0 HEAD -- $Path |
         Where-Object { $_ -match '^[+-]' -and $_ -notmatch '^(---|\+\+\+)' } |
         ForEach-Object { $_.Substring(1).Trim() })
@@ -130,10 +130,7 @@ function Get-ChangedPlan([string[]]$Paths) {
     }
 
     $needsApp = $Scope -in @('App', 'All')
-    $needsWear = $Scope -in @('Wear', 'All')
-    $needsFace = $Scope -in @('Face', 'All')
     $runAppTests = $Scope -in @('App', 'All')
-    $runWearTests = $Scope -in @('Wear', 'All')
     $toolingOnly = $Scope -eq 'Auto'
 
     if ($Scope -eq 'Auto') {
@@ -145,41 +142,15 @@ function Get-ChangedPlan([string[]]$Paths) {
                 if (-not $versionOnly -and $path -match '\.(kt|java|gradle|kts)$') { $runAppTests = $true }
                 continue
             }
-            if ($path -like 'wear/*') {
-                $needsWear = $true
-                $toolingOnly = $false
-                if (-not $versionOnly -and $path -match '\.(kt|java|gradle|kts)$') { $runWearTests = $true }
-                continue
-            }
-            if ($path -like 'face/*') {
-                $needsFace = $true
-                $toolingOnly = $false
-                continue
-            }
-            if ($path -like 'shared/*') {
-                $needsApp = $true
-                $needsWear = $true
-                $needsFace = $true
-                $runAppTests = $true
-                $runWearTests = $true
-                $toolingOnly = $false
-                continue
-            }
             if ($path -match '^(build\.gradle|settings\.gradle|gradle\.properties|gradle/|buildSrc/)') {
                 $needsApp = $true
-                $needsWear = $true
-                $needsFace = $true
                 $runAppTests = $true
-                $runWearTests = $true
                 $toolingOnly = $false
                 continue
             }
             if ($path -notmatch '^(\.github/|docs/|tools/|AGENTS\.md$|README)') {
                 $needsApp = $true
-                $needsWear = $true
-                $needsFace = $true
                 $runAppTests = $true
-                $runWearTests = $true
                 $toolingOnly = $false
             }
         }
@@ -187,10 +158,7 @@ function Get-ChangedPlan([string[]]$Paths) {
 
     return [pscustomobject]@{
         NeedsApp = $needsApp
-        NeedsWear = $needsWear
-        NeedsFace = $needsFace
         RunAppTests = $runAppTests
-        RunWearTests = $runWearTests
         ToolingOnly = $toolingOnly
     }
 }
@@ -198,11 +166,9 @@ function Get-ChangedPlan([string[]]$Paths) {
 function Write-ChangedPlan([string[]]$Paths, [object]$Plan) {
     $scopeNames = @()
     if ($Plan.NeedsApp) { $scopeNames += 'app' }
-    if ($Plan.NeedsWear) { $scopeNames += 'wear' }
-    if ($Plan.NeedsFace) { $scopeNames += 'face' }
     if ($Plan.ToolingOnly) { $scopeNames += 'tooling' }
     Write-Host "`n[Plan] $($Paths.Count) changed file(s); scope: $($scopeNames -join ', ')"
-    Write-Host "[Plan] app tests=$($Plan.RunAppTests), wear tests=$($Plan.RunWearTests)"
+    Write-Host "[Plan] app tests=$($Plan.RunAppTests)"
     foreach ($path in $Paths) { Write-Host "  $path" }
 }
 
@@ -228,16 +194,6 @@ function Invoke-ChangedValidation {
             Invoke-GradleChecked 'Changed app tests' @(':app:testDebugUnitTest')
         }
         Invoke-GradleChecked 'Changed app lint and APK' @(':app:lintDebug', ':app:assembleDebug')
-    }
-    if ($plan.NeedsWear) {
-        $wearTasks = [System.Collections.Generic.List[string]]::new()
-        if ($plan.RunWearTests) { $wearTasks.Add(':wear:testDebugUnitTest') }
-        $wearTasks.Add(':wear:lintDebug')
-        $wearTasks.Add(':wear:assembleDebug')
-        Invoke-GradleChecked 'Changed Wear checks' $wearTasks.ToArray()
-    }
-    if ($plan.NeedsFace) {
-        Invoke-GradleChecked 'Changed face lint and APK' @(':face:lintDebug', ':face:assembleDebug')
     }
 }
 

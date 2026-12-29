@@ -68,19 +68,21 @@ internal fun WorkspaceDrawer(
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            ModalDrawerSheet(Modifier.width(304.dp).fillMaxHeight()) {
-                WorkspaceDrawerContent(
-                    active = active,
-                    updatePresentation = updatePresentation,
-                    onSelect = ::closeAndSelect,
-                    onUpdate = onUpdate,
-                    backupStatus = backupStatus,
-                    backupActionMessage = backupActionMessage,
-                    onAutomaticBackupChange = onAutomaticBackupChange,
-                    onBackUpNow = onBackUpNow,
-                    onRestoreLatest = onRestoreLatest,
-                    onOpenBackupSettings = onOpenBackupSettings,
-                )
+            DraftingRoom5Theme {
+                ModalDrawerSheet(Modifier.width(304.dp).fillMaxHeight()) {
+                    WorkspaceDrawerContent(
+                        active = active,
+                        updatePresentation = updatePresentation,
+                        onSelect = ::closeAndSelect,
+                        onUpdate = onUpdate,
+                        backupStatus = backupStatus,
+                        backupActionMessage = backupActionMessage,
+                        onAutomaticBackupChange = onAutomaticBackupChange,
+                        onBackUpNow = onBackUpNow,
+                        onRestoreLatest = onRestoreLatest,
+                        onOpenBackupSettings = onOpenBackupSettings,
+                    )
+                }
             }
         },
     ) {

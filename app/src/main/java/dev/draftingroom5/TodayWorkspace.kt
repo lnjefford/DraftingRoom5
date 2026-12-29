@@ -416,9 +416,6 @@ internal fun TodayWorkspaceScreen(
                             .padding(horizontal = if (compact) 14.dp else 18.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
-                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            TodayWorkspaceSwitcher(active = AppWorkspace.TODAY, onSelect = onSwitchWorkspace)
-                        }
                         TodayWeatherBanner(
                             kind = kind,
                             daypart = daypart,

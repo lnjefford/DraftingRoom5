@@ -12,8 +12,8 @@ android {
         minSdk = 37
         targetSdk = 37
         testInstrumentationRunner = "dev.draftingroom5.WidgetAuditInstrumentation"
-        versionCode = providers.gradleProperty("phoneVersionCode").orElse("290340").get().toInt()
-        versionName = providers.gradleProperty("appVersionName").orElse("0.29.32").get()
+        versionCode = providers.gradleProperty("phoneVersionCode").orElse("290350").get().toInt()
+        versionName = providers.gradleProperty("appVersionName").orElse("0.29.33").get()
         buildConfigField("String", "UPDATE_DATE", "\"December 29, 2026\"")
         buildConfigField("boolean", "PLAY_DISTRIBUTION", "false")
     }
@@ -40,7 +40,6 @@ android {
     }
 
     buildFeatures { compose = true; buildConfig = true }
-    sourceSets.getByName("main").kotlin.directories.add(rootProject.file("shared/watchprotocol").absolutePath)
     sourceSets.getByName("androidTest").assets.srcDir("../docs/design/retirement-workspace/parity/shareworks")
 
     compileOptions {
@@ -73,7 +72,6 @@ dependencies {
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.androidx.health.connect)
     implementation(libs.androidx.work.runtime)
-    implementation(libs.google.play.services.wearable)
     implementation("org.osmdroid:osmdroid-android:6.1.20")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

@@ -15,7 +15,7 @@ internal data class RunRoutine(
 )
 
 /** A persisted route choice with no outdoor geometry or GPS tracking. */
-internal const val TREADMILL_ROUTE_ID = dev.draftingroom5.watch.WATCH_TREADMILL_ROUTE_ID
+internal const val TREADMILL_ROUTE_ID = "__treadmill__"
 
 internal val RunRoutine.isTreadmill: Boolean get() = routeId == TREADMILL_ROUTE_ID
 

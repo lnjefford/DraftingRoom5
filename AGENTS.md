@@ -24,9 +24,8 @@ files. The canonical tiers and troubleshooting rules are in
 - `Commit` / `Release` for full unit-test, lint, and debug-assembly verification
   across all modules.
 
-Use `-Scope App`, `-Scope Wear`, `-Scope Face`, or `-Scope All` to override
-automatic classification when needed. Use `-PlanOnly` to inspect the selected
-checks without running them.
+Use `-Scope App` or `-Scope All` to override automatic classification when
+needed. Use `-PlanOnly` to inspect the selected checks without running them.
 
 Do not routinely run `clean` and do not combine memory-heavy gates manually.
 The verification script performs one bounded automatic retry for recognized

@@ -2,7 +2,6 @@ package dev.draftingroom5
 
 import android.content.Context
 import android.util.AtomicFile
-import dev.draftingroom5.watch.withWatchRunResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
@@ -191,15 +190,6 @@ internal class AppRepository(
                 ),
             )
         }
-    }
-
-    fun importWatchRun(result: dev.draftingroom5.watch.WatchRunResult): RepositoryResult<AppDocument> = synchronized(processLock) {
-        val current = (mutableState.value as? LoadState.Ready)?.value
-            ?: return@synchronized RepositoryResult.Invalid(IllegalArgumentException("App data is not ready."))
-        if (current.runSessions.any { it.id == result.id } && current.history.any { it.id == result.id }) {
-            return@synchronized RepositoryResult.Success(current)
-        }
-        update(current.generation) { it.withWatchRunResult(result) }
     }
 
     private fun changeRun(sessionId: String, transform: (RunSession) -> RunSession): RepositoryResult<AppDocument> = synchronized(processLock) {

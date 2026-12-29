@@ -87,50 +87,6 @@ private val TodaySpotlightBottom = Color(0xFF1A1433)
 private val TodaySpotlightRim = Color(0xFF6E5FA8)
 
 @Composable
-internal fun TodayWorkspaceSwitcher(
-    active: AppWorkspace,
-    onSelect: (AppWorkspace) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val shape = RoundedCornerShape(999.dp)
-    Row(
-        modifier = modifier
-            .clip(shape)
-            .background(TodaySurface)
-            .border(1.dp, TodayBorder, shape)
-            .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        listOf(AppWorkspace.TODAY, AppWorkspace.FITNESS, AppWorkspace.RETIREMENT).forEach { workspace ->
-            val selected = workspace == active
-            val pillShape = RoundedCornerShape(999.dp)
-            Box(
-                modifier = Modifier
-                    .clip(pillShape)
-                    .then(
-                        if (selected) Modifier
-                            .background(TodayCopper.copy(alpha = 0.18f))
-                            .border(1.dp, TodayCopper.copy(alpha = 0.7f), pillShape)
-                        else Modifier
-                    )
-                    .clickable(role = Role.Tab) { if (!selected) onSelect(workspace) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = workspace.label,
-                    color = if (selected) TodayCopper else TodayLavender,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 internal fun TodaySectionHeader(
     title: String,
     accentColor: Color = TodayCopper,
