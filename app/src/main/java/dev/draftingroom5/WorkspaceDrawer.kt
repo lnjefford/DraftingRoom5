@@ -108,7 +108,7 @@ internal fun WorkspaceDrawerContent(
     var confirmRestore by remember { mutableStateOf(false) }
     if (confirmRestore) AppConfirmationDialog(
         title = "Restore recovery snapshot?",
-        message = "This replaces Fitness and Finance data with the latest recovery copy. Health Connect data, permissions, and linked-account credentials are unaffected.",
+        message = "This replaces Fitness, Finance, and Genealogy data with the latest recovery copy. Health Connect data, permissions, and linked-account credentials are unaffected.",
         confirmLabel = "Restore",
         onConfirm = { confirmRestore = false; onRestoreLatest() },
         onDismiss = { confirmRestore = false },
@@ -165,7 +165,7 @@ internal fun WorkspaceDrawerContent(
                 item {
                     Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 12.dp)) {
                         Text(
-                            "Protects Fitness and Finance data. Health Connect data, permissions, and linked-account credentials are excluded.",
+                            "Protects Fitness, Finance, and Genealogy data. Health Connect data, permissions, and linked-account credentials are excluded.",
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                         )
                         backupActionMessage?.let {

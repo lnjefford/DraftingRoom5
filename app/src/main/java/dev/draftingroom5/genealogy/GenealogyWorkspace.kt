@@ -147,6 +147,7 @@ internal fun GenealogyWorkspaceScreen(
 
     var reloadKey by remember { mutableIntStateOf(0) }
     var stats by remember { mutableStateOf(GenealogyStats()) }
+    var statsLoaded by remember { mutableStateOf(false) }
     var hasGeminiKey by remember { mutableStateOf(keyStore.hasKey()) }
     var searchResults by remember { mutableStateOf<List<GenealogyPerson>>(emptyList()) }
     var pedigree by remember { mutableStateOf<PedigreeNode?>(null) }
@@ -263,6 +264,7 @@ internal fun GenealogyWorkspaceScreen(
         }
         core.onSuccess { data ->
             stats = data.stats
+            statsLoaded = true
             pedigree = data.pedigree
             treeFocusDetail = data.focusDetail
             if (data.stats.personCount > 0) {
@@ -282,6 +284,7 @@ internal fun GenealogyWorkspaceScreen(
                 proposals = emptyList()
             }
         }.onFailure { err ->
+            statsLoaded = true
             bannerMessage = "Could not load genealogy database: ${err.message ?: "Try again."}"
         }
     }
@@ -348,6 +351,7 @@ internal fun GenealogyWorkspaceScreen(
                 GenealogySettingsContent(
                     modifier = Modifier.fillMaxSize().padding(padding),
                     stats = stats,
+                    automaticBackupsEnabled = backupStatus.enabled,
                     hasGeminiKey = hasGeminiKey,
                     onSaveGeminiKey = { key ->
                         val ok = keyStore.save(key)
@@ -516,6 +520,10 @@ internal fun GenealogyWorkspaceScreen(
                             photosFolderUri = stats.photosFolderUri,
                             onOpenPerson = onOpenPerson,
                         )
+                    } else if (!statsLoaded && !importBusy) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = GenGold, strokeWidth = 2.5.dp)
+                        }
                     } else if (stats.personCount == 0 && !importBusy) {
                         EmptyGenealogyOnboarding(
                             onImport = { importPicker.launch(arrayOf("*/*")) },
@@ -530,8 +538,6 @@ internal fun GenealogyWorkspaceScreen(
                                 onOpenPerson = onOpenPerson,
                                 onOpenTree = { selectedTab = GenealogyTab.TREE },
                                 onOpenOnThisDay = { selectedTab = GenealogyTab.ON_THIS_DAY },
-                                onImport = { importPicker.launch(arrayOf("*/*")) },
-                                onBackupGdz = { exportGdzPicker.launch("genealogy-backup-gedcom7.gdz") },
                             )
                             GenealogyTab.TREE -> GenealogyTreeTab(
                                 pedigree = pedigree,
@@ -697,8 +703,6 @@ private fun GenealogyHomeTab(
     onOpenPerson: (String) -> Unit,
     onOpenTree: () -> Unit,
     onOpenOnThisDay: () -> Unit,
-    onImport: () -> Unit,
-    onBackupGdz: () -> Unit,
 ) {
     val todayLabel = remember {
         LocalDate.now().format(DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())).uppercase()
@@ -747,55 +751,6 @@ private fun GenealogyHomeTab(
                 milestones.take(3).forEachIndexed { idx, item ->
                     MilestoneRow(item, onClick = { onOpenPerson(item.personId) })
                     if (idx < milestones.take(3).lastIndex) HorizontalDivider(color = GenBorder.copy(alpha = 0.4f))
-                }
-            }
-        }
-
-        // Tier 3: Library & GEDCOM 7.0 Backup Strip
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(GenSurface)
-                .border(1.dp, GenBorder.copy(alpha = 0.75f), shape)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text("LIBRARY & GEDCOM 7.0 BACKUP", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.3.sp, fontWeight = FontWeight.SemiBold)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(GenMint))
-                Text(
-                    "%,d people  ·  %,d families".format(Locale.US, stats.personCount, stats.familyCount),
-                    color = GenIvory,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            val backupNote = stats.lastBackupAtMillis?.let { ts ->
-                val formatted = Instant.ofEpochMilli(ts).atZone(ZoneId.systemDefault())
-                    .format(DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.getDefault()))
-                "Last GEDCOM 7.0 backup: $formatted"
-            } ?: "Export .gdz to Google Drive to back up research & captured images"
-            Text(backupNote, color = GenMuted, style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
-                    onClick = onImport,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(vertical = 8.dp),
-                ) {
-                    Text("Import .ged", color = GenGold, style = MaterialTheme.typography.labelMedium)
-                }
-                Button(
-                    onClick = onBackupGdz,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(999.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = GenSurfaceRaised, contentColor = GenIvory),
-                    contentPadding = PaddingValues(vertical = 8.dp),
-                ) {
-                    Icon(Icons.Default.CloudUpload, contentDescription = null, tint = GenMint, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Backup .gdz", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -1426,6 +1381,7 @@ internal fun MilestoneRow(item: OnThisDayMilestone, onClick: () -> Unit) {
 private fun GenealogySettingsContent(
     modifier: Modifier,
     stats: GenealogyStats,
+    automaticBackupsEnabled: Boolean,
     hasGeminiKey: Boolean,
     onSaveGeminiKey: (String) -> Boolean,
     onClearGeminiKey: () -> Unit,
@@ -1476,11 +1432,27 @@ private fun GenealogySettingsContent(
             Switch(checked = stats.agentEnabled, onCheckedChange = onToggleAgent)
         }
         OutlinedButton(onClick = onRunAuditNow, modifier = Modifier.fillMaxWidth()) {
-            Text("Run local tree audit (conflicts & duplicates)", color = GenGold)
+            Text("Run local tree audit (conflicts, typos & duplicates)", color = GenGold)
         }
 
         HorizontalDivider(color = GenBorder)
         Text("PHOTOS & PERMANENT BACKUPS", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.5.sp)
+        val locale = androidx.compose.ui.platform.LocalLocale.current.platformLocale
+        val backupStatusNote = buildString {
+            if (stats.personCount > 0) {
+                append("%,d people · %,d families. ".format(locale, stats.personCount, stats.familyCount))
+            }
+            append(
+                if (automaticBackupsEnabled) "Automatic GEDCOM 7.0 (.gdz) backups are ON (via app Automatic backups)."
+                else "Automatic backups are OFF in the workspace drawer.",
+            )
+            stats.lastBackupAtMillis?.let { ts ->
+                val formatted = Instant.ofEpochMilli(ts).atZone(ZoneId.systemDefault())
+                    .format(DateTimeFormatter.ofPattern("MMM d, h:mm a", locale))
+                append(" Last backup: $formatted.")
+            }
+        }
+        Text(backupStatusNote, color = GenMuted, style = MaterialTheme.typography.bodySmall)
         OutlinedButton(onClick = onLinkPhotos, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Default.FolderOpen, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))

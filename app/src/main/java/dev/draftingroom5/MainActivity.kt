@@ -244,7 +244,6 @@ private fun DraftingRoom5App(window: Window) {
         }
     }
     val backupManager = remember { AutomaticBackupManager(context) }
-    remember { backupManager.restoreAfterAndroidTransferIfNeeded() }
     val appRepository = remember { AppRepository.get(context) }
     val workoutHaptics = remember { WorkoutHaptics(context) }
     var voiceAvailability by remember { mutableStateOf(VoiceAvailability.INITIALIZING) }
@@ -567,6 +566,54 @@ private fun DraftingRoom5App(window: Window) {
         }
     }
 
+    LaunchedEffect(Unit) {
+        val restored = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { backupManager.restoreAfterAndroidTransferIfNeeded() }.getOrNull()
+        }
+        if (restored != null) {
+            (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
+            backupStatus = backupManager.status()
+        }
+    }
+
+    val handleAutomaticBackupChange: (Boolean) -> Unit = { enabled ->
+        runCatching { backupManager.setEnabled(enabled) }.onSuccess {
+            (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
+            backupStatus = backupManager.status()
+            backupActionMessage = if (enabled) "Automatic backups enabled." else "Automatic backups disabled."
+        }.onFailure { backupActionMessage = it.message ?: "Could not save backup settings." }
+    }
+    val handleBackUpNow: () -> Unit = {
+        backupActionMessage = "Saving recovery snapshot…"
+        coroutineScope.launch {
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                backupManager.createBackup(forceGenealogy = true)
+            }
+            if (result.isFailure) backupManager.requestBackup()
+            backupStatus = backupManager.status()
+            backupActionMessage = if (result.isSuccess) "Recovery snapshot saved (Fitness, Finance & Genealogy)." else backupFailureMessage(backupStatus.enabled)
+        }
+    }
+    val handleRestoreLatest: () -> Unit = {
+        backupActionMessage = "Restoring recovery snapshot…"
+        coroutineScope.launch {
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                backupManager.restoreLatest()
+            }
+            result.onSuccess {
+                (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
+                backupActionMessage = "Restored Fitness, Finance, and Genealogy from the latest recovery snapshot."
+            }.onFailure { error ->
+                backupActionMessage = error.message ?: "Could not restore the latest snapshot."
+            }
+            backupStatus = backupManager.status()
+        }
+    }
+    val handleOpenBackupSettings: () -> Unit = {
+        runCatching { openAndroidBackupSettings(context) }
+            .onFailure { backupActionMessage = "Could not open Android backup settings: ${it.message ?: "Try again."}" }
+    }
+
     DraftingRoom5Theme {
         unavailableRoutine?.let { routine ->
             AlertDialog(
@@ -668,30 +715,10 @@ private fun DraftingRoom5App(window: Window) {
                 onUpdate = checkAndInstallUpdate,
                 backupStatus = backupStatus,
                 backupActionMessage = backupActionMessage,
-                onAutomaticBackupChange = { enabled ->
-                    runCatching { backupManager.setEnabled(enabled) }.onSuccess {
-                        (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
-                        backupStatus = backupManager.status()
-                        backupActionMessage = if (enabled) "Automatic backups enabled." else "Automatic backups disabled."
-                    }.onFailure { backupActionMessage = it.message ?: "Could not save backup settings." }
-                },
-                onBackUpNow = {
-                    val result = backupManager.createBackup()
-                    if (result.isFailure) backupManager.requestBackup()
-                    backupStatus = backupManager.status()
-                    backupActionMessage = if (result.isSuccess) "Fitness and Finance recovery snapshot saved." else backupFailureMessage(backupStatus.enabled)
-                },
-                onRestoreLatest = {
-                    backupManager.restoreLatest().onSuccess {
-                        (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
-                        backupActionMessage = "Restored Fitness and Finance from the latest recovery snapshot."
-                    }.onFailure { error -> backupActionMessage = error.message ?: "Could not restore the latest snapshot." }
-                    backupStatus = backupManager.status()
-                },
-                onOpenBackupSettings = {
-                    runCatching { openAndroidBackupSettings(context) }
-                        .onFailure { backupActionMessage = "Could not open Android backup settings: ${it.message ?: "Try again."}" }
-                },
+                onAutomaticBackupChange = handleAutomaticBackupChange,
+                onBackUpNow = handleBackUpNow,
+                onRestoreLatest = handleRestoreLatest,
+                onOpenBackupSettings = handleOpenBackupSettings,
             ) }
             AppRoute.Genealogy -> dev.draftingroom5.genealogy.GenealogyTheme {
                 dev.draftingroom5.genealogy.GenealogyWorkspaceScreen(
@@ -703,30 +730,10 @@ private fun DraftingRoom5App(window: Window) {
                     onUpdate = checkAndInstallUpdate,
                     backupStatus = backupStatus,
                     backupActionMessage = backupActionMessage,
-                    onAutomaticBackupChange = { enabled ->
-                        runCatching { backupManager.setEnabled(enabled) }.onSuccess {
-                            (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
-                            backupStatus = backupManager.status()
-                            backupActionMessage = if (enabled) "Automatic backups enabled." else "Automatic backups disabled."
-                        }.onFailure { backupActionMessage = it.message ?: "Could not save backup settings." }
-                    },
-                    onBackUpNow = {
-                        val result = backupManager.createBackup()
-                        if (result.isFailure) backupManager.requestBackup()
-                        backupStatus = backupManager.status()
-                        backupActionMessage = if (result.isSuccess) "Fitness and Finance recovery snapshot saved." else backupFailureMessage(backupStatus.enabled)
-                    },
-                    onRestoreLatest = {
-                        backupManager.restoreLatest().onSuccess {
-                            (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
-                            backupActionMessage = "Restored Fitness and Finance from the latest recovery snapshot."
-                        }.onFailure { error -> backupActionMessage = error.message ?: "Could not restore the latest snapshot." }
-                        backupStatus = backupManager.status()
-                    },
-                    onOpenBackupSettings = {
-                        runCatching { openAndroidBackupSettings(context) }
-                            .onFailure { backupActionMessage = "Could not open Android backup settings: ${it.message ?: "Try again."}" }
-                    },
+                    onAutomaticBackupChange = handleAutomaticBackupChange,
+                    onBackUpNow = handleBackUpNow,
+                    onRestoreLatest = handleRestoreLatest,
+                    onOpenBackupSettings = handleOpenBackupSettings,
                 )
             }
             is AppRoute.GenealogyPerson -> dev.draftingroom5.genealogy.GenealogyTheme {
@@ -765,32 +772,10 @@ private fun DraftingRoom5App(window: Window) {
                 drawerUpdatePresentation = updateSettingsPresentation(updateStatus, updateBusy, updateActionMessage, BuildConfig.VERSION_NAME),
                 backupStatus = backupStatus,
                 backupActionMessage = backupActionMessage,
-                onAutomaticBackupChange = { enabled ->
-                    runCatching { backupManager.setEnabled(enabled) }.onSuccess {
-                        (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
-                        backupStatus = backupManager.status()
-                        backupActionMessage = if (enabled) "Automatic backups enabled." else "Automatic backups disabled."
-                    }.onFailure { backupActionMessage = it.message ?: "Could not save backup settings." }
-                },
-                onBackUpNow = {
-                    val result = backupManager.createBackup()
-                    if (result.isFailure) backupManager.requestBackup()
-                    backupStatus = backupManager.status()
-                    backupActionMessage = if (result.isSuccess) "Fitness and Finance recovery snapshot saved." else backupFailureMessage(backupStatus.enabled)
-                },
-                onRestoreLatest = {
-                    backupManager.restoreLatest().onSuccess {
-                        (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
-                        backupActionMessage = "Restored Fitness and Finance from the latest recovery snapshot."
-                    }.onFailure { error ->
-                        backupActionMessage = error.message ?: "Could not restore the latest snapshot."
-                    }
-                    backupStatus = backupManager.status()
-                },
-                onOpenBackupSettings = {
-                    runCatching { openAndroidBackupSettings(context) }
-                        .onFailure { backupActionMessage = "Could not open Android backup settings: ${it.message ?: "Try again."}" }
-                },
+                onAutomaticBackupChange = handleAutomaticBackupChange,
+                onBackUpNow = handleBackUpNow,
+                onRestoreLatest = handleRestoreLatest,
+                onOpenBackupSettings = handleOpenBackupSettings,
                 healthDateRange = healthDateRange,
                 onHealthDateRangeChange = { updated ->
                     if (persistDocument { it.copy(preferences = it.preferences.copy(healthDateRange = updated)) }) {
@@ -1353,30 +1338,10 @@ private fun DraftingRoom5App(window: Window) {
                 onUpdate = checkAndInstallUpdate,
                 backupStatus = backupStatus,
                 backupActionMessage = backupActionMessage,
-                onAutomaticBackupChange = { enabled ->
-                    runCatching { backupManager.setEnabled(enabled) }.onSuccess {
-                        (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
-                        backupStatus = backupManager.status()
-                        backupActionMessage = if (enabled) "Automatic backups enabled." else "Automatic backups disabled."
-                    }.onFailure { backupActionMessage = it.message ?: "Could not save backup settings." }
-                },
-                onBackUpNow = {
-                    val result = backupManager.createBackup()
-                    if (result.isFailure) backupManager.requestBackup()
-                    backupStatus = backupManager.status()
-                    backupActionMessage = if (result.isSuccess) "Fitness and Finance recovery snapshot saved." else backupFailureMessage(backupStatus.enabled)
-                },
-                onRestoreLatest = {
-                    backupManager.restoreLatest().onSuccess {
-                        (appRepository.state.value as? LoadState.Ready)?.value?.let { acceptDocumentResult(RepositoryResult.Success(it)) }
-                        backupActionMessage = "Restored Fitness and Finance from the latest recovery snapshot."
-                    }.onFailure { error -> backupActionMessage = error.message ?: "Could not restore the latest snapshot." }
-                    backupStatus = backupManager.status()
-                },
-                onOpenBackupSettings = {
-                    runCatching { openAndroidBackupSettings(context) }
-                        .onFailure { backupActionMessage = "Could not open Android backup settings: ${it.message ?: "Try again."}" }
-                },
+                onAutomaticBackupChange = handleAutomaticBackupChange,
+                onBackUpNow = handleBackUpNow,
+                onRestoreLatest = handleRestoreLatest,
+                onOpenBackupSettings = handleOpenBackupSettings,
             )
         }
         }

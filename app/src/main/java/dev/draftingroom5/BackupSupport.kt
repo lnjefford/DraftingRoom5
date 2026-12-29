@@ -68,6 +68,7 @@ internal class AutomaticBackupManager(context: Context) {
     private val repository = AppRepository.get(appContext).also { it.ensureLoaded() }
     private val statusPreferences = appContext.getSharedPreferences("current-backup-status", Context.MODE_PRIVATE)
     private val backupDirectory = File(appContext.filesDir, "current-backups")
+    private val genealogyBackupFile = File(backupDirectory, "genealogy-latest.gdz")
     private val snapshots = RecoverySnapshotStore(
         AtomicJsonStorage(File(backupDirectory, "latest.json")),
         AtomicJsonStorage(File(backupDirectory, "previous.json")),
@@ -78,7 +79,7 @@ internal class AutomaticBackupManager(context: Context) {
         lastSuccessfulMillis = statusPreferences.getLong("last-success", 0L).takeIf { it > 0L },
         lastFailureMillis = statusPreferences.getLong("last-failure", 0L).takeIf { it > 0L },
         lastFailureMessage = statusPreferences.getString("last-failure-message", null),
-        hasRecoverySnapshot = snapshots.exists(),
+        hasRecoverySnapshot = snapshots.exists() || genealogyBackupFile.exists(),
     )
 
     fun setEnabled(enabled: Boolean) {
@@ -107,7 +108,7 @@ internal class AutomaticBackupManager(context: Context) {
         requestBackupAfterChange(appContext)
     }
 
-    fun createBackup(nowMillis: Long = System.currentTimeMillis()): Result<AutomaticBackupStatus> {
+    fun createBackup(nowMillis: Long = System.currentTimeMillis(), forceGenealogy: Boolean = false): Result<AutomaticBackupStatus> {
         return synchronized(snapshotLock) { runCatching {
             check(backupDirectory.exists() || backupDirectory.mkdirs()) { "Could not create the backup directory." }
             val snapshot = BackupSnapshot(
@@ -116,8 +117,18 @@ internal class AutomaticBackupManager(context: Context) {
                 retirement = RetirementProviders.get(appContext).repository.load(),
             )
             snapshots.write(snapshot)
-            statusPreferences.edit().putLong("last-success", nowMillis).remove("last-failure")
-                .remove("last-failure-message").commit()
+            val genealogyDb = dev.draftingroom5.genealogy.GenealogyDatabase.get(appContext)
+            genealogyDb.backupToArchiveIfNeeded(genealogyBackupFile, nowMillis, force = forceGenealogy)
+            val homePersonId = genealogyDb.getMeta("home_person_id")
+            statusPreferences.edit()
+                .putLong("last-success", nowMillis)
+                .remove("last-failure")
+                .remove("last-failure-message")
+                .apply {
+                    if (homePersonId != null) putString("genealogy-home-person-id", homePersonId)
+                    else remove("genealogy-home-person-id")
+                }
+                .commit()
             BackupManager(appContext).dataChanged()
             status()
         }.onFailure { error ->
@@ -136,6 +147,11 @@ internal class AutomaticBackupManager(context: Context) {
                 check(retirementRepository.restore(it) is RetirementResult.Success) { "Could not restore Finance data." }
             }
             check(repository.restore(snapshot.document) is RepositoryResult.Success) { "Could not restore Fitness data." }
+            if (genealogyBackupFile.exists() && genealogyBackupFile.length() > 0L) {
+                val savedHomeId = statusPreferences.getString("genealogy-home-person-id", null)
+                dev.draftingroom5.genealogy.GenealogyDatabase.get(appContext)
+                    .restoreFromArchiveIfPresent(genealogyBackupFile, savedHomeId)
+            }
         } catch (error: Exception) {
             runCatching { retirementRepository.restore(currentRetirement) }
             runCatching { repository.restore(currentDocument) }
@@ -145,8 +161,17 @@ internal class AutomaticBackupManager(context: Context) {
     } }
 
     fun restoreAfterAndroidTransferIfNeeded(): BackupSnapshot? {
-        if (documentExistedAtStartup || !status().hasRecoverySnapshot) return null
-        return restoreLatest().getOrNull()
+        val restored = if (!documentExistedAtStartup && snapshots.exists()) {
+            restoreLatest().getOrNull()
+        } else null
+        if (restored == null && genealogyBackupFile.exists() && genealogyBackupFile.length() > 0L) {
+            val genealogyDb = dev.draftingroom5.genealogy.GenealogyDatabase.get(appContext)
+            if (!genealogyDb.hasData()) {
+                val savedHomeId = statusPreferences.getString("genealogy-home-person-id", null)
+                runCatching { genealogyDb.restoreFromArchiveIfPresent(genealogyBackupFile, savedHomeId) }
+            }
+        }
+        return restored
     }
 
     private fun currentDocument(): AppDocument =

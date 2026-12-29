@@ -12,7 +12,15 @@ class RetirementBackupBoundaryTest {
             val file = projectFile("app/src/main/res/xml/$name")
             val nodes = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file).getElementsByTagName("include")
             val includes = List(nodes.length) { nodes.item(it) as Element }.map { it.getAttribute("domain") to it.getAttribute("path") }.toSet()
-            assertEquals(setOf("file" to "current-backups/latest.json", "file" to "current-backups/previous.json", "sharedpref" to "current-backup-status.xml"), includes)
+            assertEquals(
+                setOf(
+                    "file" to "current-backups/latest.json",
+                    "file" to "current-backups/previous.json",
+                    "file" to "current-backups/genealogy-latest.gdz",
+                    "sharedpref" to "current-backup-status.xml",
+                ),
+                includes,
+            )
         }
         val databaseSource = projectFile("app/src/main/java/dev/draftingroom5/retirement/data/RetirementDatabase.kt").readText()
         assertTrue(databaseSource.contains("context.noBackupFilesDir"))

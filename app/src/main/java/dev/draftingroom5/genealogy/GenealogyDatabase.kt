@@ -21,9 +21,10 @@ import java.util.UUID
  */
 internal class GenealogyDatabase private constructor(context: Context) {
 
-    private val baseDir = File(context.noBackupFilesDir, "genealogy").apply { mkdirs() }
+    private val appContext = context.applicationContext
+    private val baseDir = File(appContext.noBackupFilesDir, "genealogy").apply { mkdirs() }
     val capturedMediaDir = File(baseDir, "captured_media").apply { mkdirs() }
-    private val helper = DbHelper(context.applicationContext, File(baseDir, "genealogy.db").absolutePath).apply {
+    private val helper = DbHelper(appContext, File(baseDir, "genealogy.db").absolutePath).apply {
         setWriteAheadLoggingEnabled(true)
     }
 
@@ -231,6 +232,18 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("key", key)
             put("value", value)
         }, SQLiteDatabase.CONFLICT_REPLACE)
+        if (key == "home_person_id") markGenealogyDirty()
+    }
+
+    fun hasData(): Boolean =
+        db.rawQuery("SELECT 1 FROM people LIMIT 1", null).use { it.moveToFirst() }
+
+    private fun markGenealogyDirty() {
+        db.insertWithOnConflict("meta", null, ContentValues().apply {
+            put("key", "genealogy_dirty_at")
+            put("value", System.currentTimeMillis().toString())
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+        runCatching { dev.draftingroom5.requestAutomaticBackupAfterChange(appContext) }
     }
 
     fun stats(): GenealogyStats {
@@ -266,6 +279,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
     fun importGedcom(
         inputStream: InputStream,
         sourceFileName: String,
+        notifyBackup: Boolean = true,
         onProgress: (people: Int, families: Int) -> Unit = { _, _ -> },
     ): GedcomImportSummary {
         val database = db
@@ -475,9 +489,13 @@ internal class GenealogyDatabase private constructor(context: Context) {
 
             val existingHome = getMeta("home_person_id")?.takeIf { getPerson(it) != null }
             if (existingHome == null && firstPersonId != null) {
-                setMeta("home_person_id", firstPersonId)
+                db.insertWithOnConflict("meta", null, ContentValues().apply {
+                    put("key", "home_person_id")
+                    put("value", firstPersonId)
+                }, SQLiteDatabase.CONFLICT_REPLACE)
             }
             setMeta("last_import_file", sourceFileName)
+            if (notifyBackup) markGenealogyDirty()
             return summary
         } catch (t: Throwable) {
             if (database.inTransaction()) database.endTransaction()
@@ -1137,6 +1155,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 ),
             )
         }
+        markGenealogyDirty()
     }
 
     // --- In-App Editing & Merging ---
@@ -1167,6 +1186,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }
         db.update("people", values, "id = ?", arrayOf(person.id))
         refreshFtsRow(person.id)
+        markGenealogyDirty()
     }
 
     fun addNote(ownerId: String, text: String) {
@@ -1176,6 +1196,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("text", text.trim())
         })
         refreshFtsRow(ownerId)
+        markGenealogyDirty()
     }
 
     fun addEvent(event: GenealogyEvent) {
@@ -1191,6 +1212,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("place", event.place)
             put("description", event.description)
         })
+        markGenealogyDirty()
     }
 
     fun addMedia(media: GenealogyMedia) {
@@ -1204,6 +1226,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("local_cached_path", media.localCachedPath)
             put("source_url", media.sourceUrl)
         })
+        markGenealogyDirty()
     }
 
     fun mergePeople(keepId: String, mergeId: String): Boolean {
@@ -1333,6 +1356,48 @@ internal class GenealogyDatabase private constructor(context: Context) {
             writeBody(outputStream)
         }
         setMeta("last_backup_at", System.currentTimeMillis().toString())
+    }
+
+    /** Writes an atomic GEDCOM 7.0 (.gdz) recovery archive when the tree has data and changed since the last auto-backup. */
+    fun backupToArchiveIfNeeded(targetFile: File, nowMillis: Long, force: Boolean = false): Boolean {
+        if (!hasData()) return false
+        val dirtyAt = getMeta("genealogy_dirty_at")?.toLongOrNull() ?: 0L
+        val lastAuto = getMeta("last_auto_backup_at")?.toLongOrNull() ?: 0L
+        if (!force && targetFile.exists() && targetFile.length() > 0L && dirtyAt <= lastAuto) {
+            return false
+        }
+        targetFile.parentFile?.mkdirs()
+        val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        try {
+            tempFile.outputStream().buffered().use { out ->
+                exportGedcom7(out, asGdzArchive = true)
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            setMeta("last_backup_at", nowMillis.toString())
+            setMeta("last_auto_backup_at", nowMillis.toString())
+            return true
+        } catch (t: Throwable) {
+            tempFile.delete()
+            throw t
+        }
+    }
+
+    /** Restores the local genealogy database from a GEDCOM 7.0 (.gdz) recovery archive. */
+    fun restoreFromArchiveIfPresent(archiveFile: File, savedHomePersonId: String? = null): Boolean {
+        if (!archiveFile.exists() || archiveFile.length() == 0L) return false
+        archiveFile.inputStream().buffered().use { input ->
+            importGedcom(input, sourceFileName = "Automatic Backup (.gdz)", notifyBackup = false)
+        }
+        if (!savedHomePersonId.isNullOrBlank() && getPerson(savedHomePersonId) != null) {
+            db.insertWithOnConflict("meta", null, ContentValues().apply {
+                put("key", "home_person_id")
+                put("value", savedHomePersonId)
+            }, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+        return true
     }
 
     fun newId(prefix: String): String = "@$prefix${UUID.randomUUID().toString().replace("-", "").take(10).uppercase(Locale.ROOT)}@"

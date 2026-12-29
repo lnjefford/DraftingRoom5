@@ -10,6 +10,10 @@
         path="current-backups/previous.json"
         requireFlags="clientSideEncryption" />
     <include
+        domain="file"
+        path="current-backups/genealogy-latest.gdz"
+        requireFlags="clientSideEncryption" />
+    <include
         domain="sharedpref"
         path="current-backup-status.xml"
         requireFlags="clientSideEncryption" />
