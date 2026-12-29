@@ -588,7 +588,7 @@ private fun EmptyGenealogyOnboarding(onImport: () -> Unit, onOpenSettings: () ->
         Text("Your Family Archive", color = GenIvory, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
         Text(
-            "Import a GEDCOM 5.5.1 or 7.0 (.ged / .gdz) file directly from your phone or Google Drive. All 127k+ records stay indexed privately on-device for instant search, pedigree walks, AI validation, and GEDCOM 7.0 backups.",
+            "Import a GEDCOM 5.5.1 or 7.0 (.ged / .gdz) file directly from your phone or Google Drive. Your tree stays indexed privately on-device for instant search, pedigree walks, AI validation, and GEDCOM 7.0 backups.",
             color = GenMuted,
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center,
