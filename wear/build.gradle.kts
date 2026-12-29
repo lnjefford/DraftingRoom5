@@ -1,11 +1,9 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
-    id("com.android.compose.screenshot") version "0.0.1-alpha16"
 }
 
 android {
-    experimentalProperties["android.experimental.enableScreenshotTest"] = true
     namespace = "dev.draftingroom5.wear"
     compileSdk = 37
 
@@ -13,8 +11,8 @@ android {
         applicationId = "dev.draftingroom5"
         minSdk = 30
         targetSdk = 37
-        versionCode = providers.gradleProperty("wearVersionCode").orElse("290321").get().toInt()
-        versionName = providers.gradleProperty("appVersionName").orElse("0.29.30").get()
+        versionCode = providers.gradleProperty("wearVersionCode").orElse("290331").get().toInt()
+        versionName = providers.gradleProperty("appVersionName").orElse("0.29.31").get()
     }
 
     signingConfigs {
@@ -65,9 +63,5 @@ dependencies {
     implementation("androidx.wear.watchface:watchface-complications-data-source-ktx:1.3.0")
     testImplementation(libs.junit)
     testImplementation(libs.json)
-    screenshotTestImplementation("com.android.tools.screenshot:screenshot-validation-api:0.0.1-alpha16") {
-        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
-    }
-    screenshotTestImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

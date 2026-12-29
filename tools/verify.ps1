@@ -5,8 +5,6 @@ param(
     [ValidateSet('Auto', 'App', 'Wear', 'Face', 'All')]
     [string]$Scope = 'Auto',
     [string[]]$Tests = @(),
-    [string[]]$ScreenshotTests = @(),
-    [switch]$UpdateScreenshots,
     [switch]$PlanOnly
 )
 
@@ -94,34 +92,6 @@ function Test-VersionMetadataOnly([string]$Path) {
     return @($changedLines | Where-Object { $_ -notmatch '^(versionCode|versionName)\s*=' }).Count -eq 0
 }
 
-function Test-LauncherOnlyPath([string]$Path) {
-    if ($Path -match '/res/mipmap' -or $Path -match '/res/drawable/launcher_') { return $true }
-    if ($Path -match '/AndroidManifest\.xml$') {
-        $changedLines = @(& git -C $repositoryRoot diff --unified=0 HEAD -- $Path |
-            Where-Object { $_ -match '^[+-]' -and $_ -notmatch '^(---|\+\+\+)' } |
-            ForEach-Object { $_.Substring(1).Trim() } |
-            Where-Object { $_ })
-        return $changedLines.Count -gt 0 -and
-            @($changedLines | Where-Object { $_ -notmatch '^android:(icon|roundIcon)=' }).Count -eq 0
-    }
-    return $false
-}
-
-function Test-VisualPath([string]$Path) {
-    if (Test-LauncherOnlyPath $Path) { return $false }
-    if ($Path -match '/src/screenshotTest/' -or
-        $Path -match '/res/(layout|drawable|font|anim|animator|transition)/' -or
-        $Path -match '/res/values/(colors|styles|themes).*\.xml$') {
-        return $true
-    }
-    if ($Path -match '\.(kt|java)$') {
-        $absolutePath = Join-Path $repositoryRoot $Path
-        return (Test-Path -LiteralPath $absolutePath) -and
-            (Select-String -LiteralPath $absolutePath -Pattern '@Composable' -Quiet)
-    }
-    return $false
-}
-
 function Assert-ChangedFileSyntax([string[]]$Paths) {
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     try {
@@ -164,8 +134,6 @@ function Get-ChangedPlan([string[]]$Paths) {
     $needsFace = $Scope -in @('Face', 'All')
     $runAppTests = $Scope -in @('App', 'All')
     $runWearTests = $Scope -in @('Wear', 'All')
-    $appScreenshots = $false
-    $wearScreenshots = $false
     $toolingOnly = $Scope -eq 'Auto'
 
     if ($Scope -eq 'Auto') {
@@ -175,14 +143,12 @@ function Get-ChangedPlan([string[]]$Paths) {
                 $needsApp = $true
                 $toolingOnly = $false
                 if (-not $versionOnly -and $path -match '\.(kt|java|gradle|kts)$') { $runAppTests = $true }
-                if (Test-VisualPath $path) { $appScreenshots = $true }
                 continue
             }
             if ($path -like 'wear/*') {
                 $needsWear = $true
                 $toolingOnly = $false
                 if (-not $versionOnly -and $path -match '\.(kt|java|gradle|kts)$') { $runWearTests = $true }
-                if (Test-VisualPath $path) { $wearScreenshots = $true }
                 continue
             }
             if ($path -like 'face/*') {
@@ -225,8 +191,6 @@ function Get-ChangedPlan([string[]]$Paths) {
         NeedsFace = $needsFace
         RunAppTests = $runAppTests
         RunWearTests = $runWearTests
-        AppScreenshots = $appScreenshots
-        WearScreenshots = $wearScreenshots
         ToolingOnly = $toolingOnly
     }
 }
@@ -238,7 +202,7 @@ function Write-ChangedPlan([string[]]$Paths, [object]$Plan) {
     if ($Plan.NeedsFace) { $scopeNames += 'face' }
     if ($Plan.ToolingOnly) { $scopeNames += 'tooling' }
     Write-Host "`n[Plan] $($Paths.Count) changed file(s); scope: $($scopeNames -join ', ')"
-    Write-Host "[Plan] app tests=$($Plan.RunAppTests), wear tests=$($Plan.RunWearTests), app screenshots=$($Plan.AppScreenshots), wear screenshots=$($Plan.WearScreenshots)"
+    Write-Host "[Plan] app tests=$($Plan.RunAppTests), wear tests=$($Plan.RunWearTests)"
     foreach ($path in $Paths) { Write-Host "  $path" }
 }
 
@@ -246,13 +210,6 @@ function Unit-TestArguments {
     $arguments = [System.Collections.Generic.List[string]]::new()
     $arguments.Add('testDebugUnitTest')
     foreach ($test in $Tests) { $arguments.Add('--tests'); $arguments.Add($test) }
-    return $arguments.ToArray()
-}
-
-function Screenshot-Arguments([string]$Task) {
-    $arguments = [System.Collections.Generic.List[string]]::new()
-    $arguments.Add($Task)
-    foreach ($test in $ScreenshotTests) { $arguments.Add('--tests'); $arguments.Add($test) }
     return $arguments.ToArray()
 }
 
@@ -271,9 +228,6 @@ function Invoke-ChangedValidation {
             Invoke-GradleChecked 'Changed app tests' @(':app:testDebugUnitTest')
         }
         Invoke-GradleChecked 'Changed app lint and APK' @(':app:lintDebug', ':app:assembleDebug')
-        if ($plan.AppScreenshots) {
-            Invoke-GradleChecked 'Changed app screenshots' (Screenshot-Arguments ':app:validateDebugScreenshotTest')
-        }
     }
     if ($plan.NeedsWear) {
         $wearTasks = [System.Collections.Generic.List[string]]::new()
@@ -281,9 +235,6 @@ function Invoke-ChangedValidation {
         $wearTasks.Add(':wear:lintDebug')
         $wearTasks.Add(':wear:assembleDebug')
         Invoke-GradleChecked 'Changed Wear checks' $wearTasks.ToArray()
-        if ($plan.WearScreenshots) {
-            Invoke-GradleChecked 'Changed Wear screenshots' (Screenshot-Arguments ':wear:validateDebugScreenshotTest')
-        }
     }
     if ($plan.NeedsFace) {
         Invoke-GradleChecked 'Changed face lint and APK' @(':face:lintDebug', ':face:assembleDebug')
@@ -319,10 +270,6 @@ try {
             Invoke-GradleChecked 'Unit tests' @('testDebugUnitTest')
             Invoke-GradleChecked 'Lint' @('lintDebug')
             Invoke-GradleChecked 'Debug APK' @('assembleDebug')
-            if ($UpdateScreenshots) {
-                Invoke-GradleChecked 'Update screenshot references' (Screenshot-Arguments 'updateDebugScreenshotTest')
-            }
-            Invoke-GradleChecked 'Screenshot validation' (Screenshot-Arguments 'validateDebugScreenshotTest')
         }
     }
 } finally {

@@ -16,6 +16,7 @@ import java.net.URLEncoder
 import java.net.URL
 import java.time.LocalDateTime
 import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 
 internal enum class TodayWeatherKind { CLEAR, CLOUDY, RAIN, SNOW, STORM, UNKNOWN }
 internal enum class TodayDaypart { DAWN, DAY, DUSK, NIGHT }
@@ -28,12 +29,24 @@ internal fun seasonForDate(date: java.time.LocalDate): TodaySeason = when (date.
     else -> TodaySeason.WINTER
 }
 
+internal data class TodayHourlyForecast(
+    val hour: Int,
+    val temperatureF: Int,
+    val weatherCode: Int,
+    val precipitationProbability: Int? = null,
+) {
+    val kind: TodayWeatherKind get() = weatherKind(weatherCode)
+}
+
 internal data class TodayWeather(
     val location: String,
     val temperatureF: Int,
     val weatherCode: Int,
     val localHour: Int,
     val refreshedAtMillis: Long,
+    val highF: Int? = null,
+    val lowF: Int? = null,
+    val hourly: List<TodayHourlyForecast> = emptyList(),
 ) {
     val kind: TodayWeatherKind get() = weatherKind(weatherCode)
     val daypart: TodayDaypart get() = daypartForHour(localHour)
@@ -48,6 +61,50 @@ internal fun weatherKind(code: Int): TodayWeatherKind = when (code) {
     in 71..77, in 85..86 -> TodayWeatherKind.SNOW
     in 95..99 -> TodayWeatherKind.STORM
     else -> TodayWeatherKind.UNKNOWN
+}
+
+internal fun weatherConditionLabel(kind: TodayWeatherKind): String = when (kind) {
+    TodayWeatherKind.CLEAR -> "Clear"
+    TodayWeatherKind.CLOUDY -> "Cloudy"
+    TodayWeatherKind.RAIN -> "Rain"
+    TodayWeatherKind.SNOW -> "Snow"
+    TodayWeatherKind.STORM -> "Storm"
+    TodayWeatherKind.UNKNOWN -> "Weather"
+}
+
+internal fun formatCompactHour(hour: Int): String {
+    val normalized = ((hour % 24) + 24) % 24
+    val twelve = when {
+        normalized == 0 -> 12
+        normalized > 12 -> normalized - 12
+        else -> normalized
+    }
+    return "$twelve ${if (normalized < 12) "AM" else "PM"}"
+}
+
+internal fun weatherForecastSummary(weather: TodayWeather): String {
+    val upcoming = weather.hourly
+    val wet = upcoming.firstOrNull {
+        it.kind in setOf(TodayWeatherKind.RAIN, TodayWeatherKind.SNOW, TodayWeatherKind.STORM) ||
+            (it.precipitationProbability ?: 0) >= 40
+    }
+    return when {
+        wet != null -> {
+            val label = when (wet.kind) {
+                TodayWeatherKind.SNOW -> "Snow"
+                TodayWeatherKind.STORM -> "Storms"
+                else -> "Rain"
+            }
+            val pct = wet.precipitationProbability?.takeIf { it >= 20 }?.let { " ($it%)" }.orEmpty()
+            "$label near ${formatCompactHour(wet.hour)}$pct"
+        }
+        upcoming.isNotEmpty() -> {
+            val until = formatCompactHour(upcoming.last().hour)
+            if (weather.kind == TodayWeatherKind.CLEAR) "Clear through $until"
+            else "Dry through $until"
+        }
+        else -> weatherConditionLabel(weather.kind)
+    }
 }
 
 internal fun daypartForHour(hour: Int): TodayDaypart = when (hour) {
@@ -80,6 +137,53 @@ internal fun todaySceneResource(kind: TodayWeatherKind, daypart: TodayDaypart): 
         TodayDaypart.DUSK -> R.drawable.today_dusk
         TodayDaypart.NIGHT -> R.drawable.today_night
     }
+}
+
+internal fun parseTodayWeather(
+    label: String,
+    text: String,
+    refreshedAtMillis: Long = System.currentTimeMillis(),
+): TodayWeather {
+    val root = JSONObject(text)
+    val current = root.getJSONObject("current")
+    val currentTime = LocalDateTime.parse(current.getString("time"))
+    val currentTemp = current.getDouble("temperature_2m").roundToInt()
+    val currentCode = current.getInt("weather_code")
+    val daily = root.optJSONObject("daily")
+    val highF = daily?.optJSONArray("temperature_2m_max")?.optDouble(0, Double.NaN)
+        ?.takeIf { it.isFinite() }?.roundToInt()
+    val lowF = daily?.optJSONArray("temperature_2m_min")?.optDouble(0, Double.NaN)
+        ?.takeIf { it.isFinite() }?.roundToInt()
+    val hourly = parseHourlySlots(root.optJSONObject("hourly"), currentTime)
+    return TodayWeather(
+        location = label,
+        temperatureF = currentTemp,
+        weatherCode = currentCode,
+        localHour = currentTime.hour,
+        refreshedAtMillis = refreshedAtMillis,
+        highF = highF,
+        lowF = lowF,
+        hourly = hourly,
+    )
+}
+
+private fun parseHourlySlots(hourly: JSONObject?, currentTime: LocalDateTime): List<TodayHourlyForecast> {
+    if (hourly == null) return emptyList()
+    val times = hourly.optJSONArray("time") ?: return emptyList()
+    val temps = hourly.optJSONArray("temperature_2m") ?: return emptyList()
+    val codes = hourly.optJSONArray("weather_code") ?: return emptyList()
+    val precips = hourly.optJSONArray("precipitation_probability")
+    val count = minOf(times.length(), temps.length(), codes.length())
+    val byTime = mutableMapOf<LocalDateTime, TodayHourlyForecast>()
+    for (i in 0 until count) {
+        val dt = runCatching { LocalDateTime.parse(times.optString(i)) }.getOrNull() ?: continue
+        val temp = temps.optDouble(i, Double.NaN).takeIf { it.isFinite() }?.roundToInt() ?: continue
+        val code = codes.optInt(i, -1)
+        val precip = precips?.takeIf { i < it.length() && !it.isNull(i) }?.optInt(i)
+        byTime[dt] = TodayHourlyForecast(dt.hour, temp, code, precip)
+    }
+    val baseHour = currentTime.withMinute(0).withSecond(0).withNano(0)
+    return listOf(3L, 6L, 9L).mapNotNull { offset -> byTime[baseHour.plusHours(offset)] }
 }
 
 /** User-selected city is saved; precise current coordinates are never persisted. */
@@ -142,15 +246,17 @@ internal object TodayWeatherSource {
 
     suspend fun fetch(latitude: Double, longitude: Double, label: String): TodayWeather = withContext(Dispatchers.IO) {
         require(latitude in -90.0..90.0 && longitude in -180.0..180.0)
-        val root = readJson("https://api.open-meteo.com/v1/forecast?latitude=$latitude&longitude=$longitude" +
-            "&current=temperature_2m,weather_code,is_day&temperature_unit=fahrenheit&timezone=auto")
-        val current = root.getJSONObject("current")
-        val hour = LocalDateTime.parse(current.getString("time")).hour
-        TodayWeather(label, current.getDouble("temperature_2m").toInt(), current.getInt("weather_code"), hour,
-            System.currentTimeMillis())
+        val address = "https://api.open-meteo.com/v1/forecast?latitude=$latitude&longitude=$longitude" +
+            "&current=temperature_2m,weather_code,is_day" +
+            "&hourly=temperature_2m,weather_code,precipitation_probability" +
+            "&daily=temperature_2m_max,temperature_2m_min" +
+            "&temperature_unit=fahrenheit&timezone=auto&forecast_days=2"
+        parseTodayWeather(label, readText(address))
     }
 
-    private fun readJson(address: String): JSONObject {
+    private fun readJson(address: String): JSONObject = JSONObject(readText(address))
+
+    private fun readText(address: String): String {
         val connection = (URL(address).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 10_000
@@ -160,8 +266,8 @@ internal object TodayWeatherSource {
         try {
             if (connection.responseCode !in 200..299) error("Weather service unavailable")
             val text = connection.inputStream.bufferedReader().use { it.readText() }
-            require(text.length <= 256_000) { "Weather response too large" }
-            return JSONObject(text)
+            require(text.length <= 512_000) { "Weather response too large" }
+            return text
         } finally {
             connection.disconnect()
         }

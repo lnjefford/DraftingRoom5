@@ -639,6 +639,35 @@ private fun DraftingRoom5App(window: Window) {
             AppRoute.Today -> TodayTheme { TodayWorkspaceScreen(
                 document = appDocument,
                 onSwitchWorkspace = navigation::switchWorkspace,
+                onStartWorkout = { session ->
+                    when (session.routine.execution) {
+                        RoutineExecution.RUN -> {
+                            val active = appDocument.runSessions.firstOrNull { it.occurrence == session.occurrence && it.completedAtMillis == null }
+                            if (active != null) navigation.navigate(AppRoute.RunSession(active.id)) else
+                                navigation.navigate(AppRoute.RunStart(session.routine.id,
+                                    session.occurrence.scheduleEntryId, session.occurrence.scheduledDate))
+                        }
+                        RoutineExecution.GUIDED -> navigation.navigate(AppRoute.GuidedSession(
+                            session.routine.id, session.occurrence.scheduleEntryId, session.occurrence.scheduledDate))
+                        RoutineExecution.LINKED_APP -> {
+                            val occurrence = session.occurrence
+                            if ((appRepository.state.value as? LoadState.Ready)?.value?.history?.any { it.occurrence == occurrence } != true) {
+                                val routine = session.routine
+                                when (val result = launchLinkedApp(context, routine)) {
+                                    is LinkedAppLaunchResult.Failed -> {
+                                        launchError = linkedAppRecoveryMessage(routine, result)
+                                        unavailableRoutine = routine
+                                    }
+                                    is LinkedAppLaunchResult.Opened -> {
+                                        if (acceptDocumentResult(appRepository.completeLinkedOccurrence(occurrence, routine.id, System.currentTimeMillis().coerceAtLeast(0)))) {
+                                            requestAutomaticBackup()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
                 updatePresentation = updateSettingsPresentation(updateStatus, updateBusy, updateActionMessage, BuildConfig.VERSION_NAME),
                 onUpdate = checkAndInstallUpdate,
                 backupStatus = backupStatus,

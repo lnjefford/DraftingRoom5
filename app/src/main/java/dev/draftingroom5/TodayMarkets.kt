@@ -8,6 +8,10 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URLEncoder
 import java.net.URL
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
 
 internal data class TodayMarketQuote(
     val symbol: String,
@@ -16,8 +20,25 @@ internal data class TodayMarketQuote(
     val currency: String,
     val updatedAtSeconds: Long,
     val points: List<Double>,
+    val displayName: String? = null,
 ) {
     val changePercent: Double? get() = previousClose?.takeIf { it > 0.0 }?.let { (price - it) / it * 100.0 }
+}
+
+internal fun isUsMarketOpen(now: Instant = Instant.now()): Boolean {
+    val eastern = now.atZone(ZoneId.of("America/New_York"))
+    if (eastern.dayOfWeek == DayOfWeek.SATURDAY || eastern.dayOfWeek == DayOfWeek.SUNDAY) return false
+    val time = eastern.toLocalTime()
+    return !time.isBefore(LocalTime.of(9, 30)) && time.isBefore(LocalTime.of(16, 0))
+}
+
+internal fun marketDisplayName(symbol: String, quote: TodayMarketQuote?): String = when {
+    !quote?.displayName.isNullOrBlank() -> quote.displayName
+    symbol == "AAPL" -> "Apple"
+    symbol == "^IXIC" -> "NASDAQ"
+    symbol == "^GSPC" -> "S&P 500"
+    symbol == "^DJI" -> "Dow Jones"
+    else -> symbol
 }
 
 internal fun parseTodayMarketQuote(symbol: String, text: String): TodayMarketQuote {
@@ -29,11 +50,13 @@ internal fun parseTodayMarketQuote(symbol: String, text: String): TodayMarketQuo
     val previous = meta.optDouble("previousClose", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
     val updated = meta.optLong("regularMarketTime", 0L)
     require(updated > 0L) { "Market timestamp unavailable" }
+    val shortName = meta.optString("shortName").takeIf { it.isNotBlank() }
+        ?: meta.optString("longName").takeIf { it.isNotBlank() }
     val closes = result.getJSONObject("indicators").getJSONArray("quote").getJSONObject(0).getJSONArray("close")
     val points = (0 until closes.length()).mapNotNull { index ->
         closes.optDouble(index, Double.NaN).takeIf { it.isFinite() && it > 0.0 }
     }.takeLast(45)
-    return TodayMarketQuote(symbol, price, previous, meta.optString("currency"), updated, points)
+    return TodayMarketQuote(symbol, price, previous, meta.optString("currency"), updated, points, shortName)
 }
 
 internal object TodayMarketSource {
