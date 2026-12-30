@@ -40,7 +40,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             }
     }
 
-    private class DbHelper(context: Context, dbPath: String) : SQLiteOpenHelper(context, dbPath, null, 2) {
+    private class DbHelper(context: Context, dbPath: String) : SQLiteOpenHelper(context, dbPath, null, 3) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("""
                 CREATE TABLE people (
@@ -193,6 +193,22 @@ internal class GenealogyDatabase private constructor(context: Context) {
             """.trimIndent())
 
             db.execSQL("""
+                CREATE TABLE daily_stories (
+                    id TEXT PRIMARY KEY,
+                    story_date TEXT NOT NULL,
+                    person_id TEXT NOT NULL,
+                    person_name TEXT NOT NULL,
+                    relationship_label TEXT NOT NULL DEFAULT '',
+                    headline TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    highlight_fact TEXT NOT NULL DEFAULT '',
+                    used_gemini INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_daily_stories_date ON daily_stories(story_date DESC, created_at DESC)")
+
+            db.execSQL("""
                 CREATE TABLE meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -215,6 +231,23 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         )
                     """.trimIndent())
                 }
+            }
+            if (oldVersion < 3) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS daily_stories (
+                        id TEXT PRIMARY KEY,
+                        story_date TEXT NOT NULL,
+                        person_id TEXT NOT NULL,
+                        person_name TEXT NOT NULL,
+                        relationship_label TEXT NOT NULL DEFAULT '',
+                        headline TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        highlight_fact TEXT NOT NULL DEFAULT '',
+                        used_gemini INTEGER NOT NULL DEFAULT 1,
+                        created_at INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_daily_stories_date ON daily_stories(story_date DESC, created_at DESC)")
             }
         }
     }
@@ -331,7 +364,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
 
         database.beginTransactionNonExclusive()
         try {
-            listOf("people", "people_fts", "families", "family_children", "events", "notes", "media", "sources", "proposals", "researched")
+            listOf("people", "people_fts", "families", "family_children", "events", "notes", "media", "sources", "proposals", "researched", "daily_stories")
                 .forEach { database.execSQL("DELETE FROM $it") }
 
             val summary = GedcomCodec.importAuto(
@@ -1931,6 +1964,219 @@ internal class GenealogyDatabase private constructor(context: Context) {
         proposedChangesJson = getString(12),
         capturedImagePath = getString(13),
         createdAtMillis = getLong(14),
+    )
+
+    // --- Daily AI Family Stories ---
+
+    internal data class StoryCandidate(
+        val person: GenealogyPerson,
+        val relationshipLabel: String,
+        val notes: List<String>,
+        val events: List<GenealogyEvent>,
+        val spouses: List<String>,
+        val childCount: Int,
+    )
+
+    fun getDailyStories(limit: Int = 60): List<DailyFamilyStory> {
+        val out = mutableListOf<DailyFamilyStory>()
+        db.rawQuery(
+            "SELECT id, story_date, person_id, person_name, relationship_label, headline, summary, highlight_fact, used_gemini, created_at FROM daily_stories ORDER BY created_at DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.toDailyStory())
+        }
+        return out
+    }
+
+    fun getStoryForDate(dateIso: String): DailyFamilyStory? =
+        db.rawQuery(
+            "SELECT id, story_date, person_id, person_name, relationship_label, headline, summary, highlight_fact, used_gemini, created_at FROM daily_stories WHERE story_date = ? ORDER BY created_at DESC LIMIT 1",
+            arrayOf(dateIso),
+        ).use { c -> if (c.moveToFirst()) c.toDailyStory() else null }
+
+    fun insertDailyStory(story: DailyFamilyStory) {
+        db.insertWithOnConflict(
+            "daily_stories",
+            null,
+            ContentValues().apply {
+                put("id", story.id)
+                put("story_date", story.storyDate)
+                put("person_id", story.personId)
+                put("person_name", story.personName)
+                put("relationship_label", story.relationshipLabel)
+                put("headline", story.headline)
+                put("summary", story.summary)
+                put("highlight_fact", story.highlightFact)
+                put("used_gemini", if (story.usedGemini) 1 else 0)
+                put("created_at", story.createdAtMillis)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    fun deleteDailyStory(storyId: String) {
+        db.delete("daily_stories", "id = ?", arrayOf(storyId))
+    }
+
+    fun pickRichStoryCandidate(excludePersonIds: Set<String> = emptySet()): StoryCandidate? {
+        val homeId = getMeta("home_person_id")
+        val storyKeywords = listOf(
+            "war", "civil", "revolution", "soldier", "military", "regiment", "cavalry", "infantry",
+            "immigra", "ship", "voyage", "pioneer", "frontier", "wagon", "homestead", "settled",
+            "church", "minister", "preacher", "doctor", "sheriff", "mayor", "judge", "teacher",
+            "railroad", "farm", "newspaper", "obituary", "twin", "native", "cherokee", "captain",
+            "colonel", "inventor", "college", "medal", "traveled", "moved", "married", "cemetery",
+        )
+
+        fun isUsefulNote(text: String): Boolean {
+            val trimmed = text.trim()
+            if (trimmed.length < 40) return false
+            val lower = trimmed.lowercase(Locale.ROOT)
+            if (lower.startsWith("http://") || lower.startsWith("https://")) return false
+            if (lower.contains("ancestry family trees") && trimmed.length < 140) return false
+            return true
+        }
+
+        fun scorePerson(person: GenealogyPerson, notes: List<String>, gen: Int): Int {
+            val usefulNotes = notes.filter(::isUsefulNote)
+            val totalNoteChars = usefulNotes.sumOf { it.length }.coerceAtMost(1600)
+            val combinedLower = usefulNotes.joinToString(" ").lowercase(Locale.ROOT)
+            val keywordHits = storyKeywords.count { combinedLower.contains(it) }.coerceAtMost(8)
+            var score = (totalNoteChars / 12) + (keywordHits * 14)
+            if (usefulNotes.isNotEmpty()) score += 45
+            if (person.birthPlace.isNotBlank() && person.deathPlace.isNotBlank() &&
+                !person.birthPlace.equals(person.deathPlace, ignoreCase = true)
+            ) {
+                score += 18
+            }
+            if (person.birthYear != null && person.deathYear != null) score += 8
+            score += when (gen) {
+                in 2..6 -> 16
+                1, 7, 8, 9 -> 8
+                else -> 0
+            }
+            return score
+        }
+
+        fun loadNotesFor(personId: String): List<String> {
+            val list = mutableListOf<String>()
+            db.rawQuery("SELECT text FROM notes WHERE owner_id = ?", arrayOf(personId)).use { c ->
+                while (c.moveToNext()) list.add(c.getString(0))
+            }
+            return list
+        }
+
+        fun buildCandidate(person: GenealogyPerson, relationshipLabel: String, notes: List<String>): StoryCandidate {
+            val detail = getPersonDetail(person.id)
+            val events = detail?.events.orEmpty()
+            val spouses = detail?.spouseGroups?.mapNotNull { it.spouse?.fullName }.orEmpty()
+            val childCount = detail?.spouseGroups?.flatMap { it.children }?.distinctBy { it.id }?.size ?: 0
+            return StoryCandidate(
+                person = person,
+                relationshipLabel = relationshipLabel,
+                notes = notes,
+                events = events,
+                spouses = spouses,
+                childCount = childCount,
+            )
+        }
+
+        data class ScoredPick(val person: GenealogyPerson, val relLabel: String, val notes: List<String>, val score: Int)
+        val directPicks = mutableListOf<ScoredPick>()
+
+        if (homeId != null) {
+            val closeMap = buildCloseRelativesMap(homeId)
+            // Expand direct ancestors up to 9 generations so rich 4th–8th great-grandparents are included too.
+            data class AncNode(val id: String, val gen: Int, val side: String)
+            val visited = HashSet<String>().apply { add(homeId) }
+            val queue = ArrayDeque<AncNode>()
+            getParentRoles(homeId).forEach { (pid, role) ->
+                if (visited.add(pid)) {
+                    queue.add(AncNode(pid, 1, if (role == "FATHER") "Paternal" else "Maternal"))
+                }
+            }
+            val directList = mutableListOf<Triple<String, Int, String>>()
+            while (queue.isNotEmpty() && directList.size < 550) {
+                val cur = queue.removeFirst()
+                val rel = closeMap[cur.id]?.second ?: run {
+                    val person = getPerson(cur.id)
+                    val base = if (person?.sex == "F") "Grandmother" else if (person?.sex == "M") "Grandfather" else "Grandparent"
+                    val g = cur.gen - 2
+                    val ord = when {
+                        g <= 1 -> ""
+                        g % 100 in 11..13 -> "${g}th "
+                        g % 10 == 1 -> "${g}st "
+                        g % 10 == 2 -> "${g}nd "
+                        g % 10 == 3 -> "${g}rd "
+                        else -> "${g}th "
+                    }
+                    when (cur.gen) {
+                        1 -> if (person?.sex == "F") "Mother" else "Father"
+                        2 -> "${cur.side} $base"
+                        else -> "${cur.side} ${ord}Great-$base".trim()
+                    }
+                }
+                directList.add(Triple(cur.id, cur.gen, rel))
+                if (cur.gen < 9) {
+                    getParentRoles(cur.id).forEach { (pid, _) ->
+                        if (visited.add(pid)) queue.add(AncNode(pid, cur.gen + 1, cur.side))
+                    }
+                }
+            }
+            for ((pid, gen, relLabel) in directList) {
+                if (pid == homeId || pid in excludePersonIds) continue
+                val person = getPerson(pid) ?: continue
+                val notes = loadNotesFor(pid)
+                val score = scorePerson(person, notes, gen)
+                if (score > 0) directPicks.add(ScoredPick(person, relLabel, notes, score))
+            }
+        }
+
+        val richDirect = directPicks.filter { it.score >= 55 }.sortedByDescending { it.score }
+        if (richDirect.isNotEmpty()) {
+            val pool = richDirect.take(8)
+            val chosen = pool[(System.currentTimeMillis().toInt().ushr(1)) % pool.size]
+            return buildCandidate(chosen.person, chosen.relLabel, chosen.notes)
+        }
+
+        // Fall back to extended relatives who have rich biography notes in the tree
+        val extendedIds = mutableListOf<String>()
+        db.rawQuery(
+            "SELECT owner_id, SUM(LENGTH(text)) AS total_len FROM notes WHERE LENGTH(text) >= 100 GROUP BY owner_id ORDER BY total_len DESC LIMIT 60",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val oid = c.getString(0)
+                if (oid != homeId && oid !in excludePersonIds) extendedIds.add(oid)
+            }
+        }
+        val extendedPicks = extendedIds.mapNotNull { pid ->
+            val person = getPerson(pid) ?: return@mapNotNull null
+            val notes = loadNotesFor(pid)
+            val score = scorePerson(person, notes, gen = 0)
+            if (score < 45) return@mapNotNull null
+            val relLabel = findRelationshipToHome(pid)?.label ?: "Family Member"
+            ScoredPick(person, relLabel, notes, score)
+        }.sortedByDescending { it.score }
+
+        val best = extendedPicks.take(6).let { pool ->
+            if (pool.isNotEmpty()) pool[(System.currentTimeMillis().toInt().ushr(1)) % pool.size]
+            else directPicks.maxByOrNull { it.score }
+        }
+        return best?.let { buildCandidate(it.person, it.relLabel, it.notes) }
+    }
+
+    private fun Cursor.toDailyStory() = DailyFamilyStory(
+        id = getString(0),
+        storyDate = getString(1),
+        personId = getString(2),
+        personName = getString(3),
+        relationshipLabel = getString(4),
+        headline = getString(5),
+        summary = getString(6),
+        highlightFact = getString(7),
+        usedGemini = getInt(8) != 0,
+        createdAtMillis = getLong(9),
     )
 
     private fun ContentValues.putNullableInt(key: String, value: Int?) {

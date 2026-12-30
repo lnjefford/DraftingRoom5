@@ -895,6 +895,155 @@ internal object GenealogyAiResearchEngine {
             )
         }.take(2)
     }
+
+    /**
+     * Generates (or returns cached) daily AI story highlighting an interesting ancestor
+     * discovered from the user's family tree notes and life records.
+     */
+    suspend fun generateDailyStory(
+        context: Context,
+        db: GenealogyDatabase,
+        date: java.time.LocalDate = java.time.LocalDate.now(),
+        forceNew: Boolean = false,
+    ): DailyFamilyStory? = withContext(Dispatchers.IO) {
+        val dateIso = date.toString()
+        if (!forceNew) {
+            db.getStoryForDate(dateIso)?.let { return@withContext it }
+        }
+        val existingIds = db.getDailyStories(limit = 250).map { it.personId }.toSet()
+        val candidate = db.pickRichStoryCandidate(excludePersonIds = existingIds)
+            ?: db.pickRichStoryCandidate(excludePersonIds = emptySet())
+            ?: return@withContext null
+
+        val apiKey = GenealogyAiKeyStore(context).load()
+        if (!apiKey.isNullOrBlank()) {
+            val prompt = buildDailyStoryPrompt(candidate)
+            val generated = runCatching {
+                val raw = callGeminiWithFallback(apiKey, prompt, allowSearchGrounding = false)
+                parseDailyStoryResponse(raw, candidate, dateIso)
+            }.getOrNull()
+            if (generated != null) {
+                db.insertDailyStory(generated)
+                return@withContext generated
+            }
+        }
+
+        val fallback = buildFallbackStory(candidate, dateIso)
+        db.insertDailyStory(fallback)
+        fallback
+    }
+
+    private fun buildDailyStoryPrompt(candidate: GenealogyDatabase.StoryCandidate): String {
+        val p = candidate.person
+        return buildString {
+            appendLine("You are a warm, engaging family historian writing a daily discovery card for a descendant.")
+            appendLine("Read the ancestor's actual notes and life records below and write ONE short, fascinating story about who they were.")
+            appendLine("Focus on the most memorable, human, or surprising real details in their notes (migrations, military service, work, family milestones, community roles, historical era).")
+            appendLine()
+            appendLine("ANCESTOR:")
+            appendLine("- Name: ${p.fullName}")
+            if (candidate.relationshipLabel.isNotBlank()) appendLine("- Relationship to reader: ${candidate.relationshipLabel}")
+            appendLine("- Lifespan: ${p.lifespanLabel}")
+            if (p.birthDate.isNotBlank() || p.birthPlace.isNotBlank()) appendLine("- Birth: ${p.birthDate} | ${p.birthPlace}")
+            if (p.deathDate.isNotBlank() || p.deathPlace.isNotBlank()) appendLine("- Death: ${p.deathDate} | ${p.deathPlace}")
+            if (p.burialPlace.isNotBlank()) appendLine("- Burial: ${p.burialPlace}")
+            if (candidate.spouses.isNotEmpty()) appendLine("- Spouses: ${candidate.spouses.joinToString(", ")}")
+            if (candidate.childCount > 0) appendLine("- Children recorded: ${candidate.childCount}")
+            if (candidate.events.isNotEmpty()) {
+                appendLine("LIFE EVENTS:")
+                candidate.events.take(10).forEach { ev ->
+                    appendLine("- ${ev.label}: ${listOf(ev.dateRaw, ev.place, ev.description).filter { it.isNotBlank() }.joinToString(" · ")}")
+                }
+            }
+            if (candidate.notes.isNotEmpty()) {
+                appendLine("NOTES FROM FAMILY TREE:")
+                var chars = 0
+                for (note in candidate.notes) {
+                    val trimmed = note.trim()
+                    if (trimmed.isEmpty()) continue
+                    val slice = trimmed.take(3600 - chars)
+                    appendLine(slice)
+                    chars += slice.length
+                    if (chars >= 3600) break
+                }
+            }
+            appendLine()
+            appendLine("RULES:")
+            appendLine("- Stay 100% faithful to the provided facts. NEVER invent events, wars, occupations, or quotes not supported above.")
+            appendLine("- Do not use markdown formatting, asterisks, or bullet lists.")
+            appendLine("- headline: 4 to 9 vivid words capturing what makes this ancestor memorable (never generic like 'About John Smith').")
+            appendLine("- summary: 2 to 4 crisp, engaging sentences that naturally mention how they connect to the reader.")
+            appendLine("- highlight_fact: one concise 6 to 14 word standout detail from the record (or empty string if none).")
+            appendLine("""Return STRICT JSON: {"headline": "...", "summary": "...", "highlight_fact": "..."}""")
+        }
+    }
+
+    internal fun parseDailyStoryResponse(
+        rawJson: String,
+        candidate: GenealogyDatabase.StoryCandidate,
+        dateIso: String,
+    ): DailyFamilyStory? {
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val obj = extractCandidateJsonObject(root) ?: return null
+        val headline = obj.optString("headline").trim().replace("**", "")
+        val summary = obj.optString("summary").trim().replace("**", "")
+        val highlight = obj.optString("highlight_fact").trim().replace("**", "")
+        if (headline.isBlank() || summary.length < 30) return null
+        return DailyFamilyStory(
+            id = "story_${java.util.UUID.randomUUID().toString().take(12)}",
+            storyDate = dateIso,
+            personId = candidate.person.id,
+            personName = candidate.person.fullName,
+            relationshipLabel = candidate.relationshipLabel,
+            headline = headline,
+            summary = summary,
+            highlightFact = highlight,
+            usedGemini = true,
+            createdAtMillis = System.currentTimeMillis(),
+        )
+    }
+
+    private fun buildFallbackStory(
+        candidate: GenealogyDatabase.StoryCandidate,
+        dateIso: String,
+    ): DailyFamilyStory {
+        val p = candidate.person
+        val relPrefix = if (candidate.relationshipLabel.isNotBlank()) "Your ${candidate.relationshipLabel.lowercase()}, " else ""
+        val bestNote = candidate.notes
+            .map { it.trim().replace(Regex("\\s+"), " ") }
+            .firstOrNull { it.length >= 40 }
+        val summary = if (bestNote != null) {
+            "$relPrefix${p.fullName} (${p.lifespanLabel}): ${bestNote.take(260)}${if (bestNote.length > 260) "…" else ""}"
+        } else {
+            val places = listOf(
+                p.birthPlace.takeIf { it.isNotBlank() }?.let { "born in $it" },
+                p.deathPlace.takeIf { it.isNotBlank() && it != p.birthPlace }?.let { "later settled in $it" },
+            ).filterNotNull().joinToString(" and ")
+            val detail = if (places.isNotBlank()) " was $places" else " appears in your direct family line"
+            "$relPrefix${p.fullName} (${p.lifespanLabel})$detail."
+        }
+        val headline = if (p.birthPlace.isNotBlank() && p.deathPlace.isNotBlank() && p.birthPlace != p.deathPlace) {
+            "${p.givenName.ifBlank { p.fullName }}'s Journey Across Generations"
+        } else {
+            "Meet ${p.fullName}"
+        }
+        val highlight = listOf(
+            p.birthPlace.takeIf { it.isNotBlank() }?.let { "Born in $it" },
+            candidate.childCount.takeIf { it > 0 }?.let { "$it ${if (it == 1) "child" else "children"} recorded" },
+        ).filterNotNull().joinToString(" · ")
+        return DailyFamilyStory(
+            id = "story_${java.util.UUID.randomUUID().toString().take(12)}",
+            storyDate = dateIso,
+            personId = p.id,
+            personName = p.fullName,
+            relationshipLabel = candidate.relationshipLabel,
+            headline = headline,
+            summary = summary,
+            highlightFact = highlight,
+            usedGemini = false,
+            createdAtMillis = System.currentTimeMillis(),
+        )
+    }
 }
 
 internal class GenealogyResearchWorker(

@@ -97,7 +97,7 @@ internal fun TodayWorkspaceScreen(
     document: AppDocument,
     onSwitchWorkspace: (AppWorkspace) -> Unit,
     onStartWorkout: (DashboardSession) -> Unit = { onSwitchWorkspace(AppWorkspace.FITNESS) },
-    onOpenGenealogyOnThisDay: () -> Unit = { onSwitchWorkspace(AppWorkspace.GENEALOGY) },
+    onOpenGenealogyStories: () -> Unit = { onSwitchWorkspace(AppWorkspace.GENEALOGY) },
     backupStatus: AutomaticBackupStatus = AutomaticBackupStatus(),
     backupActionMessage: String? = null,
     onAutomaticBackupChange: (Boolean) -> Unit = {},
@@ -153,14 +153,23 @@ internal fun TodayWorkspaceScreen(
             }
         }
     }
-    var familyMilestones by remember { mutableStateOf<List<dev.draftingroom5.genealogy.OnThisDayMilestone>>(emptyList()) }
+    var dailyFamilyStory by remember { mutableStateOf<dev.draftingroom5.genealogy.DailyFamilyStory?>(null) }
     LaunchedEffect(today, previewDate) {
         if (previewDate == null) {
-            familyMilestones = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val gdb = dev.draftingroom5.genealogy.GenealogyDatabase.get(context)
+            val existing = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching {
-                    val gdb = dev.draftingroom5.genealogy.GenealogyDatabase.get(context)
-                    if (gdb.stats().personCount > 0) gdb.onThisDay(today, limit = 3) else emptyList()
-                }.getOrDefault(emptyList())
+                    if (gdb.hasData()) gdb.getStoryForDate(today.toString()) else null
+                }.getOrNull()
+            }
+            if (existing != null) {
+                dailyFamilyStory = existing
+            } else {
+                val generated = runCatching {
+                    val hasTree = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { gdb.hasData() }
+                    if (hasTree) dev.draftingroom5.genealogy.GenealogyAiResearchEngine.generateDailyStory(context, gdb, today) else null
+                }.getOrNull()
+                if (generated != null) dailyFamilyStory = generated
             }
         }
     }
@@ -464,9 +473,9 @@ internal fun TodayWorkspaceScreen(
                                 )
                             }
                         }
-                        TodayOnThisDayCard(
-                            milestones = familyMilestones,
-                            onOpenGenealogy = onOpenGenealogyOnThisDay,
+                        TodayFamilyStoryCard(
+                            story = dailyFamilyStory,
+                            onOpenStories = onOpenGenealogyStories,
                         )
                         TodayOffseasonPill(
                             offseason = teamPriority.offseason,

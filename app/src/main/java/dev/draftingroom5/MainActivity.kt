@@ -671,16 +671,16 @@ private fun DraftingRoom5App(window: Window) {
                 dismissButton = { TextButton(onClick = { confirmDataReset = false }) { Text("Cancel") } },
             )
         }
-        var genealogyInitialTab by rememberSaveable { mutableStateOf(dev.draftingroom5.genealogy.GenealogyTab.HOME) }
+        var genealogyInitialTab by rememberSaveable { mutableStateOf(dev.draftingroom5.genealogy.GenealogyTab.TREE) }
         var genealogyTreeRoot by rememberSaveable { mutableStateOf<String?>(null) }
         screenState.SaveableStateProvider(encodeAppRoute(screen)) {
         when (screen) {
             AppRoute.Today -> TodayTheme { TodayWorkspaceScreen(
                 document = appDocument,
                 onSwitchWorkspace = navigation::switchWorkspace,
-                onOpenGenealogyOnThisDay = {
+                onOpenGenealogyStories = {
                     dev.draftingroom5.genealogy.GenealogyWorkspaceSession.clearSearch()
-                    genealogyInitialTab = dev.draftingroom5.genealogy.GenealogyTab.ON_THIS_DAY
+                    genealogyInitialTab = dev.draftingroom5.genealogy.GenealogyTab.STORIES
                     navigation.openGenealogyRoot()
                 },
                 onStartWorkout = { session ->

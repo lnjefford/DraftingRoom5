@@ -257,6 +257,19 @@ internal data class GenealogyProposal(
     val createdAtMillis: Long = System.currentTimeMillis(),
 )
 
+internal data class DailyFamilyStory(
+    val id: String,
+    val storyDate: String,
+    val personId: String,
+    val personName: String,
+    val relationshipLabel: String,
+    val headline: String,
+    val summary: String,
+    val highlightFact: String = "",
+    val usedGemini: Boolean = true,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+)
+
 internal data class GenealogyStats(
     val personCount: Int = 0,
     val familyCount: Int = 0,

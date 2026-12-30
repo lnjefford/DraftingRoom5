@@ -283,4 +283,23 @@ class GenealogyCodecAndGraphTest {
         assertEquals(AppWorkspace.GENEALOGY, personRoute.workspace)
         assertEquals(personRoute, decodeAppRoute(encodeAppRoute(personRoute)))
     }
+
+    @Test fun parsesDailyFamilyStoryResponse() {
+        val candidate = GenealogyDatabase.StoryCandidate(
+            person = GenealogyPerson("@I55@", "Margaret Emily Snow", "Margaret", "Snow", sex = "F", birthYear = 1855, deathYear = 1921),
+            relationshipLabel = "Paternal 3rd Great-Grandmother",
+            notes = listOf("Settled in Carroll County, Arkansas and raised eight children on a frontier homestead."),
+            events = emptyList(),
+            spouses = listOf("Jonathan Wesley Hill"),
+            childCount = 8,
+        )
+        val raw = """{"candidates":[{"content":{"parts":[{"text":"{\"headline\":\"Frontier Homestead Mother in Carroll County\",\"summary\":\"Your paternal 3rd great-grandmother Margaret Emily Snow lived in Carroll County, Arkansas from 1855 to 1921 and raised eight children with Jonathan Wesley Hill.\",\"highlight_fact\":\"Raised eight children in Carroll County, Arkansas\"}"}]}}]}"""
+        val story = GenealogyAiResearchEngine.parseDailyStoryResponse(raw, candidate, "2026-12-30")
+        assertNotNull(story)
+        assertEquals("Frontier Homestead Mother in Carroll County", story!!.headline)
+        assertEquals("@I55@", story.personId)
+        assertEquals("Paternal 3rd Great-Grandmother", story.relationshipLabel)
+        assertEquals("2026-12-30", story.storyDate)
+        assertTrue(story.usedGemini)
+    }
 }

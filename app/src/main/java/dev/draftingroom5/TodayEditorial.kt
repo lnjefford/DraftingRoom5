@@ -1145,11 +1145,11 @@ internal val TodayTeam.shortMark: String get() = when (this) {
 }
 
 @Composable
-internal fun TodayOnThisDayCard(
-    milestones: List<dev.draftingroom5.genealogy.OnThisDayMilestone>,
-    onOpenGenealogy: () -> Unit,
+internal fun TodayFamilyStoryCard(
+    story: dev.draftingroom5.genealogy.DailyFamilyStory?,
+    onOpenStories: () -> Unit,
 ) {
-    if (milestones.isEmpty()) return
+    if (story == null) return
     val shape = RoundedCornerShape(18.dp)
     Column(
         modifier = Modifier
@@ -1157,43 +1157,55 @@ internal fun TodayOnThisDayCard(
             .clip(shape)
             .background(TodayCardSurface.copy(alpha = 0.85f))
             .border(1.dp, TodayBorder.copy(alpha = 0.65f), shape)
-            .clickable(onClick = onOpenGenealogy)
+            .clickable(onClick = onOpenStories)
             .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(TodayCopper))
                 Text(
-                    text = "ON THIS DAY IN YOUR TREE",
+                    text = "FAMILY STORY",
                     color = TodayLavender,
                     style = MaterialTheme.typography.labelSmall,
                     letterSpacing = 1.3.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-            }
-            Icon(Icons.Default.ChevronRight, contentDescription = "Open Genealogy", tint = TodayCopper, modifier = Modifier.size(18.dp))
-        }
-        milestones.take(2).forEachIndexed { idx, item ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(item.title, color = TodayText, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(item.subtitle, color = TodayLavender.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                item.relationshipLabel?.let { rel ->
-                    Text(rel, color = TodayCopper, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (story.relationshipLabel.isNotBlank()) {
+                    Text(
+                        text = "· ${story.relationshipLabel}",
+                        color = TodayCopper,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
-            if (idx < milestones.take(2).lastIndex) HorizontalDivider(color = TodayBorder.copy(alpha = 0.4f))
+            Icon(Icons.Default.ChevronRight, contentDescription = "Open Family Stories", tint = TodayCopper, modifier = Modifier.size(18.dp))
         }
+        Text(
+            text = story.headline,
+            color = TodayText,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = story.summary,
+            color = TodayLavender.copy(alpha = 0.88f),
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
