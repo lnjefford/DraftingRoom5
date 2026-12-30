@@ -1657,9 +1657,15 @@ private fun ProposalCard(
                             if (evSummary.isNotBlank()) add("+ Event: $evSummary")
                         }
                     }
-                    obj?.optString("cleanedNote")?.takeIf { it.isNotBlank() }?.let {
-                        val preview = it.replace('\n', ' ').take(140)
-                        add("+ Cleaned note: $preview${if (it.length > 140) "…" else ""}")
+                    val cleanedNotesCount = obj?.optJSONArray("cleanedNotes")?.length() ?: 0
+                    if (cleanedNotesCount > 0) {
+                        val noteWord = if (cleanedNotesCount == 1) "note" else "notes"
+                        add("+ Clean up spacing & line breaks in $cleanedNotesCount $noteWord")
+                    } else {
+                        obj?.optString("cleanedNote")?.takeIf { it.isNotBlank() }?.let {
+                            val preview = it.replace('\n', ' ').take(140)
+                            add("+ Cleaned note: $preview${if (it.length > 140) "…" else ""}")
+                        }
                     }
                     if (obj?.optString("sourceArchivePath")?.isNotBlank() == true) {
                         add("+ Offline copy of source downloaded & archived")
@@ -1772,6 +1778,7 @@ private fun ProposalCard(
                         }
                     } else if (verdict == "DISTINCT") {
                         Button(
+                            enabled = !isInvestigating,
                             onClick = onApprove,
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = GenMint, contentColor = GenBackground),
@@ -1785,6 +1792,7 @@ private fun ProposalCard(
                         }
                     } else {
                         Button(
+                            enabled = !isInvestigating,
                             onClick = onApprove,
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
@@ -1820,15 +1828,55 @@ private fun ProposalCard(
                     }
                 }
             }
-            Spacer(Modifier.weight(1f))
-            if (proposal.sourceUrl.isNotBlank()) {
+            if (!(proposal.kind == ProposalKind.DUPLICATE && isDuplicateAiVerified)) {
+                Spacer(Modifier.weight(1f))
+                if (proposal.sourceUrl.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.clickable(onClick = onOpenSource).padding(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text("Source", color = GenGold, style = MaterialTheme.typography.labelSmall)
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = GenGold, modifier = Modifier.size(14.dp))
+                    }
+                }
+            }
+        }
+        if (proposal.kind == ProposalKind.DUPLICATE && isDuplicateAiVerified) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
                 Row(
-                    modifier = Modifier.clickable(onClick = onOpenSource).padding(4.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(enabled = !anyInvestigating, onClick = onInvestigate)
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Text("Source", color = GenGold, style = MaterialTheme.typography.labelSmall)
-                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = GenGold, modifier = Modifier.size(14.dp))
+                    if (isInvestigating) {
+                        CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.8.dp, color = GenGold)
+                    } else {
+                        Icon(Icons.Default.Refresh, contentDescription = null, tint = GenGold, modifier = Modifier.size(15.dp))
+                    }
+                    Text(
+                        text = if (isInvestigating) "Re-verifying…" else "Re-verify with AI",
+                        color = if (!anyInvestigating || isInvestigating) GenGold else GenMuted,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                if (proposal.sourceUrl.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.clickable(onClick = onOpenSource).padding(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text("Source", color = GenGold, style = MaterialTheme.typography.labelSmall)
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = GenGold, modifier = Modifier.size(14.dp))
+                    }
                 }
             }
         }

@@ -1469,15 +1469,35 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }
         if (updated != person) updatePerson(updated)
 
-        val cleanedNote = changes.optString("cleanedNote").takeIf { it.isNotBlank() }
-        if (cleanedNote != null) {
+        val cleanedNotesArr = changes.optJSONArray("cleanedNotes")
+        var cleanedAnyNote = false
+        if (cleanedNotesArr != null && cleanedNotesArr.length() > 0) {
+            for (i in 0 until cleanedNotesArr.length()) {
+                val item = cleanedNotesArr.optJSONObject(i) ?: continue
+                val noteId = item.optLong("noteId", -1L)
+                val cleanedText = GenealogyGraph.cleanNoteText(item.optString("text"))
+                if (noteId > 0L && cleanedText.isNotBlank()) {
+                    db.update(
+                        "notes",
+                        ContentValues().apply { put("text", cleanedText) },
+                        "id = ? AND owner_id = ?",
+                        arrayOf(noteId.toString(), person.id),
+                    )
+                    cleanedAnyNote = true
+                }
+            }
+            if (cleanedAnyNote) refreshFtsRow(person.id)
+        }
+
+        val cleanedNote = changes.optString("cleanedNote").takeIf { it.isNotBlank() }?.let(GenealogyGraph::cleanNoteText)
+        if (cleanedNote != null && !cleanedAnyNote) {
             val firstNoteId = db.rawQuery("SELECT id FROM notes WHERE owner_id = ? ORDER BY id ASC LIMIT 1", arrayOf(person.id)).use { c ->
                 if (c.moveToFirst()) c.getLong(0) else null
             }
             if (firstNoteId != null) {
                 db.update(
                     "notes",
-                    ContentValues().apply { put("text", cleanedNote.trim()) },
+                    ContentValues().apply { put("text", cleanedNote) },
                     "id = ?",
                     arrayOf(firstNoteId.toString()),
                 )
@@ -1485,13 +1505,16 @@ internal class GenealogyDatabase private constructor(context: Context) {
             } else {
                 addNote(person.id, cleanedNote)
             }
+            cleanedAnyNote = true
         }
 
         val explicitNote = changes.optString("note").takeIf { it.isNotBlank() }
         val isCleanupProposal = proposal.sourceName == "Local Typo Audit" ||
-            cleanedNote != null ||
+            proposal.sourceName == "Record Cleanup" ||
+            cleanedAnyNote ||
             proposal.headline.contains("typo", ignoreCase = true) ||
-            proposal.headline.contains("spelling", ignoreCase = true)
+            proposal.headline.contains("spelling", ignoreCase = true) ||
+            proposal.headline.contains("formatting", ignoreCase = true)
         if (explicitNote != null && !isCleanupProposal) {
             addNote(person.id, explicitNote)
         }

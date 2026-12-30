@@ -132,9 +132,10 @@ internal object GenealogyAiResearchEngine {
             val summary = missingTypos.entries.joinToString("; ") { (field, pair) ->
                 "$field: '${pair.first}' → '${pair.second}'"
             }
+            val typoWord = if (missingTypos.size == 1) "typo" else "typos"
             evaluated.add(
                 AiValidationProposal(
-                    headline = "Fix ${missingTypos.size} typo${if (missingTypos.size == 1) "" else "s"} in record",
+                    headline = "Fix ${missingTypos.size} $typoWord in record",
                     reasoning = summary,
                     confidence = 95,
                     sourceName = "Local Typo Audit",
@@ -143,6 +144,37 @@ internal object GenealogyAiResearchEngine {
                     proposedChanges = changesJson,
                 ),
             )
+        }
+
+        // Always catch weird spacing, excessive blank lines, and broken GEDCOM line-wraps in notes
+        val alreadyCleanedNote = "cleanedNote" in alreadyProposedKeys || "cleanedNotes" in alreadyProposedKeys
+        if (!alreadyCleanedNote && detail.notes.isNotEmpty()) {
+            val noteFixes = detail.notes.mapNotNull { note ->
+                val cleaned = GenealogyGraph.cleanNoteText(note.text)
+                if (cleaned.isNotBlank() && cleaned != note.text) note to cleaned else null
+            }
+            if (noteFixes.isNotEmpty()) {
+                val arr = JSONArray().apply {
+                    noteFixes.forEach { (note, cleaned) ->
+                        put(JSONObject().apply {
+                            put("noteId", note.id)
+                            put("text", cleaned)
+                        })
+                    }
+                }
+                val noteWord = if (noteFixes.size == 1) "note" else "notes"
+                evaluated.add(
+                    AiValidationProposal(
+                        headline = "Clean up formatting in ${noteFixes.size} $noteWord",
+                        reasoning = "Fixes awkward spacing, extra blank lines, and broken mid-sentence line wraps while preserving all note details.",
+                        confidence = 94,
+                        sourceName = "Record Cleanup",
+                        sourceUrl = "",
+                        imageUrl = null,
+                        proposedChanges = JSONObject().put("cleanedNotes", arr),
+                    ),
+                )
+            }
         }
 
         // Download & archive verified external resources locally, and mine them across the entire family network
@@ -442,7 +474,15 @@ internal object GenealogyAiResearchEngine {
             sb.appendLine("- Recorded events: $evSummary")
         }
         if (detail.notes.isNotEmpty()) {
-            sb.appendLine("- Notes excerpt: ${detail.notes.joinToString(" | ") { it.text }.take(1200)}")
+            sb.appendLine("- Notes:")
+            var remaining = 3600
+            detail.notes.forEach { n ->
+                if (remaining <= 0) return@forEach
+                val slice = n.text.take(remaining)
+                sb.appendLine("  [Note id=${n.id}]")
+                sb.appendLine(slice)
+                remaining -= slice.length
+            }
         }
     }
 
@@ -452,7 +492,7 @@ internal object GenealogyAiResearchEngine {
         sb.appendLine("Use Google Search to check public genealogical records (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) for this person, and cross-check parents/spouses/locations to avoid namesakes.")
         sb.appendLine("NEVER invent facts. Do TWO things:")
         sb.appendLine("1) Propose verified missing or corrected facts/images backed by concrete supporting evidence and source URLs.")
-        sb.appendLine("2) Audit ALL existing fields — name, birth/death/burial, RECORDED EVENTS (including marriage dates & places like '!st Baptist Church' -> '1st Baptist Church'), and notes — for clear typos, Shift-key glitches, OCR errors, stray characters (e.g. '2010l', 'Cemetary'), bad spacing, or broken line-wrap splits while strictly preserving historical meaning.")
+        sb.appendLine("2) Audit ALL existing fields — name, birth/death/burial, RECORDED EVENTS (including marriage dates & places like '!st Baptist Church' -> '1st Baptist Church'), and ALL notes — for clear typos, Shift-key glitches, OCR errors, stray characters (e.g. '2010l', 'Cemetary'), awkward spacing, repeated spaces, excessive blank lines, or broken mid-sentence hard-wrapped newlines from old GEDCOM exports, while strictly preserving all factual & historical meaning.")
         sb.appendLine()
         appendPersonContext(sb, "TARGET PERSON", detail)
         sb.appendLine()
@@ -468,8 +508,8 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts or exact typo fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"cleanedNote\": \"\", \"note\": \"\"}]}.")
-        sb.appendLine("Only populate fields that are new or corrected. Leave \"note\" EMPTY for typo/date/place fixes — only put genuine new biographical facts in \"note\", NEVER edit logs. For internal typo fixes, leave \"sourceUrl\" empty and set \"sourceName\" to \"Record Cleanup\".")
+        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts or exact typo/formatting fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"cleaned full text of that note\"}], \"note\": \"\"}]}.")
+        sb.appendLine("Only populate fields that are new or corrected. When cleaning notes (weird spacing, broken newlines, typos), use cleanedNotes with exact noteId values (or cleanedNote if there is only one note) and keep paragraphs clean with single spaces and proper line breaks. Leave \"note\" EMPTY for typo/formatting/date/place fixes — only put genuine new biographical facts in \"note\", NEVER edit logs. For internal typo or formatting fixes, leave \"sourceUrl\" empty and set \"sourceName\" to \"Record Cleanup\".")
         return sb.toString()
     }
 
@@ -1193,14 +1233,31 @@ internal object GenealogyAiResearchEngine {
                     "givenName", "surname", "aka",
                     "birthDate", "birthPlace", "deathDate", "deathPlace",
                     "burialDate", "burialPlace", "marriageDate", "marriagePlace",
-                    "mediaTitle", "cleanedNote", "note",
+                    "mediaTitle", "note",
                 ).forEach { key -> obj.optString(key).takeIf { it.isNotBlank() }?.let { put(key, it) } }
+                obj.optString("cleanedNote").takeIf { it.isNotBlank() }?.let {
+                    put("cleanedNote", GenealogyGraph.cleanNoteText(it))
+                }
+                obj.optJSONArray("cleanedNotes")?.let { notesArr ->
+                    val cleanedArr = JSONArray()
+                    for (n in 0 until notesArr.length()) {
+                        val item = notesArr.optJSONObject(n) ?: continue
+                        val nid = item.optLong("noteId", -1L)
+                        val text = GenealogyGraph.cleanNoteText(item.optString("text"))
+                        if (nid > 0L && text.isNotBlank()) {
+                            cleanedArr.put(JSONObject().put("noteId", nid).put("text", text))
+                        }
+                    }
+                    if (cleanedArr.length() > 0) put("cleanedNotes", cleanedArr)
+                }
             }
             val rawUrl = obj.optString("sourceUrl").takeIf { it.startsWith("http") }
             val rawSource = obj.optString("sourceName").takeIf { it.isNotBlank() }
             val isInternalCleanup = changes.has("cleanedNote") ||
+                changes.has("cleanedNotes") ||
                 headline.contains("typo", ignoreCase = true) ||
                 headline.contains("spelling", ignoreCase = true) ||
+                headline.contains("formatting", ignoreCase = true) ||
                 rawSource.equals("Record Cleanup", ignoreCase = true)
             AiValidationProposal(
                 headline = headline,

@@ -356,4 +356,13 @@ class GenealogyCodecAndGraphTest {
         assertEquals("Add Sibling: Clara Jefford", newSister.headline)
         assertEquals("Clara", newSister.proposedChanges.optJSONObject("newRelative")?.optString("givenName"))
     }
+
+    @Test fun cleansNoteSpacingAndBrokenNewlines() {
+        val messy = "  John   moved to   Car-\nroll County , Indiana\nin 1854 and built\na homestead .\n\n\n\nSource: 1860 Census\n- Married Mary\n- 4 children  "
+        val cleaned = GenealogyGraph.cleanNoteText(messy)
+        assertEquals(
+            "John moved to Carroll County, Indiana in 1854 and built a homestead.\n\nSource: 1860 Census\n- Married Mary\n- 4 children",
+            cleaned,
+        )
+    }
 }

@@ -464,6 +464,58 @@ internal object GenealogyGraph {
     }
 
     /** Detects obvious spelling/punctuation/casing typos on a person record for user sign-off. */
+    internal fun cleanNoteText(raw: String): String {
+        if (raw.isBlank()) return raw.trim()
+        // Normalize line endings, non-breaking spaces, and tabs
+        var normalized = raw
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .replace('\u00A0', ' ')
+            .replace('\t', ' ')
+        // Rejoin soft-hyphenated GEDCOM line wraps (e.g. "Car-\nroll" -> "Carroll")
+        normalized = Regex("([a-z])-\\s*\\n\\s*([a-z])").replace(normalized, "$1$2")
+
+        // Split into raw paragraphs on blank lines (one or more empty/whitespace-only lines)
+        val rawParagraphs = normalized.split(Regex("\\n[ \\t]*\\n+"))
+        val cleanedParagraphs = rawParagraphs.mapNotNull { para ->
+            val lines = para.lines()
+                .map { it.trim().replace(Regex(" {2,}"), " ") }
+                .filter { it.isNotEmpty() }
+            if (lines.isEmpty()) return@mapNotNull null
+
+            val merged = mutableListOf<String>()
+            for (line in lines) {
+                if (merged.isEmpty()) {
+                    merged.add(line)
+                    continue
+                }
+                val prev = merged.last()
+                val isListOrHeader = line.startsWith("- ") || line.startsWith("* ") || line.startsWith("• ") ||
+                    Regex("^\\d+[.)]\\s+").containsMatchIn(line) ||
+                    line.startsWith("http://", ignoreCase = true) || line.startsWith("https://", ignoreCase = true) ||
+                    Regex("^[A-Za-z][A-Za-z0-9 /&-]{1,28}:\\s").containsMatchIn(line)
+                val prevIsHeaderOrList = prev.endsWith(":") ||
+                    prev.startsWith("- ") || prev.startsWith("* ") || prev.startsWith("• ") ||
+                    prev.startsWith("http://", ignoreCase = true) || prev.startsWith("https://", ignoreCase = true)
+                val startsLower = line.firstOrNull()?.isLowerCase() == true
+                val prevEndsSentence = prev.endsWith(".") || prev.endsWith("!") || prev.endsWith("?") || prev.endsWith(";") || prev.endsWith("\"")
+
+                val shouldJoin = !isListOrHeader && !prevIsHeaderOrList && (startsLower || !prevEndsSentence)
+                if (shouldJoin) {
+                    merged[merged.lastIndex] = "$prev $line"
+                } else {
+                    merged.add(line)
+                }
+            }
+            merged.joinToString("\n") { l ->
+                l.replace(Regex(" {2,}"), " ")
+                    .replace(Regex("\\s+([,.;:!?])"), "$1")
+                    .trim()
+            }
+        }
+        return cleanedParagraphs.joinToString("\n\n").trim()
+    }
+
     fun auditPersonTypos(person: GenealogyPerson): Map<String, Pair<String, String>> {
         val fixes = LinkedHashMap<String, Pair<String, String>>()
         val cleanGiven = cleanNameCase(person.givenName)
