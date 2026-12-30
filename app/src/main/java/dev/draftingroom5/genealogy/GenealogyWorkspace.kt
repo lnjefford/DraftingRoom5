@@ -1688,25 +1688,53 @@ private fun ProposalCard(
                     obj?.optString("marriageDate")?.takeIf { it.isNotBlank() }?.let { add("+ Marriage: $it") }
                     obj?.optString("marriagePlace")?.takeIf { it.isNotBlank() }?.let { add("+ Marriage place: $it") }
                     obj?.optJSONArray("events")?.let { arr ->
-                        for (i in 0 until arr.length().coerceAtMost(4)) {
+                        for (i in 0 until arr.length().coerceAtMost(5)) {
                             val ev = arr.optJSONObject(i) ?: continue
                             val evSummary = listOf(
                                 ev.optString("label"),
                                 ev.optString("dateRaw"),
                                 ev.optString("place"),
                             ).filter { it.isNotBlank() }.joinToString(" · ")
-                            if (evSummary.isNotBlank()) add("+ Event: $evSummary")
+                            val evDesc = ev.optString("description").replace('\n', ' ').trim()
+                            val descSuffix = if (evDesc.isNotBlank()) " — ${evDesc.take(70)}${if (evDesc.length > 70) "…" else ""}" else ""
+                            if (evSummary.isNotBlank()) add("+ Event: $evSummary$descSuffix")
+                        }
+                        if (arr.length() > 5) {
+                            val extra = arr.length() - 5
+                            add("+ $extra more ${if (extra == 1) "event" else "events"}")
+                        }
+                    }
+                    obj?.optJSONArray("eventUpdates")?.let { arr ->
+                        for (i in 0 until arr.length().coerceAtMost(3)) {
+                            val ev = arr.optJSONObject(i) ?: continue
+                            val header = listOf(
+                                ev.optString("label").ifBlank { "Existing event" },
+                                ev.optString("dateRaw"),
+                                ev.optString("place"),
+                            ).filter { it.isNotBlank() }.joinToString(" · ")
+                            val evDesc = ev.optString("description").replace('\n', ' ').trim()
+                            val descSuffix = if (evDesc.isNotBlank()) " — ${evDesc.take(65)}${if (evDesc.length > 65) "…" else ""}" else ""
+                            add("+ Update event: $header$descSuffix")
+                        }
+                        if (arr.length() > 3) {
+                            val extra = arr.length() - 3
+                            add("+ $extra more event ${if (extra == 1) "update" else "updates"}")
                         }
                     }
                     val cleanedNotesCount = obj?.optJSONArray("cleanedNotes")?.length() ?: 0
+                    val deletedNotesCount = obj?.optJSONArray("deletedNoteIds")?.length() ?: 0
                     if (cleanedNotesCount > 0) {
                         val noteWord = if (cleanedNotesCount == 1) "note" else "notes"
-                        add("+ Clean up spacing & line breaks in $cleanedNotesCount $noteWord")
+                        add("+ Clean up & organize $cleanedNotesCount $noteWord")
                     } else {
                         obj?.optString("cleanedNote")?.takeIf { it.isNotBlank() }?.let {
                             val preview = it.replace('\n', ' ').take(140)
                             add("+ Cleaned note: $preview${if (it.length > 140) "…" else ""}")
                         }
+                    }
+                    if (deletedNotesCount > 0) {
+                        val noteWord = if (deletedNotesCount == 1) "note" else "notes"
+                        add("+ Move $deletedNotesCount $noteWord into discrete events")
                     }
                     if (obj?.optString("sourceArchivePath")?.isNotBlank() == true) {
                         add("+ Offline copy of source downloaded & archived")

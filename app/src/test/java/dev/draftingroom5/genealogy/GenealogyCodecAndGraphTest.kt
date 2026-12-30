@@ -425,4 +425,109 @@ class GenealogyCodecAndGraphTest {
         val om = GenealogyExternalArchives.parseOpenMeteoPlaceResults(openMeteoJson)
         assertEquals(listOf("Greenfield, Hancock County, Indiana, United States"), om)
     }
+
+    @Test fun parsesAiEventExtractionEventUpdatesAndMigratedNotes() {
+        val organizeJson = """
+            {
+              "candidates": [{
+                "content": {"parts": [{
+                  "text": "{\"proposals\":[{\"headline\":\"Organize life events from notes\",\"reasoning\":\"Moved 1920 census and military service details out of unstructured notes into discrete timeline events.\",\"confidence\":92,\"events\":[{\"label\":\"Census\",\"tag\":\"CENS\",\"dateRaw\":\"1920\",\"place\":\"Tell City, Perry County, Indiana\",\"description\":\"Listed as head of household, age 32, farmer.\",\"attribution\":\"1920 US Census\"}],\"eventUpdates\":[{\"eventId\":42,\"description\":\"Born on the family farm east of Greenfield.\"}],\"cleanedNotes\":[{\"noteId\":10,\"text\":\"Remembered by grandchildren for woodworking.\",\"remove\":false},{\"noteId\":11,\"text\":\"\",\"remove\":true}],\"deletedNoteIds\":[12]}]}"
+                }]},
+                "groundingMetadata": {"groundingChunks": [{"web": {"uri": "https://example.com/unrelated", "title": "Unrelated"}}]}
+              }]
+            }
+        """.trimIndent()
+        val parsed = GenealogyAiResearchEngine.parseGeminiValidationResponse(organizeJson)
+        assertEquals(1, parsed.size)
+        val prop = parsed[0]
+        assertEquals("Record Cleanup", prop.sourceName)
+        assertEquals("", prop.sourceUrl)
+
+        val events = prop.proposedChanges.getJSONArray("events")
+        assertEquals(1, events.length())
+        assertEquals("CENS", events.getJSONObject(0).getString("tag"))
+        assertEquals("1920 US Census", events.getJSONObject(0).getString("attribution"))
+
+        val updates = prop.proposedChanges.getJSONArray("eventUpdates")
+        assertEquals(1, updates.length())
+        assertEquals(42L, updates.getJSONObject(0).getLong("eventId"))
+
+        val cleanedNotes = prop.proposedChanges.getJSONArray("cleanedNotes")
+        assertEquals(1, cleanedNotes.length())
+        assertEquals(10L, cleanedNotes.getJSONObject(0).getLong("noteId"))
+
+        val deletedIds = prop.proposedChanges.getJSONArray("deletedNoteIds")
+        assertEquals(2, deletedIds.length())
+        assertEquals(11L, deletedIds.getLong(0))
+        assertEquals(12L, deletedIds.getLong(1))
+    }
+
+    @Test fun manualAttributionDefaultsToRootPersonNameAndRoundTripsInGedcom7() {
+        val rootDefault = ManualAttribution.selfFor("Lee Jefford")
+        assertTrue(rootDefault.isSelf)
+        assertEquals("Lee Jefford", rootDefault.displayLabel)
+        assertEquals("Lee Jefford · Family conversation", ManualAttribution.selfFor("Lee Jefford", detail = "Family conversation").displayLabel)
+        assertEquals("Me", ManualAttribution.selfFor(null).displayLabel)
+        assertEquals("Family Bible · Page 12", ManualAttribution(label = "Family Bible", detail = "Page 12").displayLabel)
+
+        val person = GenealogyPerson("@I1@", "Jane Doe", "Jane", "Doe", sex = "F", birthDate = "1920")
+        val events = listOf(
+            GenealogyEvent(
+                personId = "@I1@",
+                tag = "RESI",
+                label = "Residence",
+                dateRaw = "1940",
+                year = 1940,
+                place = "Greenfield, Indiana",
+                description = "Lived on Main Street",
+                attribution = "Lee Jefford",
+                sourceId = "@S_SELF@",
+            ),
+        )
+        val notes = listOf(
+            GenealogyNote(ownerId = "@I1@", text = "Loved gardening.", attribution = "Aunt Beth", sourceId = "@S2@"),
+        )
+        val family = GenealogyFamily(
+            id = "@F1@",
+            husbandId = "@I2@",
+            wifeId = "@I1@",
+            marriageDate = "1942",
+            marriageYear = 1942,
+            marriagePlace = "Indiana",
+            marriageAttribution = "Family Bible",
+            marriageSourceId = "@S3@",
+        )
+        val out = ByteArrayOutputStream()
+        GedcomCodec.writeGedcom7(
+            outputStream = out,
+            forEachPerson = { emit -> emit(person, events, notes, emptyList(), emptyList(), listOf("@F1@")) },
+            forEachFamily = { emit -> emit(family, emptyList()) },
+            forEachSource = { emit ->
+                emit(GenealogySourceRecord("@S_SELF@", "Me", author = "Lee", publication = "Personal knowledge"))
+            },
+        )
+        var parsedEvents = emptyList<GenealogyEvent>()
+        var parsedNotes = emptyList<GenealogyNote>()
+        var parsedFamily: GenealogyFamily? = null
+        GedcomCodec.importAuto(
+            ByteArrayInputStream(out.toByteArray()),
+            sink = object : GedcomRecordSink {
+                override fun onPerson(person: GenealogyPerson, events: List<GenealogyEvent>, notes: List<GenealogyNote>, media: List<GenealogyMedia>) {
+                    parsedEvents = events
+                    parsedNotes = notes
+                }
+                override fun onFamily(family: GenealogyFamily, events: List<GenealogyEvent>, notes: List<GenealogyNote>) {
+                    parsedFamily = family
+                }
+                override fun onSource(source: GenealogySourceRecord) = Unit
+            },
+        )
+        val resi = parsedEvents.first { it.tag == "RESI" }
+        assertEquals("@S_SELF@", resi.sourceId)
+        assertEquals("Lee Jefford", resi.attribution)
+        assertEquals("@S2@", parsedNotes.first().sourceId)
+        assertEquals("Aunt Beth", parsedNotes.first().attribution)
+        assertEquals("@S3@", parsedFamily?.marriageSourceId)
+        assertEquals("Family Bible", parsedFamily?.marriageAttribution)
+    }
 }

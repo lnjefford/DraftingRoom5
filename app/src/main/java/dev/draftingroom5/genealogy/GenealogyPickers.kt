@@ -21,12 +21,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
@@ -858,4 +860,356 @@ internal fun EventTypePicker(
             }
         }
     }
+}
+
+private val ATTRIBUTION_PRESETS = listOf(
+    "Family Bible",
+    "Birth Certificate",
+    "Death Certificate",
+    "Marriage Certificate",
+    "US Census",
+    "Obituary",
+    "Find A Grave",
+)
+
+@Composable
+internal fun GenealogyAttributionField(
+    value: ManualAttribution,
+    db: GenealogyDatabase,
+    personId: String? = null,
+    onValueChange: (ManualAttribution) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var showPicker by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(12.dp)
+    val display = value.displayLabel
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(GenSurfaceRaised)
+            .border(1.dp, GenGold.copy(alpha = 0.55f), shape)
+            .clickable { showPicker = true }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(
+            text = "Attributed to",
+            color = GenMuted,
+            style = MaterialTheme.typography.labelSmall,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = if (value.isSelf) Icons.Default.Person else Icons.AutoMirrored.Filled.MenuBook,
+                contentDescription = null,
+                tint = GenGold,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = display,
+                color = GenIvory,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "Change",
+                color = GenGold,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+
+    if (showPicker) {
+        GenealogyAttributionPickerDialog(
+            initialValue = value,
+            db = db,
+            personId = personId,
+            onDismiss = { showPicker = false },
+            onConfirm = { picked ->
+                onValueChange(picked)
+                showPicker = false
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun GenealogyAttributionPickerDialog(
+    initialValue: ManualAttribution,
+    db: GenealogyDatabase,
+    personId: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (ManualAttribution) -> Unit,
+) {
+    var sourceName by remember(initialValue) {
+        mutableStateOf(if (initialValue.isSelf) "" else initialValue.label)
+    }
+    var detail by remember(initialValue) { mutableStateOf(initialValue.detail) }
+    var url by remember(initialValue) { mutableStateOf(initialValue.url) }
+    var homeName by remember { mutableStateOf<String?>(null) }
+    var recentSources by remember { mutableStateOf<List<GenealogySourceRecord>>(emptyList()) }
+    var matchingPeople by remember { mutableStateOf<List<GenealogyPerson>>(emptyList()) }
+
+    LaunchedEffect(personId) {
+        withContext(Dispatchers.IO) {
+            homeName = runCatching { db.getHomePersonDisplayName() }.getOrNull()
+            recentSources = runCatching { db.getRecentSources(personId = personId, limit = 14) }
+                .getOrDefault(emptyList())
+                .filterNot { it.id == ManualAttribution.SELF_SOURCE_ID }
+        }
+    }
+
+    LaunchedEffect(sourceName) {
+        val clean = sourceName.trim()
+        if (clean.length < 2) {
+            matchingPeople = emptyList()
+            return@LaunchedEffect
+        }
+        delay(160L)
+        matchingPeople = withContext(Dispatchers.IO) {
+            runCatching { db.searchPeople(clean, limit = 4) }.getOrDefault(emptyList())
+        }
+    }
+
+    val filteredSources = remember(recentSources, sourceName) {
+        val q = sourceName.trim()
+        if (q.isBlank()) recentSources.take(8)
+        else recentSources.filter {
+            it.title.contains(q, ignoreCase = true) ||
+                it.publication.contains(q, ignoreCase = true) ||
+                it.author.contains(q, ignoreCase = true)
+        }.take(8)
+    }
+    val defaultRootName = homeName?.takeIf { it.isNotBlank() } ?: ManualAttribution.DEFAULT_LABEL
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Attribute this entry") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // Default root/Home person one-tap card
+                val selfSelected = initialValue.isSelf && sourceName.isBlank()
+                val selfShape = RoundedCornerShape(12.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(selfShape)
+                        .background(if (selfSelected) GenGold.copy(alpha = 0.16f) else GenSurfaceRaised)
+                        .border(1.dp, if (selfSelected) GenGold else GenBorder, selfShape)
+                        .clickable {
+                            onConfirm(ManualAttribution.selfFor(homeName, detail = detail.trim()))
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(Icons.Default.Person, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = defaultRootName,
+                            color = GenIvory,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (!homeName.isNullOrBlank()) "Root person · Personal knowledge (default)" else "Personal knowledge (default)",
+                            color = GenMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    if (selfSelected) {
+                        Icon(Icons.Default.Check, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                    }
+                }
+
+                // Custom source / family member / document input
+                OutlinedTextField(
+                    value = sourceName,
+                    onValueChange = { sourceName = it },
+                    label = { Text("Person, document, or source") },
+                    placeholder = { Text("e.g. Aunt Beth, Family Bible, 1950 Census") },
+                    singleLine = true,
+                    trailingIcon = {
+                        if (sourceName.isNotBlank()) {
+                            IconButton(onClick = { sourceName = "" }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear source", tint = GenMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = detail,
+                    onValueChange = { detail = it },
+                    label = { Text("Citation note (optional)") },
+                    placeholder = { Text("e.g. Phone call, Page 14, Headstone photo") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (sourceName.isNotBlank()) {
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        label = { Text("Source link / URL (optional)") },
+                        placeholder = { Text("https://...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                // Matching relatives from tree (to attribute to a family member cleanly)
+                if (matchingPeople.isNotEmpty()) {
+                    Text(
+                        text = "FAMILY MEMBERS IN TREE",
+                        color = GenGold,
+                        style = MaterialTheme.typography.labelSmall,
+                        letterSpacing = 1.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    matchingPeople.forEach { rel ->
+                        val rowShape = RoundedCornerShape(10.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(rowShape)
+                                .background(GenSurfaceRaised)
+                                .border(1.dp, GenBorder.copy(alpha = 0.7f), rowShape)
+                                .clickable {
+                                    onConfirm(
+                                        ManualAttribution(
+                                            label = rel.fullName,
+                                            detail = detail.trim(),
+                                        ),
+                                    )
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Icons.Default.AccountTree, contentDescription = null, tint = GenGold, modifier = Modifier.size(15.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(rel.fullName, color = GenIvory, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(rel.lifespanLabel, color = GenMuted, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+
+                // Existing sources for one-tap reuse
+                if (filteredSources.isNotEmpty()) {
+                    Text(
+                        text = "EXISTING SOURCES",
+                        color = GenMint,
+                        style = MaterialTheme.typography.labelSmall,
+                        letterSpacing = 1.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    filteredSources.forEach { src ->
+                        val isPicked = initialValue.sourceId == src.id
+                        val rowShape = RoundedCornerShape(10.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(rowShape)
+                                .background(if (isPicked) GenGold.copy(alpha = 0.16f) else GenSurfaceRaised)
+                                .border(1.dp, if (isPicked) GenGold else GenBorder.copy(alpha = 0.7f), rowShape)
+                                .clickable {
+                                    onConfirm(
+                                        ManualAttribution(
+                                            label = src.title,
+                                            sourceId = src.id,
+                                            detail = detail.trim(),
+                                            url = src.url,
+                                        ),
+                                    )
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = GenMint, modifier = Modifier.size(15.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(src.title, color = GenIvory, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val sub = src.publication.ifBlank { src.url }
+                                if (sub.isNotBlank()) {
+                                    Text(sub, color = GenMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (isPicked) {
+                                Icon(Icons.Default.Check, contentDescription = null, tint = GenGold, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                }
+
+                // Quick document presets when search is blank
+                if (sourceName.isBlank()) {
+                    Text(
+                        text = "COMMON SOURCES",
+                        color = GenMuted,
+                        style = MaterialTheme.typography.labelSmall,
+                        letterSpacing = 1.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ATTRIBUTION_PRESETS.forEach { preset ->
+                            val chipShape = RoundedCornerShape(999.dp)
+                            Box(
+                                modifier = Modifier
+                                    .clip(chipShape)
+                                    .background(GenSurfaceRaised)
+                                    .border(1.dp, GenBorder, chipShape)
+                                    .clickable { sourceName = preset }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(preset, color = GenIvory, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val trimmedLabel = sourceName.trim()
+                    if (trimmedLabel.isBlank()) {
+                        onConfirm(ManualAttribution.selfFor(homeName, detail = detail.trim()))
+                    } else {
+                        onConfirm(
+                            ManualAttribution(
+                                label = trimmedLabel,
+                                detail = detail.trim(),
+                                url = url.trim(),
+                            ),
+                        )
+                    }
+                },
+            ) {
+                Text(if (sourceName.isBlank()) "Use $defaultRootName" else "Set attribution")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }

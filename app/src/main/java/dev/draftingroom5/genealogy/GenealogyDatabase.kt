@@ -41,7 +41,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             }
     }
 
-    private class DbHelper(context: Context, dbPath: String) : SQLiteOpenHelper(context, dbPath, null, 4) {
+    private class DbHelper(context: Context, dbPath: String) : SQLiteOpenHelper(context, dbPath, null, 5) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("""
                 CREATE TABLE people (
@@ -96,7 +96,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     marriage_day INTEGER,
                     marriage_place TEXT NOT NULL DEFAULT '',
                     divorced INTEGER NOT NULL DEFAULT 0,
-                    divorce_date TEXT NOT NULL DEFAULT ''
+                    divorce_date TEXT NOT NULL DEFAULT '',
+                    marriage_attribution TEXT NOT NULL DEFAULT '',
+                    marriage_source_id TEXT NOT NULL DEFAULT ''
                 )
             """.trimIndent())
             db.execSQL("CREATE INDEX idx_families_husb ON families(husband_id)")
@@ -125,7 +127,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     month INTEGER,
                     day INTEGER,
                     place TEXT NOT NULL DEFAULT '',
-                    description TEXT NOT NULL DEFAULT ''
+                    description TEXT NOT NULL DEFAULT '',
+                    attribution TEXT NOT NULL DEFAULT '',
+                    source_id TEXT NOT NULL DEFAULT ''
                 )
             """.trimIndent())
             db.execSQL("CREATE INDEX idx_events_person ON events(person_id)")
@@ -135,7 +139,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 CREATE TABLE notes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     owner_id TEXT NOT NULL,
-                    text TEXT NOT NULL
+                    text TEXT NOT NULL,
+                    attribution TEXT NOT NULL DEFAULT '',
+                    source_id TEXT NOT NULL DEFAULT ''
                 )
             """.trimIndent())
             db.execSQL("CREATE INDEX idx_notes_owner ON notes(owner_id)")
@@ -281,6 +287,14 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_person_sources_person ON person_sources(person_id)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_person_sources_source ON person_sources(source_id)")
             }
+            if (oldVersion < 5) {
+                runCatching { db.execSQL("ALTER TABLE families ADD COLUMN marriage_attribution TEXT NOT NULL DEFAULT ''") }
+                runCatching { db.execSQL("ALTER TABLE families ADD COLUMN marriage_source_id TEXT NOT NULL DEFAULT ''") }
+                runCatching { db.execSQL("ALTER TABLE events ADD COLUMN attribution TEXT NOT NULL DEFAULT ''") }
+                runCatching { db.execSQL("ALTER TABLE events ADD COLUMN source_id TEXT NOT NULL DEFAULT ''") }
+                runCatching { db.execSQL("ALTER TABLE notes ADD COLUMN attribution TEXT NOT NULL DEFAULT ''") }
+                runCatching { db.execSQL("ALTER TABLE notes ADD COLUMN source_id TEXT NOT NULL DEFAULT ''") }
+            }
         }
     }
 
@@ -362,17 +376,17 @@ internal class GenealogyDatabase private constructor(context: Context) {
         val familyStmt = database.compileStatement("""
             INSERT OR REPLACE INTO families (
                 id, husband_id, wife_id, marriage_date, marriage_year, marriage_month, marriage_day,
-                marriage_place, divorced, divorce_date
-            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                marriage_place, divorced, divorce_date, marriage_attribution, marriage_source_id
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
         """.trimIndent())
         val childStmt = database.compileStatement(
             "INSERT OR IGNORE INTO family_children (family_id, child_id, position) VALUES (?,?,?)",
         )
         val eventStmt = database.compileStatement("""
-            INSERT INTO events (person_id, family_id, tag, label, date_raw, year, month, day, place, description)
-            VALUES (?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO events (person_id, family_id, tag, label, date_raw, year, month, day, place, description, attribution, source_id)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
         """.trimIndent())
-        val noteStmt = database.compileStatement("INSERT INTO notes (owner_id, text) VALUES (?,?)")
+        val noteStmt = database.compileStatement("INSERT INTO notes (owner_id, text, attribution, source_id) VALUES (?,?,?,?)")
         val mediaStmt = database.compileStatement("""
             INSERT INTO media (owner_id, file_path, file_name, title, note, is_primary, local_cached_path, source_url)
             VALUES (?,?,?,?,?,?,?,?)
@@ -462,12 +476,16 @@ internal class GenealogyDatabase private constructor(context: Context) {
                             bindNullableInt(eventStmt, 8, ev.day)
                             eventStmt.bindString(9, ev.place)
                             eventStmt.bindString(10, ev.description)
+                            eventStmt.bindString(11, ev.attribution)
+                            eventStmt.bindString(12, ev.sourceId)
                             eventStmt.executeInsert()
                         }
                         notes.forEach { note ->
                             noteStmt.clearBindings()
                             noteStmt.bindString(1, person.id)
                             noteStmt.bindString(2, note.text)
+                            noteStmt.bindString(3, note.attribution)
+                            noteStmt.bindString(4, note.sourceId)
                             noteStmt.executeInsert()
                         }
                         media.forEach { m ->
@@ -504,6 +522,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         familyStmt.bindString(8, family.marriagePlace)
                         familyStmt.bindLong(9, if (family.divorced) 1L else 0L)
                         familyStmt.bindString(10, family.divorceDate)
+                        familyStmt.bindString(11, family.marriageAttribution)
+                        familyStmt.bindString(12, family.marriageSourceId)
                         familyStmt.executeInsert()
 
                         family.childIds.forEachIndexed { idx, childId ->
@@ -525,12 +545,16 @@ internal class GenealogyDatabase private constructor(context: Context) {
                             bindNullableInt(eventStmt, 8, ev.day)
                             eventStmt.bindString(9, ev.place)
                             eventStmt.bindString(10, ev.description)
+                            eventStmt.bindString(11, ev.attribution)
+                            eventStmt.bindString(12, ev.sourceId)
                             eventStmt.executeInsert()
                         }
                         notes.forEach { note ->
                             noteStmt.clearBindings()
                             noteStmt.bindString(1, family.id)
                             noteStmt.bindString(2, note.text)
+                            noteStmt.bindString(3, note.attribution)
+                            noteStmt.bindString(4, note.sourceId)
                             noteStmt.executeInsert()
                         }
                         maybeCommitBatch()
@@ -685,7 +709,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }
         val notes = mutableListOf<GenealogyNote>()
         db.rawQuery("SELECT * FROM notes WHERE owner_id = ?", arrayOf(personId)).use { c ->
-            while (c.moveToNext()) notes.add(GenealogyNote(c.getLong(0), c.getString(1), c.getString(2)))
+            while (c.moveToNext()) notes.add(c.toNote())
         }
         val media = mutableListOf<GenealogyMedia>()
         db.rawQuery("SELECT * FROM media WHERE owner_id = ? ORDER BY is_primary DESC, id ASC", arrayOf(personId)).use { c ->
@@ -724,6 +748,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                             day = fam.marriageDay,
                             place = fam.marriagePlace,
                             description = spouse?.let { "Married ${it.fullName}" }.orEmpty(),
+                            attribution = fam.marriageAttribution,
+                            sourceId = fam.marriageSourceId,
                         ),
                     )
                 }
@@ -1466,6 +1492,68 @@ internal class GenealogyDatabase private constructor(context: Context) {
     private fun applyEvidenceChanges(proposal: GenealogyProposal) {
         val person = getPerson(proposal.personId) ?: return
         val changes = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrDefault(JSONObject())
+
+        val sourceUrl = changes.optString("resolvedSourceUrl").ifBlank { proposal.sourceUrl }.trim()
+        var archivePath = changes.optString("sourceArchivePath").trim()
+        val sourceTitle = changes.optString("sourceTitle").ifBlank { proposal.sourceName }.trim()
+        val sourceExcerpt = changes.optString("sourceExcerpt").ifBlank { proposal.reasoning }.trim().take(1200)
+        val sourceMime = changes.optString("sourceMimeType").ifBlank { "text/plain" }
+        val isCleanupProposal = proposal.sourceName == "Local Typo Audit" ||
+            proposal.sourceName == "Record Cleanup" ||
+            proposal.headline.contains("typo", ignoreCase = true) ||
+            proposal.headline.contains("spelling", ignoreCase = true) ||
+            proposal.headline.contains("formatting", ignoreCase = true)
+
+        // 1. Save & archive verified external source first so events and vitals can reference its source ID
+        var savedSource: GenealogySourceRecord? = null
+        val hasExternalSource = !isCleanupProposal && (sourceUrl.startsWith("http") || archivePath.isNotBlank())
+        if (hasExternalSource) {
+            if (archivePath.isBlank() || !File(archivePath).isFile) {
+                val fallbackFile = GenealogyExternalArchives.writeFallbackSourceArchive(
+                    title = sourceTitle.ifBlank { proposal.headline },
+                    originalUrl = sourceUrl,
+                    summaryText = buildString {
+                        appendLine(proposal.headline)
+                        appendLine()
+                        appendLine(proposal.reasoning)
+                        if (sourceExcerpt.isNotBlank() && sourceExcerpt != proposal.reasoning) {
+                            appendLine()
+                            appendLine(sourceExcerpt)
+                        }
+                    },
+                    destDir = capturedSourcesDir,
+                    fileStem = "src_${proposal.id.hashCode()}_${System.currentTimeMillis()}",
+                )
+                archivePath = fallbackFile.absolutePath
+            }
+            savedSource = upsertSource(
+                GenealogySourceRecord(
+                    id = "",
+                    title = sourceTitle.ifBlank { "Verified Source" },
+                    publication = proposal.sourceName,
+                    url = sourceUrl,
+                    localArchivePath = archivePath,
+                    mimeType = sourceMime,
+                    excerpt = sourceExcerpt,
+                    capturedAtMillis = System.currentTimeMillis(),
+                ),
+            )
+            linkSourceToPerson(person.id, savedSource.id, proposal.headline)
+            val linkedArr = changes.optJSONArray("linkedPersonIds")
+            if (linkedArr != null) {
+                for (i in 0 until linkedArr.length()) {
+                    val linkedId = linkedArr.optString(i).trim()
+                    if (linkedId.isNotBlank() && linkedId != person.id && getPerson(linkedId) != null) {
+                        linkSourceToPerson(linkedId, savedSource.id, proposal.headline)
+                    }
+                }
+            }
+        }
+        val defaultSourceAttr = savedSource?.title
+            ?: proposal.sourceName.takeIf { !isCleanupProposal && it.isNotBlank() && it != "Gemini Research" }.orEmpty()
+        val defaultSourceId = savedSource?.id.orEmpty()
+
+        // 2. Apply profile & vital changes
         var updated = person
         var nameChanged = false
         changes.optString("givenName").takeIf { it.isNotBlank() }?.let {
@@ -1514,56 +1602,10 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 updated = updated.copy(primaryPhotoFileName = fileName, primaryPhotoLocalPath = proposal.capturedImagePath)
             }
         }
-        if (updated != person) updatePerson(updated)
-
-        val cleanedNotesArr = changes.optJSONArray("cleanedNotes")
-        var cleanedAnyNote = false
-        if (cleanedNotesArr != null && cleanedNotesArr.length() > 0) {
-            for (i in 0 until cleanedNotesArr.length()) {
-                val item = cleanedNotesArr.optJSONObject(i) ?: continue
-                val noteId = item.optLong("noteId", -1L)
-                val cleanedText = GenealogyGraph.cleanNoteText(item.optString("text"))
-                if (noteId > 0L && cleanedText.isNotBlank()) {
-                    db.update(
-                        "notes",
-                        ContentValues().apply { put("text", cleanedText) },
-                        "id = ? AND owner_id = ?",
-                        arrayOf(noteId.toString(), person.id),
-                    )
-                    cleanedAnyNote = true
-                }
-            }
-            if (cleanedAnyNote) refreshFtsRow(person.id)
-        }
-
-        val cleanedNote = changes.optString("cleanedNote").takeIf { it.isNotBlank() }?.let(GenealogyGraph::cleanNoteText)
-        if (cleanedNote != null && !cleanedAnyNote) {
-            val firstNoteId = db.rawQuery("SELECT id FROM notes WHERE owner_id = ? ORDER BY id ASC LIMIT 1", arrayOf(person.id)).use { c ->
-                if (c.moveToFirst()) c.getLong(0) else null
-            }
-            if (firstNoteId != null) {
-                db.update(
-                    "notes",
-                    ContentValues().apply { put("text", cleanedNote) },
-                    "id = ?",
-                    arrayOf(firstNoteId.toString()),
-                )
-                refreshFtsRow(person.id)
-            } else {
-                addNote(person.id, cleanedNote)
-            }
-            cleanedAnyNote = true
-        }
-
-        val explicitNote = changes.optString("note").takeIf { it.isNotBlank() }
-        val isCleanupProposal = proposal.sourceName == "Local Typo Audit" ||
-            proposal.sourceName == "Record Cleanup" ||
-            cleanedAnyNote ||
-            proposal.headline.contains("typo", ignoreCase = true) ||
-            proposal.headline.contains("spelling", ignoreCase = true) ||
-            proposal.headline.contains("formatting", ignoreCase = true)
-        if (explicitNote != null && !isCleanupProposal) {
-            addNote(person.id, explicitNote)
+        var appliedStructuredFacts = false
+        if (updated != person) {
+            updatePerson(updated, vitalAttribution = defaultSourceAttr, vitalSourceId = defaultSourceId)
+            appliedStructuredFacts = true
         }
 
         val marrDate = changes.optString("marriageDate").takeIf { it.isNotBlank() }
@@ -1586,6 +1628,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 if (marrPlace != null) {
                     values.put("marriage_place", marrPlace)
                 }
+                if (defaultSourceAttr.isNotBlank()) values.put("marriage_attribution", defaultSourceAttr)
+                if (defaultSourceId.isNotBlank()) values.put("marriage_source_id", defaultSourceId)
                 db.update("families", values, "id = ?", arrayOf(existingFamId))
             } else {
                 addEvent(
@@ -1599,110 +1643,227 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         day = parseGedcomDate(marrDate).day,
                         place = marrPlace.orEmpty(),
                         description = "",
+                        attribution = defaultSourceAttr,
+                        sourceId = defaultSourceId,
                     ),
                 )
             }
+            appliedStructuredFacts = true
         }
 
-        // 1. Add any new verified life events (deduped by label + date + place)
+        fun mergeDescriptionText(existingDesc: String, incomingDesc: String): String {
+            val cleanExisting = existingDesc.trim()
+            val cleanIncoming = GenealogyGraph.cleanNoteText(incomingDesc)
+            if (cleanIncoming.isBlank()) return cleanExisting
+            if (cleanExisting.isBlank()) return cleanIncoming
+            if (cleanIncoming.contains(cleanExisting, ignoreCase = true)) return cleanIncoming
+            if (cleanExisting.contains(cleanIncoming, ignoreCase = true)) return cleanExisting
+            return "$cleanExisting\n\n$cleanIncoming"
+        }
+
+        fun resolveTagForLabel(rawTag: String, label: String): String {
+            rawTag.trim().uppercase(Locale.ROOT).takeIf { it.length == 4 }?.let { return it }
+            return when (label.trim().lowercase(Locale.ROOT)) {
+                "birth" -> "BIRT"
+                "death" -> "DEAT"
+                "burial" -> "BURI"
+                "baptism" -> "BAPM"
+                "christening" -> "CHR"
+                "residence" -> "RESI"
+                "census" -> "CENS"
+                "occupation" -> "OCCU"
+                "education" -> "EDUC"
+                "immigration" -> "IMMI"
+                "emigration" -> "EMIG"
+                "naturalization" -> "NATU"
+                "probate" -> "PROB"
+                "will" -> "WILL"
+                "retirement" -> "RETI"
+                "marriage" -> "MARR"
+                else -> "EVEN"
+            }
+        }
+
+        // 3. Apply targeted updates to existing events (e.g. moving notes into an existing event)
+        val eventUpdatesArr = changes.optJSONArray("eventUpdates")
+        if (eventUpdatesArr != null && eventUpdatesArr.length() > 0) {
+            for (i in 0 until eventUpdatesArr.length()) {
+                val item = eventUpdatesArr.optJSONObject(i) ?: continue
+                val eventId = item.optLong("eventId", -1L)
+                if (eventId <= 0L) continue
+                val existing = db.rawQuery(
+                    "SELECT * FROM events WHERE id = ? AND person_id = ? LIMIT 1",
+                    arrayOf(eventId.toString(), person.id),
+                ).use { c -> if (c.moveToFirst()) c.toEvent() else null } ?: continue
+
+                val newLabel = item.optString("label").trim().ifBlank { existing.label }
+                val newTag = item.optString("tag").trim().uppercase(Locale.ROOT).takeIf { it.length == 4 } ?: existing.tag
+                val newDate = item.optString("dateRaw").trim().ifBlank { existing.dateRaw }
+                val parsed = parseGedcomDate(newDate)
+                val newPlace = item.optString("place").trim().ifBlank { existing.place }
+                val incomingDesc = item.optString("description")
+                val newDesc = if (incomingDesc.isNotBlank()) mergeDescriptionText(existing.description, incomingDesc) else existing.description
+                val itemAttr = item.optString("attribution").trim().ifBlank { defaultSourceAttr }.ifBlank { existing.attribution }
+                val itemSrcId = if (itemAttr == defaultSourceAttr && defaultSourceId.isNotBlank()) defaultSourceId else existing.sourceId
+                updateEvent(
+                    existing.copy(
+                        tag = newTag,
+                        label = newLabel,
+                        dateRaw = newDate,
+                        year = parsed.year ?: existing.year,
+                        month = parsed.month ?: existing.month,
+                        day = parsed.day ?: existing.day,
+                        place = newPlace,
+                        description = newDesc,
+                        attribution = itemAttr,
+                        sourceId = itemSrcId,
+                    ),
+                )
+                appliedStructuredFacts = true
+            }
+        }
+
+        // 4. Add any new verified or note-extracted discrete life events (enriching existing matches when notes move in)
         val eventsArr = changes.optJSONArray("events")
         if (eventsArr != null && eventsArr.length() > 0) {
-            val existingEvents = mutableSetOf<String>()
-            db.rawQuery("SELECT label, date_raw, place FROM events WHERE person_id = ?", arrayOf(person.id)).use { c ->
-                while (c.moveToNext()) {
-                    existingEvents.add("${c.getString(0).lowercase(Locale.ROOT)}|${c.getString(1).lowercase(Locale.ROOT)}|${c.getString(2).lowercase(Locale.ROOT)}")
-                }
+            val existingList = mutableListOf<GenealogyEvent>()
+            db.rawQuery("SELECT * FROM events WHERE person_id = ?", arrayOf(person.id)).use { c ->
+                while (c.moveToNext()) existingList.add(c.toEvent())
             }
             for (i in 0 until eventsArr.length()) {
                 val ev = eventsArr.optJSONObject(i) ?: continue
                 val label = ev.optString("label").trim().ifBlank { continue }
                 val dateRaw = ev.optString("dateRaw").trim()
                 val place = ev.optString("place").trim()
-                val desc = ev.optString("description").trim()
-                val key = "${label.lowercase(Locale.ROOT)}|${dateRaw.lowercase(Locale.ROOT)}|${place.lowercase(Locale.ROOT)}"
-                if (existingEvents.add(key)) {
-                    val parsed = parseGedcomDate(dateRaw)
-                    val tag = ev.optString("tag").trim().uppercase(Locale.ROOT).takeIf { it.length == 4 }
-                        ?: when (label.lowercase(Locale.ROOT)) {
-                            "residence" -> "RESI"
-                            "census" -> "CENS"
-                            "occupation" -> "OCCU"
-                            "education" -> "EDUC"
-                            "immigration" -> "IMMI"
-                            "emigration" -> "EMIG"
-                            "naturalization" -> "NATU"
-                            "burial" -> "BURI"
-                            else -> "EVEN"
-                        }
-                    addEvent(
-                        GenealogyEvent(
-                            personId = person.id,
-                            tag = tag,
-                            label = label,
-                            dateRaw = dateRaw,
-                            year = parsed.year,
-                            month = parsed.month,
-                            day = parsed.day,
-                            place = place,
-                            description = desc,
-                        ),
+                val desc = GenealogyGraph.cleanNoteText(ev.optString("description"))
+                val tag = resolveTagForLabel(ev.optString("tag"), label)
+                val parsed = parseGedcomDate(dateRaw)
+                val evAttr = ev.optString("attribution").trim().ifBlank { defaultSourceAttr }
+                val evSrcId = if (evAttr == defaultSourceAttr && defaultSourceId.isNotBlank()) defaultSourceId else ""
+
+                // Enrich existing vital event instead of creating a duplicate Birth/Death/Burial row
+                val matchingVital = if (tag in setOf("BIRT", "DEAT", "BURI")) {
+                    existingList.firstOrNull { it.tag == tag }
+                } else null
+                val matchingExact = matchingVital ?: existingList.firstOrNull { ex ->
+                    ex.label.equals(label, ignoreCase = true) &&
+                        ex.dateRaw.equals(dateRaw, ignoreCase = true) &&
+                        ex.place.equals(place, ignoreCase = true)
+                }
+
+                if (matchingExact != null) {
+                    val mergedDesc = mergeDescriptionText(matchingExact.description, desc)
+                    val mergedDate = matchingExact.dateRaw.ifBlank { dateRaw }
+                    val mergedPlace = matchingExact.place.ifBlank { place }
+                    val mergedAttr = matchingExact.attribution.ifBlank { evAttr }
+                    val mergedSrcId = matchingExact.sourceId.ifBlank { evSrcId }
+                    if (mergedDesc != matchingExact.description || mergedDate != matchingExact.dateRaw ||
+                        mergedPlace != matchingExact.place || mergedAttr != matchingExact.attribution
+                    ) {
+                        val mp = parseGedcomDate(mergedDate)
+                        val enrichedEvent = matchingExact.copy(
+                            dateRaw = mergedDate,
+                            year = mp.year ?: matchingExact.year,
+                            month = mp.month ?: matchingExact.month,
+                            day = mp.day ?: matchingExact.day,
+                            place = mergedPlace,
+                            description = mergedDesc,
+                            attribution = mergedAttr,
+                            sourceId = mergedSrcId,
+                        )
+                        updateEvent(enrichedEvent)
+                        val idx = existingList.indexOfFirst { it.id == matchingExact.id }
+                        if (idx >= 0) existingList[idx] = enrichedEvent
+                        appliedStructuredFacts = true
+                    }
+                } else {
+                    val createdEv = GenealogyEvent(
+                        personId = person.id,
+                        tag = tag,
+                        label = label,
+                        dateRaw = dateRaw,
+                        year = parsed.year,
+                        month = parsed.month,
+                        day = parsed.day,
+                        place = place,
+                        description = desc,
+                        attribution = evAttr,
+                        sourceId = evSrcId,
                     )
+                    addEvent(createdEv)
+                    existingList.add(createdEv)
+                    appliedStructuredFacts = true
                 }
             }
         }
 
-        // 2. Save & archive verified source (local offline file + original URL) and link to primary & mentioned relatives
-        val sourceUrl = changes.optString("resolvedSourceUrl").ifBlank { proposal.sourceUrl }.trim()
-        var archivePath = changes.optString("sourceArchivePath").trim()
-        val sourceTitle = changes.optString("sourceTitle").ifBlank { proposal.sourceName }.trim()
-        val sourceExcerpt = changes.optString("sourceExcerpt").ifBlank { proposal.reasoning }.trim().take(1200)
-        val sourceMime = changes.optString("sourceMimeType").ifBlank { "text/plain" }
-        var savedSource: GenealogySourceRecord? = null
-        val hasExternalSource = !isCleanupProposal && (sourceUrl.startsWith("http") || archivePath.isNotBlank())
-        if (hasExternalSource) {
-            if (archivePath.isBlank() || !File(archivePath).isFile) {
-                val fallbackFile = GenealogyExternalArchives.writeFallbackSourceArchive(
-                    title = sourceTitle.ifBlank { proposal.headline },
-                    originalUrl = sourceUrl,
-                    summaryText = buildString {
-                        appendLine(proposal.headline)
-                        appendLine()
-                        appendLine(proposal.reasoning)
-                        if (sourceExcerpt.isNotBlank() && sourceExcerpt != proposal.reasoning) {
-                            appendLine()
-                            appendLine(sourceExcerpt)
-                        }
-                    },
-                    destDir = capturedSourcesDir,
-                    fileStem = "src_${proposal.id.hashCode()}_${System.currentTimeMillis()}",
-                )
-                archivePath = fallbackFile.absolutePath
-            }
-            savedSource = upsertSource(
-                GenealogySourceRecord(
-                    id = "",
-                    title = sourceTitle.ifBlank { "Verified Source" },
-                    publication = proposal.sourceName,
-                    url = sourceUrl,
-                    localArchivePath = archivePath,
-                    mimeType = sourceMime,
-                    excerpt = sourceExcerpt,
-                    capturedAtMillis = System.currentTimeMillis(),
-                ),
-            )
-            linkSourceToPerson(person.id, savedSource.id, proposal.headline)
-            val linkedArr = changes.optJSONArray("linkedPersonIds")
-            if (linkedArr != null) {
-                for (i in 0 until linkedArr.length()) {
-                    val linkedId = linkedArr.optString(i).trim()
-                    if (linkedId.isNotBlank() && linkedId != person.id && getPerson(linkedId) != null) {
-                        linkSourceToPerson(linkedId, savedSource.id, proposal.headline)
+        // 5. Update cleaned notes and safely remove notes that were fully moved into discrete events
+        val cleanedNotesArr = changes.optJSONArray("cleanedNotes")
+        var cleanedAnyNote = false
+        val noteIdsToDelete = LinkedHashSet<Long>()
+        if (cleanedNotesArr != null && cleanedNotesArr.length() > 0) {
+            for (i in 0 until cleanedNotesArr.length()) {
+                val item = cleanedNotesArr.optJSONObject(i) ?: continue
+                val noteId = item.optLong("noteId", -1L)
+                val shouldRemove = item.optBoolean("remove", false)
+                val cleanedText = GenealogyGraph.cleanNoteText(item.optString("text"))
+                if (noteId > 0L) {
+                    if (shouldRemove || cleanedText.isBlank()) {
+                        noteIdsToDelete.add(noteId)
+                    } else {
+                        db.update(
+                            "notes",
+                            ContentValues().apply { put("text", cleanedText) },
+                            "id = ? AND owner_id = ?",
+                            arrayOf(noteId.toString(), person.id),
+                        )
+                        cleanedAnyNote = true
                     }
                 }
             }
         }
 
-        // 3. Create & wire a newly discovered relative if proposed
+        val deletedNotesArr = changes.optJSONArray("deletedNoteIds")
+        if (deletedNotesArr != null) {
+            for (i in 0 until deletedNotesArr.length()) {
+                val noteId = deletedNotesArr.optLong(i, -1L)
+                if (noteId > 0L) noteIdsToDelete.add(noteId)
+            }
+        }
+
+        // Safety guard: only delete notes when their facts were actually written into events or profile fields
+        if (appliedStructuredFacts && noteIdsToDelete.isNotEmpty()) {
+            noteIdsToDelete.forEach { noteId ->
+                db.delete("notes", "id = ? AND owner_id = ?", arrayOf(noteId.toString(), person.id))
+            }
+            cleanedAnyNote = true
+        }
+
+        val cleanedNote = changes.optString("cleanedNote").takeIf { it.isNotBlank() }?.let(GenealogyGraph::cleanNoteText)
+        if (cleanedNote != null && !cleanedAnyNote) {
+            val firstNoteId = db.rawQuery("SELECT id FROM notes WHERE owner_id = ? ORDER BY id ASC LIMIT 1", arrayOf(person.id)).use { c ->
+                if (c.moveToFirst()) c.getLong(0) else null
+            }
+            if (firstNoteId != null) {
+                db.update(
+                    "notes",
+                    ContentValues().apply { put("text", cleanedNote) },
+                    "id = ?",
+                    arrayOf(firstNoteId.toString()),
+                )
+            } else {
+                addNote(person.id, cleanedNote, attribution = defaultSourceAttr, sourceId = defaultSourceId)
+            }
+            cleanedAnyNote = true
+        }
+
+        val explicitNote = changes.optString("note").takeIf { it.isNotBlank() }
+        if (explicitNote != null && !isCleanupProposal && !cleanedAnyNote) {
+            addNote(person.id, GenealogyGraph.cleanNoteText(explicitNote), attribution = defaultSourceAttr, sourceId = defaultSourceId)
+        }
+        if (cleanedAnyNote || appliedStructuredFacts) refreshFtsRow(person.id)
+
+        // 6. Create & wire a newly discovered relative if proposed
         val newRel = changes.optJSONObject("newRelative")
         if (newRel != null) {
             val given = newRel.optString("givenName").trim()
@@ -1735,17 +1896,19 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 val anchorId = newRel.optString("anchorPersonId").trim().ifBlank { person.id }
                 val relKind = newRel.optString("relationship").trim().uppercase(Locale.ROOT)
                 val created = when (relKind) {
-                    "CHILD", "SON", "DAUGHTER" -> addChildToPerson(anchorId, null, newPerson)
+                    "CHILD", "SON", "DAUGHTER" -> addChildToPerson(anchorId, null, newPerson, attribution = defaultSourceAttr, sourceId = defaultSourceId)
                     "SPOUSE", "HUSBAND", "WIFE" -> addSpouseToPerson(
                         anchorId,
                         newPerson,
                         marriageDate = newRel.optString("marriageDate").trim(),
                         marriagePlace = newRel.optString("marriagePlace").trim(),
+                        attribution = defaultSourceAttr,
+                        sourceId = defaultSourceId,
                     )
-                    "FATHER" -> addParentToPerson(anchorId, newPerson.copy(sex = if (relSex == "U") "M" else relSex), isMother = false)
-                    "MOTHER" -> addParentToPerson(anchorId, newPerson.copy(sex = if (relSex == "U") "F" else relSex), isMother = true)
+                    "FATHER" -> addParentToPerson(anchorId, newPerson.copy(sex = if (relSex == "U") "M" else relSex), isMother = false, attribution = defaultSourceAttr, sourceId = defaultSourceId)
+                    "MOTHER" -> addParentToPerson(anchorId, newPerson.copy(sex = if (relSex == "U") "F" else relSex), isMother = true, attribution = defaultSourceAttr, sourceId = defaultSourceId)
                     "SIBLING", "BROTHER", "SISTER" -> addSiblingToPerson(anchorId, newPerson)
-                    else -> insertPerson(newPerson)
+                    else -> insertPerson(newPerson, birthAttribution = defaultSourceAttr, birthSourceId = defaultSourceId)
                 }
                 if (savedSource != null) {
                     linkSourceToPerson(created.id, savedSource.id, "Discovered via ${savedSource.title}")
@@ -1773,7 +1936,16 @@ internal class GenealogyDatabase private constructor(context: Context) {
 
     // --- In-App Editing & Merging ---
 
-    fun updatePerson(person: GenealogyPerson) {
+    fun updatePerson(
+        person: GenealogyPerson,
+        vitalAttribution: String = "",
+        vitalSourceId: String = "",
+    ) {
+        val previous = getPerson(person.id)
+        val birthChanged = previous == null || previous.birthDate != person.birthDate || previous.birthPlace != person.birthPlace
+        val deathChanged = previous == null || previous.deathDate != person.deathDate || previous.deathPlace != person.deathPlace
+        val burialChanged = previous == null || previous.burialDate != person.burialDate || previous.burialPlace != person.burialPlace
+
         val values = ContentValues().apply {
             put("full_name", person.fullName)
             put("given_name", person.givenName)
@@ -1798,10 +1970,43 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("updated_at", System.currentTimeMillis())
         }
         db.update("people", values, "id = ?", arrayOf(person.id))
-        syncPersonVitalEvent(person.id, "BIRT", "Birth", person.birthDate, person.birthYear, person.birthMonth, person.birthDay, person.birthPlace)
-        syncPersonVitalEvent(person.id, "DEAT", "Death", person.deathDate, person.deathYear, person.deathMonth, person.deathDay, person.deathPlace)
+        syncPersonVitalEvent(
+            personId = person.id,
+            tag = "BIRT",
+            label = "Birth",
+            dateRaw = person.birthDate,
+            year = person.birthYear,
+            month = person.birthMonth,
+            day = person.birthDay,
+            place = person.birthPlace,
+            attribution = if (birthChanged) vitalAttribution else "",
+            sourceId = if (birthChanged) vitalSourceId else "",
+        )
+        syncPersonVitalEvent(
+            personId = person.id,
+            tag = "DEAT",
+            label = "Death",
+            dateRaw = person.deathDate,
+            year = person.deathYear,
+            month = person.deathMonth,
+            day = person.deathDay,
+            place = person.deathPlace,
+            attribution = if (deathChanged) vitalAttribution else "",
+            sourceId = if (deathChanged) vitalSourceId else "",
+        )
         val burialParsed = parseGedcomDate(person.burialDate)
-        syncPersonVitalEvent(person.id, "BURI", "Burial", person.burialDate, burialParsed.year, burialParsed.month, burialParsed.day, person.burialPlace)
+        syncPersonVitalEvent(
+            personId = person.id,
+            tag = "BURI",
+            label = "Burial",
+            dateRaw = person.burialDate,
+            year = burialParsed.year,
+            month = burialParsed.month,
+            day = burialParsed.day,
+            place = person.burialPlace,
+            attribution = if (burialChanged) vitalAttribution else "",
+            sourceId = if (burialChanged) vitalSourceId else "",
+        )
         refreshFtsRow(person.id)
         markGenealogyDirty()
     }
@@ -1815,6 +2020,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
         month: Int?,
         day: Int?,
         place: String,
+        attribution: String = "",
+        sourceId: String = "",
     ) {
         val existing = db.rawQuery(
             "SELECT id, description FROM events WHERE person_id = ? AND tag = ? ORDER BY id ASC LIMIT 1",
@@ -1833,6 +2040,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         putNullableInt("month", month)
                         putNullableInt("day", day)
                         put("place", place.trim())
+                        if (attribution.isNotBlank()) put("attribution", attribution.trim())
+                        if (sourceId.isNotBlank()) put("source_id", sourceId.trim())
                     },
                     "id = ?",
                     arrayOf(existing.first.toString()),
@@ -1850,25 +2059,33 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 putNullableInt("day", day)
                 put("place", place.trim())
                 put("description", "")
+                put("attribution", attribution.trim())
+                put("source_id", sourceId.trim())
             })
         }
     }
 
-    fun addNote(ownerId: String, text: String) {
+    fun addNote(ownerId: String, text: String, attribution: String = "", sourceId: String = "") {
         if (text.isBlank()) return
         db.insert("notes", null, ContentValues().apply {
             put("owner_id", ownerId)
             put("text", text.trim())
+            put("attribution", attribution.trim())
+            put("source_id", sourceId.trim())
         })
         refreshFtsRow(ownerId)
         markGenealogyDirty()
     }
 
-    fun updateNote(noteId: Long, ownerId: String, text: String) {
+    fun updateNote(noteId: Long, ownerId: String, text: String, attribution: String? = null, sourceId: String? = null) {
         if (text.isBlank()) return
         db.update(
             "notes",
-            ContentValues().apply { put("text", text.trim()) },
+            ContentValues().apply {
+                put("text", text.trim())
+                if (attribution != null) put("attribution", attribution.trim())
+                if (sourceId != null) put("source_id", sourceId.trim())
+            },
             "id = ?",
             arrayOf(noteId.toString()),
         )
@@ -1894,6 +2111,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
             putNullableInt("day", event.day)
             put("place", event.place)
             put("description", event.description)
+            put("attribution", event.attribution.trim())
+            put("source_id", event.sourceId.trim())
         })
         val pid = event.personId
         if (pid != null && event.tag in setOf("BIRT", "DEAT", "BURI")) {
@@ -1912,6 +2131,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
             putNullableInt("day", event.day)
             put("place", event.place.trim())
             put("description", event.description.trim())
+            put("attribution", event.attribution.trim())
+            put("source_id", event.sourceId.trim())
         }
         if (event.id > 0L) {
             db.update("events", values, "id = ?", arrayOf(event.id.toString()))
@@ -2029,7 +2250,22 @@ internal class GenealogyDatabase private constructor(context: Context) {
         return out
     }
 
-    fun updateFamilyMarriage(familyId: String, marriageDate: String, marriagePlace: String) {
+    fun getFamilySpouseIds(familyId: String): List<String> =
+        db.rawQuery("SELECT husband_id, wife_id FROM families WHERE id = ? LIMIT 1", arrayOf(familyId)).use { c ->
+            if (!c.moveToFirst()) emptyList()
+            else listOfNotNull(
+                if (c.isNull(0)) null else c.getString(0)?.takeIf { it.isNotBlank() },
+                if (c.isNull(1)) null else c.getString(1)?.takeIf { it.isNotBlank() },
+            )
+        }
+
+    fun updateFamilyMarriage(
+        familyId: String,
+        marriageDate: String,
+        marriagePlace: String,
+        attribution: String = "",
+        sourceId: String = "",
+    ) {
         val parsed = parseGedcomDate(marriageDate)
         db.update(
             "families",
@@ -2039,6 +2275,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 putNullableInt("marriage_month", parsed.month)
                 putNullableInt("marriage_day", parsed.day)
                 put("marriage_place", marriagePlace.trim())
+                if (attribution.isNotBlank()) put("marriage_attribution", attribution.trim())
+                if (sourceId.isNotBlank()) put("marriage_source_id", sourceId.trim())
             },
             "id = ?",
             arrayOf(familyId),
@@ -2046,7 +2284,11 @@ internal class GenealogyDatabase private constructor(context: Context) {
         markGenealogyDirty()
     }
 
-    fun insertPerson(person: GenealogyPerson): GenealogyPerson {
+    fun insertPerson(
+        person: GenealogyPerson,
+        birthAttribution: String = "",
+        birthSourceId: String = "",
+    ): GenealogyPerson {
         val id = person.id.ifBlank { newId("I") }
         val saved = person.copy(id = id)
         db.insertWithOnConflict(
@@ -2090,6 +2332,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 putNullableInt("day", saved.birthDay)
                 put("place", saved.birthPlace)
                 put("description", "")
+                put("attribution", birthAttribution.trim())
+                put("source_id", birthSourceId.trim())
             })
         }
         refreshFtsRow(saved.id)
@@ -2097,8 +2341,14 @@ internal class GenealogyDatabase private constructor(context: Context) {
         return saved
     }
 
-    fun addChildToPerson(parentId: String, familyId: String?, child: GenealogyPerson): GenealogyPerson {
-        val savedChild = insertPerson(child)
+    fun addChildToPerson(
+        parentId: String,
+        familyId: String?,
+        child: GenealogyPerson,
+        attribution: String = "",
+        sourceId: String = "",
+    ): GenealogyPerson {
+        val savedChild = insertPerson(child, birthAttribution = attribution, birthSourceId = sourceId)
         val parent = getPerson(parentId)
         val targetFamilyId = familyId?.takeIf { it.isNotBlank() }
             ?: db.rawQuery(
@@ -2144,8 +2394,10 @@ internal class GenealogyDatabase private constructor(context: Context) {
         spouse: GenealogyPerson,
         marriageDate: String = "",
         marriagePlace: String = "",
+        attribution: String = "",
+        sourceId: String = "",
     ): GenealogyPerson {
-        val savedSpouse = insertPerson(spouse)
+        val savedSpouse = insertPerson(spouse, birthAttribution = attribution, birthSourceId = sourceId)
         val person = getPerson(personId)
         val famId = newId("F")
         val parsed = parseGedcomDate(marriageDate)
@@ -2161,13 +2413,21 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("marriage_place", marriagePlace.trim())
             put("divorced", 0)
             put("divorce_date", "")
+            put("marriage_attribution", if (marriageDate.isNotBlank() || marriagePlace.isNotBlank()) attribution.trim() else "")
+            put("marriage_source_id", if (marriageDate.isNotBlank() || marriagePlace.isNotBlank()) sourceId.trim() else "")
         })
         markGenealogyDirty()
         return savedSpouse
     }
 
-    fun addParentToPerson(childId: String, parent: GenealogyPerson, isMother: Boolean): GenealogyPerson {
-        val savedParent = insertPerson(parent)
+    fun addParentToPerson(
+        childId: String,
+        parent: GenealogyPerson,
+        isMother: Boolean,
+        attribution: String = "",
+        sourceId: String = "",
+    ): GenealogyPerson {
+        val savedParent = insertPerson(parent, birthAttribution = attribution, birthSourceId = sourceId)
         val existingFam = db.rawQuery(
             """
             SELECT f.id, f.husband_id, f.wife_id FROM families f
@@ -2284,15 +2544,112 @@ internal class GenealogyDatabase private constructor(context: Context) {
         )
     }
 
-    // --- Archived Sources & Extended Family Network ---
+    // --- Archived Sources, Manual Attribution & Extended Family Network ---
 
     internal data class FamilyNetworkMember(
         val person: GenealogyPerson,
         val relationToCenter: String,
     )
 
+    fun getHomePersonDisplayName(): String? =
+        getMeta("home_person_id")?.let(::getPerson)?.fullName?.takeIf { it.isNotBlank() }
+
+    fun getSourceById(sourceId: String): GenealogySourceRecord? {
+        if (sourceId.isBlank()) return null
+        return db.rawQuery(
+            "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources WHERE id = ? LIMIT 1",
+            arrayOf(sourceId),
+        ).use { c -> if (c.moveToFirst()) c.toSourceRecord() else null }
+    }
+
+    fun getRecentSources(personId: String? = null, limit: Int = 20): List<GenealogySourceRecord> {
+        val seen = LinkedHashMap<String, GenealogySourceRecord>()
+        if (!personId.isNullOrBlank()) {
+            getSourcesForPerson(personId).forEach { src ->
+                if (seen.size < limit) seen[src.id] = src
+            }
+        }
+        if (seen.size < limit) {
+            db.rawQuery(
+                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources ORDER BY captured_at DESC, id DESC LIMIT ?",
+                arrayOf((limit + seen.size).toString()),
+            ).use { c ->
+                while (c.moveToNext() && seen.size < limit) {
+                    val rec = c.toSourceRecord()
+                    seen.putIfAbsent(rec.id, rec)
+                }
+            }
+        }
+        return seen.values.toList()
+    }
+
+    /**
+     * Resolves a manual entry's attribution (defaulting to the root/Home person's name) into a reusable
+     * GenealogySourceRecord, links it to the affected person(s), and returns `(displayLabel, sourceId)`.
+     */
+    fun recordManualAttribution(
+        personIds: List<String>,
+        attribution: ManualAttribution,
+        actionSummary: String,
+    ): Pair<String, String> {
+        val validIds = personIds.filter { it.isNotBlank() }.distinct()
+        val detailNote = listOf(actionSummary.trim(), attribution.detail.trim())
+            .filter { it.isNotBlank() }
+            .distinct()
+            .joinToString(" · ")
+
+        val existingById = attribution.sourceId
+            .takeIf { it.isNotBlank() && it != ManualAttribution.SELF_SOURCE_ID }
+            ?.let(::getSourceById)
+
+        val resolvedAttribution: ManualAttribution
+        val savedSource = when {
+            existingById != null -> {
+                resolvedAttribution = attribution
+                existingById
+            }
+            attribution.isSelf -> {
+                val homeName = getHomePersonDisplayName().orEmpty()
+                val resolvedName = homeName.ifBlank { ManualAttribution.DEFAULT_LABEL }
+                resolvedAttribution = ManualAttribution.selfFor(resolvedName, detail = attribution.detail)
+                upsertSource(
+                    GenealogySourceRecord(
+                        id = ManualAttribution.SELF_SOURCE_ID,
+                        title = resolvedName,
+                        author = resolvedName,
+                        publication = "Personal knowledge",
+                        excerpt = if (homeName.isNotBlank()) "Manually entered by $homeName." else "Manually entered personal knowledge.",
+                        capturedAtMillis = System.currentTimeMillis(),
+                    ),
+                )
+            }
+            else -> {
+                resolvedAttribution = attribution
+                val cleanTitle = attribution.label.trim().ifBlank { getHomePersonDisplayName().orEmpty().ifBlank { ManualAttribution.DEFAULT_LABEL } }
+                val cleanUrl = attribution.url.trim()
+                upsertSource(
+                    GenealogySourceRecord(
+                        id = "",
+                        title = cleanTitle,
+                        publication = if (cleanUrl.startsWith("http")) "Web source" else "Manual source",
+                        url = cleanUrl,
+                        excerpt = attribution.detail.trim().ifBlank { "Manually attributed to $cleanTitle." },
+                        capturedAtMillis = System.currentTimeMillis(),
+                    ),
+                )
+            }
+        }
+
+        val displayLabel = resolvedAttribution.displayLabel
+        validIds.forEach { pid ->
+            linkSourceToPerson(pid, savedSource.id, detailNote.ifBlank { "Attributed to $displayLabel" })
+        }
+        return displayLabel to savedSource.id
+    }
+
     fun upsertSource(source: GenealogySourceRecord): GenealogySourceRecord {
         val cleanUrl = source.url.trim()
+        val cleanTitle = source.title.trim()
         val existing = if (cleanUrl.isNotBlank()) {
             db.rawQuery(
                 "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources WHERE url = ? LIMIT 1",
@@ -2303,12 +2660,17 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources WHERE id = ? LIMIT 1",
                 arrayOf(source.id),
             ).use { c -> if (c.moveToFirst()) c.toSourceRecord() else null }
+        } else if (cleanTitle.isNotBlank()) {
+            db.rawQuery(
+                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources WHERE url = '' AND title = ? COLLATE NOCASE LIMIT 1",
+                arrayOf(cleanTitle),
+            ).use { c -> if (c.moveToFirst()) c.toSourceRecord() else null }
         } else null
 
         val id = existing?.id ?: source.id.ifBlank { newId("S") }
         val merged = GenealogySourceRecord(
             id = id,
-            title = source.title.ifBlank { existing?.title.orEmpty() }.ifBlank { "Verified Source" },
+            title = cleanTitle.ifBlank { existing?.title.orEmpty() }.ifBlank { "Verified Source" },
             author = source.author.ifBlank { existing?.author.orEmpty() },
             publication = source.publication.ifBlank { existing?.publication.orEmpty() },
             url = cleanUrl.ifBlank { existing?.url.orEmpty() },
@@ -2480,7 +2842,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
                             }
                             val notes = mutableListOf<GenealogyNote>()
                             db.rawQuery("SELECT * FROM notes WHERE owner_id = ?", arrayOf(person.id)).use { nc ->
-                                while (nc.moveToNext()) notes.add(GenealogyNote(nc.getLong(0), nc.getString(1), nc.getString(2)))
+                                while (nc.moveToNext()) notes.add(nc.toNote())
                             }
                             val media = mutableListOf<GenealogyMedia>()
                             db.rawQuery("SELECT * FROM media WHERE owner_id = ?", arrayOf(person.id)).use { mc ->
@@ -2508,7 +2870,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
                             }
                             val notes = mutableListOf<GenealogyNote>()
                             db.rawQuery("SELECT * FROM notes WHERE owner_id = ?", arrayOf(famId)).use { nc ->
-                                while (nc.moveToNext()) notes.add(GenealogyNote(nc.getLong(0), nc.getString(1), nc.getString(2)))
+                                while (nc.moveToNext()) notes.add(nc.toNote())
                             }
                             emit(c.toFamily(children), notes)
                         }
@@ -2631,6 +2993,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
         marriageMonth = if (isNull(5)) null else getInt(5),
         marriageDay = if (isNull(6)) null else getInt(6),
         marriagePlace = getString(7),
+        marriageAttribution = if (columnCount > 10 && !isNull(10)) getString(10) else "",
+        marriageSourceId = if (columnCount > 11 && !isNull(11)) getString(11) else "",
         divorced = getInt(8) != 0,
         divorceDate = getString(9),
         childIds = childIds,
@@ -2648,6 +3012,16 @@ internal class GenealogyDatabase private constructor(context: Context) {
         day = if (isNull(8)) null else getInt(8),
         place = getString(9),
         description = getString(10),
+        attribution = if (columnCount > 11 && !isNull(11)) getString(11) else "",
+        sourceId = if (columnCount > 12 && !isNull(12)) getString(12) else "",
+    )
+
+    private fun Cursor.toNote() = GenealogyNote(
+        id = getLong(0),
+        ownerId = getString(1),
+        text = getString(2),
+        attribution = if (columnCount > 3 && !isNull(3)) getString(3) else "",
+        sourceId = if (columnCount > 4 && !isNull(4)) getString(4) else "",
     )
 
     private fun Cursor.toMedia() = GenealogyMedia(

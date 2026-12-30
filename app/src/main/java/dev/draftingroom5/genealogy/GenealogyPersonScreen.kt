@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
@@ -108,6 +109,7 @@ internal fun GenealogyPersonScreen(
     var relationship by remember { mutableStateOf<RelationshipResult?>(null) }
     var photosFolderUri by remember { mutableStateOf<String?>(null) }
     var isHome by remember { mutableStateOf(false) }
+    var homePersonName by remember { mutableStateOf<String?>(null) }
     var selectedTab by rememberSaveable { mutableStateOf(PersonTab.TIMELINE) }
 
     var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -132,13 +134,15 @@ internal fun GenealogyPersonScreen(
             val rel: RelationshipResult?,
             val photosUri: String?,
             val isHome: Boolean,
+            val homeName: String?,
         )
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
                 val d = db.getPersonDetail(personId)
                 val rel = if (d != null) db.findRelationshipToHome(personId) else null
                 val stats = db.stats()
-                LoadedPerson(d, rel, stats.photosFolderUri, stats.homePersonId == personId)
+                val homeName = db.getHomePersonDisplayName()
+                LoadedPerson(d, rel, stats.photosFolderUri, stats.homePersonId == personId, homeName)
             }
         }
         loaded.onSuccess { data ->
@@ -146,22 +150,33 @@ internal fun GenealogyPersonScreen(
             relationship = data.rel
             photosFolderUri = data.photosUri
             isHome = data.isHome
+            homePersonName = data.homeName
         }.onFailure { err ->
             statusMessage = "Could not load person: ${err.message ?: "Try again."}"
         }
     }
 
+    val defaultSelfAttribution = remember(homePersonName) { ManualAttribution.selfFor(homePersonName) }
     val currentDetail = detail
     if (showEditDialog && currentDetail != null) {
         EditPersonDialog(
             person = currentDetail.person,
+            defaultAttribution = defaultSelfAttribution,
             db = db,
             onDismiss = { showEditDialog = false },
-            onSave = { updated ->
+            onSave = { updated, attribution ->
                 scope.launch {
-                    withContext(Dispatchers.IO) { db.updatePerson(updated) }
+                    val savedAttr = withContext(Dispatchers.IO) {
+                        val (attrLabel, srcId) = db.recordManualAttribution(
+                            personIds = listOf(updated.id),
+                            attribution = attribution,
+                            actionSummary = "Profile details updated",
+                        )
+                        db.updatePerson(updated, vitalAttribution = attrLabel, vitalSourceId = srcId)
+                        attrLabel
+                    }
                     showEditDialog = false
-                    statusMessage = "Profile updated."
+                    statusMessage = "Profile updated (attributed to $savedAttr)."
                     reloadKey++
                 }
             },
@@ -171,12 +186,23 @@ internal fun GenealogyPersonScreen(
         NoteEditorDialog(
             title = "Add research note",
             initialText = "",
+            initialAttribution = defaultSelfAttribution,
+            personId = currentDetail.person.id,
+            db = db,
             onDismiss = { showAddNoteDialog = false },
-            onSave = { text ->
+            onSave = { text, attribution ->
                 scope.launch {
-                    withContext(Dispatchers.IO) { db.addNote(currentDetail.person.id, text) }
+                    val savedAttr = withContext(Dispatchers.IO) {
+                        val (attrLabel, srcId) = db.recordManualAttribution(
+                            personIds = listOf(currentDetail.person.id),
+                            attribution = attribution,
+                            actionSummary = "Research note added",
+                        )
+                        db.addNote(currentDetail.person.id, text, attribution = attrLabel, sourceId = srcId)
+                        attrLabel
+                    }
                     showAddNoteDialog = false
-                    statusMessage = "Note saved."
+                    statusMessage = "Note saved (attributed to $savedAttr)."
                     reloadKey++
                 }
             },
@@ -186,12 +212,25 @@ internal fun GenealogyPersonScreen(
         NoteEditorDialog(
             title = "Edit note",
             initialText = note.text,
+            initialAttribution = if (note.attribution.isNotBlank() || note.sourceId.isNotBlank()) {
+                ManualAttribution(label = note.attribution.ifBlank { defaultSelfAttribution.label }, sourceId = note.sourceId)
+            } else defaultSelfAttribution,
+            personId = personId,
+            db = db,
             onDismiss = { editingNote = null },
-            onSave = { updatedText ->
+            onSave = { updatedText, attribution ->
                 scope.launch {
-                    withContext(Dispatchers.IO) { db.updateNote(note.id, personId, updatedText) }
+                    val savedAttr = withContext(Dispatchers.IO) {
+                        val (attrLabel, srcId) = db.recordManualAttribution(
+                            personIds = listOf(personId),
+                            attribution = attribution,
+                            actionSummary = "Research note updated",
+                        )
+                        db.updateNote(note.id, personId, updatedText, attribution = attrLabel, sourceId = srcId)
+                        attrLabel
+                    }
                     editingNote = null
-                    statusMessage = "Note updated."
+                    statusMessage = "Note updated (attributed to $savedAttr)."
                     reloadKey++
                 }
             },
@@ -221,13 +260,22 @@ internal fun GenealogyPersonScreen(
             confirmLabel = "Add",
             personId = currentDetail.person.id,
             initialEvent = null,
+            defaultAttribution = defaultSelfAttribution,
             db = db,
             onDismiss = { showAddEventDialog = false },
-            onSave = { ev ->
+            onSave = { ev, attribution ->
                 scope.launch {
-                    withContext(Dispatchers.IO) { db.addEvent(ev) }
+                    val savedAttr = withContext(Dispatchers.IO) {
+                        val (attrLabel, srcId) = db.recordManualAttribution(
+                            personIds = listOf(currentDetail.person.id),
+                            attribution = attribution,
+                            actionSummary = "${ev.label} event added",
+                        )
+                        db.addEvent(ev.copy(attribution = attrLabel, sourceId = srcId))
+                        attrLabel
+                    }
                     showAddEventDialog = false
-                    statusMessage = "Event added to timeline."
+                    statusMessage = "Event added (attributed to $savedAttr)."
                     reloadKey++
                 }
             },
@@ -240,13 +288,22 @@ internal fun GenealogyPersonScreen(
                 confirmLabel = "Save",
                 personId = currentDetail.person.id,
                 initialEvent = ev,
+                defaultAttribution = defaultSelfAttribution,
                 db = db,
                 onDismiss = { editingEvent = null },
-                onSave = { updated ->
+                onSave = { updated, attribution ->
                     scope.launch {
-                        withContext(Dispatchers.IO) { db.updateEvent(updated) }
+                        val savedAttr = withContext(Dispatchers.IO) {
+                            val (attrLabel, srcId) = db.recordManualAttribution(
+                                personIds = listOf(currentDetail.person.id),
+                                attribution = attribution,
+                                actionSummary = "${updated.label} event updated",
+                            )
+                            db.updateEvent(updated.copy(attribution = attrLabel, sourceId = srcId))
+                            attrLabel
+                        }
                         editingEvent = null
-                        statusMessage = "${updated.label} updated."
+                        statusMessage = "${updated.label} updated (attributed to $savedAttr)."
                         reloadKey++
                     }
                 },
@@ -280,13 +337,26 @@ internal fun GenealogyPersonScreen(
             EditMarriageDialog(
                 initialDate = ev.dateRaw,
                 initialPlace = ev.place,
+                initialAttribution = if (ev.attribution.isNotBlank() || ev.sourceId.isNotBlank()) {
+                    ManualAttribution(label = ev.attribution.ifBlank { defaultSelfAttribution.label }, sourceId = ev.sourceId)
+                } else defaultSelfAttribution,
+                personId = personId,
                 db = db,
                 onDismiss = { editingMarriageEvent = null },
-                onSave = { dateRaw, place ->
+                onSave = { dateRaw, place, attribution ->
                     scope.launch {
-                        withContext(Dispatchers.IO) { db.updateFamilyMarriage(famId, dateRaw, place) }
+                        val savedAttr = withContext(Dispatchers.IO) {
+                            val spouseIds = db.getFamilySpouseIds(famId).ifEmpty { listOf(personId) }
+                            val (attrLabel, srcId) = db.recordManualAttribution(
+                                personIds = spouseIds,
+                                attribution = attribution,
+                                actionSummary = "Marriage details updated",
+                            )
+                            db.updateFamilyMarriage(famId, dateRaw, place, attribution = attrLabel, sourceId = srcId)
+                            attrLabel
+                        }
                         editingMarriageEvent = null
-                        statusMessage = "Marriage updated."
+                        statusMessage = "Marriage updated (attributed to $savedAttr)."
                         reloadKey++
                     }
                 },
@@ -298,20 +368,29 @@ internal fun GenealogyPersonScreen(
             AddRelativeDialog(
                 kind = kind,
                 defaultSurname = if (kind == RelativeAddKind.CHILD || kind == RelativeAddKind.FATHER) currentDetail.person.surname else "",
+                defaultAttribution = defaultSelfAttribution,
+                personId = currentDetail.person.id,
                 db = db,
                 onDismiss = { addRelativeRequest = null },
-                onSave = { newPerson, marriageDate, marriagePlace ->
+                onSave = { newPerson, marriageDate, marriagePlace, attribution ->
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            when (kind) {
-                                RelativeAddKind.CHILD -> db.addChildToPerson(currentDetail.person.id, famId, newPerson)
-                                RelativeAddKind.SPOUSE -> db.addSpouseToPerson(currentDetail.person.id, newPerson, marriageDate, marriagePlace)
-                                RelativeAddKind.FATHER -> db.addParentToPerson(currentDetail.person.id, newPerson, isMother = false)
-                                RelativeAddKind.MOTHER -> db.addParentToPerson(currentDetail.person.id, newPerson, isMother = true)
+                        val savedAttr = withContext(Dispatchers.IO) {
+                            val (attrLabel, srcId) = db.recordManualAttribution(
+                                personIds = listOf(currentDetail.person.id),
+                                attribution = attribution,
+                                actionSummary = "${kind.title}: ${newPerson.fullName}",
+                            )
+                            val savedRelative = when (kind) {
+                                RelativeAddKind.CHILD -> db.addChildToPerson(currentDetail.person.id, famId, newPerson, attribution = attrLabel, sourceId = srcId)
+                                RelativeAddKind.SPOUSE -> db.addSpouseToPerson(currentDetail.person.id, newPerson, marriageDate, marriagePlace, attribution = attrLabel, sourceId = srcId)
+                                RelativeAddKind.FATHER -> db.addParentToPerson(currentDetail.person.id, newPerson, isMother = false, attribution = attrLabel, sourceId = srcId)
+                                RelativeAddKind.MOTHER -> db.addParentToPerson(currentDetail.person.id, newPerson, isMother = true, attribution = attrLabel, sourceId = srcId)
                             }
+                            db.linkSourceToPerson(savedRelative.id, srcId, "${kind.title} · Attributed to $attrLabel")
+                            attrLabel
                         }
                         addRelativeRequest = null
-                        statusMessage = "${newPerson.fullName} added."
+                        statusMessage = "${newPerson.fullName} added (attributed to $savedAttr)."
                         reloadKey++
                     }
                 },
@@ -546,6 +625,14 @@ internal fun GenealogyPersonScreen(
                 }
                 HorizontalDivider(color = GenBorder.copy(alpha = 0.7f))
 
+                val openSourceById: (String) -> Unit = { sid ->
+                    if (sid.isNotBlank()) {
+                        currentDetail.sources.firstOrNull { it.id == sid }?.let { viewingSource = it } ?: scope.launch {
+                            val loadedSrc = withContext(Dispatchers.IO) { db.getSourceById(sid) }
+                            if (loadedSrc != null) viewingSource = loadedSrc
+                        }
+                    }
+                }
                 when (selectedTab) {
                     PersonTab.TIMELINE -> PersonTimelineSection(
                         events = currentDetail.events,
@@ -553,6 +640,7 @@ internal fun GenealogyPersonScreen(
                         onEditEvent = { ev -> editingEvent = ev },
                         onEditMarriage = { ev -> editingMarriageEvent = ev },
                         onDeleteEvent = { ev -> deletingEvent = ev },
+                        onOpenSourceById = openSourceById,
                     )
                     PersonTab.FAMILY -> PersonFamilySection(
                         detail = currentDetail,
@@ -567,6 +655,7 @@ internal fun GenealogyPersonScreen(
                         sources = currentDetail.sources,
                         notes = currentDetail.notes,
                         onOpenSource = { src -> viewingSource = src },
+                        onOpenSourceById = openSourceById,
                         onAddNote = { showAddNoteDialog = true },
                         onEditNote = { note -> editingNote = note },
                         onDeleteNote = { note -> deletingNote = note },
@@ -752,6 +841,7 @@ private fun PersonTimelineSection(
     onEditEvent: (GenealogyEvent) -> Unit,
     onEditMarriage: (GenealogyEvent) -> Unit,
     onDeleteEvent: (GenealogyEvent) -> Unit,
+    onOpenSourceById: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (events.isEmpty()) {
@@ -834,6 +924,24 @@ private fun PersonTimelineSection(
                         }
                         if (ev.description.isNotBlank()) {
                             Text(ev.description, color = GenMuted, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (ev.attribution.isNotBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .then(if (ev.sourceId.isNotBlank()) Modifier.clickable { onOpenSourceById(ev.sourceId) } else Modifier),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = GenGold.copy(alpha = 0.8f), modifier = Modifier.size(12.dp))
+                                Text(
+                                    text = "Source: ${ev.attribution}",
+                                    color = GenGold.copy(alpha = 0.85f),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -991,6 +1099,7 @@ private fun PersonNotesSection(
     sources: List<GenealogySourceRecord>,
     notes: List<GenealogyNote>,
     onOpenSource: (GenealogySourceRecord) -> Unit,
+    onOpenSourceById: (String) -> Unit,
     onAddNote: () -> Unit,
     onEditNote: (GenealogyNote) -> Unit,
     onDeleteNote: (GenealogyNote) -> Unit,
@@ -999,7 +1108,7 @@ private fun PersonNotesSection(
         if (sources.isNotEmpty()) {
             val srcWord = if (sources.size == 1) "SOURCE" else "SOURCES"
             Text(
-                text = "ARCHIVED SOURCES · ${sources.size} $srcWord",
+                text = "SOURCES & ATTRIBUTIONS · ${sources.size} $srcWord",
                 color = GenGold,
                 style = MaterialTheme.typography.labelSmall,
                 letterSpacing = 1.2.sp,
@@ -1009,6 +1118,12 @@ private fun PersonNotesSection(
                 val hasOffline = remember(src.localArchivePath) {
                     src.localArchivePath.isNotBlank() && java.io.File(src.localArchivePath).isFile
                 }
+                val badgeLabel = when {
+                    hasOffline -> "Offline copy"
+                    src.url.startsWith("http") -> "Link"
+                    else -> src.publication.ifBlank { "Manual" }
+                }
+                val badgeColor = if (hasOffline) GenMint else GenGold
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1037,13 +1152,13 @@ private fun PersonNotesSection(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .background((if (hasOffline) GenMint else GenGold).copy(alpha = 0.16f))
-                                .border(1.dp, (if (hasOffline) GenMint else GenGold).copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                .background(badgeColor.copy(alpha = 0.16f))
+                                .border(1.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
                                 .padding(horizontal = 8.dp, vertical = 2.dp),
                         ) {
                             Text(
-                                text = if (hasOffline) "Offline copy" else "Link",
-                                color = if (hasOffline) GenMint else GenGold,
+                                text = badgeLabel,
+                                color = badgeColor,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -1114,6 +1229,24 @@ private fun PersonNotesSection(
                             }
                         }
                     }
+                    if (note.attribution.isNotBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .then(if (note.sourceId.isNotBlank()) Modifier.clickable { onOpenSourceById(note.sourceId) } else Modifier),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = GenGold.copy(alpha = 0.8f), modifier = Modifier.size(12.dp))
+                            Text(
+                                text = "Attributed to: ${note.attribution}",
+                                color = GenGold.copy(alpha = 0.85f),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1151,6 +1284,10 @@ private fun ArchivedSourceReaderDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(source.title.ifBlank { "Archived Source" }, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val metaLine = listOf(source.publication, source.author).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                if (metaLine.isNotBlank()) {
+                    Text(metaLine, color = GenMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 if (source.url.isNotBlank()) {
                     Text(source.url, color = GenGold, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -1163,7 +1300,7 @@ private fun ArchivedSourceReaderDialog(
             ) {
                 val body = archivedText?.takeIf { it.isNotBlank() }
                     ?: source.excerpt.takeIf { it.isNotBlank() }
-                    ?: "Original link saved for validation."
+                    ?: "Source linked to this profile."
                 Text(body, style = MaterialTheme.typography.bodySmall, lineHeight = 19.sp)
             }
         },
@@ -1269,9 +1406,10 @@ private fun ExternalDatabasesCard(person: GenealogyPerson, onOpenUrl: (String) -
 @Composable
 private fun EditPersonDialog(
     person: GenealogyPerson,
+    defaultAttribution: ManualAttribution,
     db: GenealogyDatabase,
     onDismiss: () -> Unit,
-    onSave: (GenealogyPerson) -> Unit,
+    onSave: (GenealogyPerson, ManualAttribution) -> Unit,
 ) {
     var given by remember { mutableStateOf(person.givenName) }
     var surname by remember { mutableStateOf(person.surname) }
@@ -1282,6 +1420,7 @@ private fun EditPersonDialog(
     var deathPlace by remember { mutableStateOf(person.deathPlace) }
     var burialDate by remember { mutableStateOf(person.burialDate) }
     var burialPlace by remember { mutableStateOf(person.burialPlace) }
+    var attribution by remember(defaultAttribution) { mutableStateOf(defaultAttribution) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1297,6 +1436,12 @@ private fun EditPersonDialog(
                 GenealogyPlaceField(label = "Death place", value = deathPlace, db = db, onValueChange = { deathPlace = it })
                 GenealogyDateField(label = "Burial date", value = burialDate, onValueChange = { burialDate = it })
                 GenealogyPlaceField(label = "Burial place", value = burialPlace, db = db, onValueChange = { burialPlace = it })
+                GenealogyAttributionField(
+                    value = attribution,
+                    db = db,
+                    personId = person.id,
+                    onValueChange = { attribution = it },
+                )
             }
         },
         confirmButton = {
@@ -1323,6 +1468,7 @@ private fun EditPersonDialog(
                         burialDate = burialDate.trim(),
                         burialPlace = burialPlace.trim(),
                     ),
+                    attribution,
                 )
             }) { Text("Save") }
         },
@@ -1334,24 +1480,36 @@ private fun EditPersonDialog(
 private fun NoteEditorDialog(
     title: String,
     initialText: String,
+    initialAttribution: ManualAttribution,
+    personId: String,
+    db: GenealogyDatabase,
     onDismiss: () -> Unit,
-    onSave: (String) -> Unit,
+    onSave: (String, ManualAttribution) -> Unit,
 ) {
     var text by remember(initialText) { mutableStateOf(initialText) }
+    var attribution by remember(initialAttribution) { mutableStateOf(initialAttribution) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
-                label = { Text("Note or source citation") },
-                minLines = 3,
-                maxLines = 10,
-            )
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("Note or research detail") },
+                    minLines = 3,
+                    maxLines = 10,
+                )
+                GenealogyAttributionField(
+                    value = attribution,
+                    db = db,
+                    personId = personId,
+                    onValueChange = { attribution = it },
+                )
+            }
         },
         confirmButton = {
-            TextButton(enabled = text.isNotBlank(), onClick = { onSave(text) }) { Text("Save") }
+            TextButton(enabled = text.isNotBlank(), onClick = { onSave(text, attribution) }) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
@@ -1361,12 +1519,15 @@ private fun NoteEditorDialog(
 private fun EditMarriageDialog(
     initialDate: String,
     initialPlace: String,
+    initialAttribution: ManualAttribution,
+    personId: String,
     db: GenealogyDatabase,
     onDismiss: () -> Unit,
-    onSave: (String, String) -> Unit,
+    onSave: (String, String, ManualAttribution) -> Unit,
 ) {
     var marriageDate by remember(initialDate) { mutableStateOf(initialDate) }
     var marriagePlace by remember(initialPlace) { mutableStateOf(initialPlace) }
+    var attribution by remember(initialAttribution) { mutableStateOf(initialAttribution) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Edit marriage") },
@@ -1383,10 +1544,16 @@ private fun EditMarriageDialog(
                     db = db,
                     onValueChange = { marriagePlace = it },
                 )
+                GenealogyAttributionField(
+                    value = attribution,
+                    db = db,
+                    personId = personId,
+                    onValueChange = { attribution = it },
+                )
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(marriageDate.trim(), marriagePlace.trim()) }) { Text("Save") }
+            TextButton(onClick = { onSave(marriageDate.trim(), marriagePlace.trim(), attribution) }) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
@@ -1403,9 +1570,11 @@ private enum class RelativeAddKind(val title: String, val defaultSex: String) {
 private fun AddRelativeDialog(
     kind: RelativeAddKind,
     defaultSurname: String,
+    defaultAttribution: ManualAttribution,
+    personId: String,
     db: GenealogyDatabase,
     onDismiss: () -> Unit,
-    onSave: (GenealogyPerson, String, String) -> Unit,
+    onSave: (GenealogyPerson, String, String, ManualAttribution) -> Unit,
 ) {
     var given by remember { mutableStateOf("") }
     var surname by remember(defaultSurname) { mutableStateOf(defaultSurname) }
@@ -1414,6 +1583,7 @@ private fun AddRelativeDialog(
     var birthPlace by remember { mutableStateOf("") }
     var marriageDate by remember { mutableStateOf("") }
     var marriagePlace by remember { mutableStateOf("") }
+    var attribution by remember(defaultAttribution) { mutableStateOf(defaultAttribution) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1482,6 +1652,12 @@ private fun AddRelativeDialog(
                         onValueChange = { marriagePlace = it },
                     )
                 }
+                GenealogyAttributionField(
+                    value = attribution,
+                    db = db,
+                    personId = personId,
+                    onValueChange = { attribution = it },
+                )
             }
         },
         confirmButton = {
@@ -1508,6 +1684,7 @@ private fun AddRelativeDialog(
                         ),
                         marriageDate.trim(),
                         marriagePlace.trim(),
+                        attribution,
                     )
                 },
             ) { Text("Add") }
@@ -1522,9 +1699,10 @@ private fun EventEditorDialog(
     confirmLabel: String,
     personId: String,
     initialEvent: GenealogyEvent?,
+    defaultAttribution: ManualAttribution,
     db: GenealogyDatabase,
     onDismiss: () -> Unit,
-    onSave: (GenealogyEvent) -> Unit,
+    onSave: (GenealogyEvent, ManualAttribution) -> Unit,
 ) {
     val isEditingVital = initialEvent != null && initialEvent.tag in setOf("BIRT", "DEAT", "BURI")
     val presetLabels = remember {
@@ -1538,6 +1716,18 @@ private fun EventEditorDialog(
     var dateRaw by remember(initialEvent) { mutableStateOf(initialEvent?.dateRaw.orEmpty()) }
     var place by remember(initialEvent) { mutableStateOf(initialEvent?.place.orEmpty()) }
     var desc by remember(initialEvent) { mutableStateOf(initialEvent?.description.orEmpty()) }
+    var attribution by remember(initialEvent, defaultAttribution) {
+        mutableStateOf(
+            if (initialEvent != null && (initialEvent.attribution.isNotBlank() || initialEvent.sourceId.isNotBlank())) {
+                ManualAttribution(
+                    label = initialEvent.attribution.ifBlank { defaultAttribution.label },
+                    sourceId = initialEvent.sourceId,
+                )
+            } else {
+                defaultAttribution
+            },
+        )
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1580,7 +1770,13 @@ private fun EventEditorDialog(
                     value = desc,
                     onValueChange = { desc = it },
                     label = { Text("Details (optional)") },
-                    maxLines = 3,
+                    maxLines = 4,
+                )
+                GenealogyAttributionField(
+                    value = attribution,
+                    db = db,
+                    personId = personId,
+                    onValueChange = { attribution = it },
                 )
             }
         },
@@ -1616,7 +1812,10 @@ private fun EventEditorDialog(
                         day = parsed.day,
                         place = place.trim(),
                         description = desc.trim(),
+                        attribution = attribution.displayLabel,
+                        sourceId = attribution.sourceId,
                     ),
+                    attribution,
                 )
             }) { Text(confirmLabel) }
         },

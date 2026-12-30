@@ -229,6 +229,33 @@ internal object GedcomCodec {
         return sb.toString().trim() to i
     }
 
+    private fun extractChildSource(lines: List<GedLine>, startExclusive: Int, endExclusive: Int, sourLevel: Int): Pair<String, String> {
+        var sourceId = ""
+        var attribution = ""
+        var k = startExclusive
+        while (k < endExclusive) {
+            if (lines[k].level == sourLevel && lines[k].tag == "SOUR") {
+                val raw = lines[k].value.trim()
+                if (raw.startsWith("@") && raw.endsWith("@")) {
+                    if (sourceId.isEmpty()) sourceId = raw
+                } else if (raw.isNotBlank() && attribution.isEmpty()) {
+                    attribution = raw
+                }
+                var m = k + 1
+                while (m < endExclusive && lines[m].level > sourLevel) {
+                    if (lines[m].level == sourLevel + 1 && lines[m].tag == "PAGE" && lines[m].value.isNotBlank() && attribution.isEmpty()) {
+                        attribution = lines[m].value.trim()
+                    }
+                    m++
+                }
+                k = m
+            } else {
+                k++
+            }
+        }
+        return sourceId to attribution
+    }
+
     private data class PersonBundle(
         val person: GenealogyPerson,
         val events: List<GenealogyEvent>,
@@ -284,7 +311,10 @@ internal object GedcomCodec {
                 }
                 "NOTE" -> {
                     val (text, next) = collectText(lines, i, 1)
-                    if (text.isNotBlank()) notes.add(GenealogyNote(ownerId = id, text = text))
+                    val (srcId, attr) = extractChildSource(lines, i + 1, next, sourLevel = 2)
+                    if (text.isNotBlank()) {
+                        notes.add(GenealogyNote(ownerId = id, text = text, attribution = attr, sourceId = srcId))
+                    }
                     i = next
                 }
                 "OBJE" -> {
@@ -323,7 +353,7 @@ internal object GedcomCodec {
                     }
                     i = j
                 }
-                "BIRT", "CHR", "DEAT", "BURI", "RESI", "EVEN", "OCCU", "EDUC", "CENS", "IMMI", "EMIG", "NATU" -> {
+                "BIRT", "CHR", "BAPM", "DEAT", "BURI", "RESI", "EVEN", "OCCU", "EDUC", "CENS", "IMMI", "EMIG", "NATU", "PROB", "WILL", "RETI" -> {
                     var dateRaw = ""
                     var place = ""
                     var desc = line.value.trim()
@@ -345,6 +375,7 @@ internal object GedcomCodec {
                         }
                         j++
                     }
+                    val (evSourceId, evAttr) = extractChildSource(lines, i + 1, j, sourLevel = 2)
                     val parsedDate = parseGedcomDate(dateRaw)
                     when (line.tag) {
                         "BIRT" -> {
@@ -373,6 +404,8 @@ internal object GedcomCodec {
                                 day = parsedDate.day,
                                 place = place,
                                 description = desc,
+                                attribution = evAttr,
+                                sourceId = evSourceId,
                             ),
                         )
                     }
@@ -426,6 +459,8 @@ internal object GedcomCodec {
         var wifeId: String? = null
         var marriageDate = ""
         var marriagePlace = ""
+        var marriageAttribution = ""
+        var marriageSourceId = ""
         var divorced = false
         var divorceDate = ""
         val children = mutableListOf<String>()
@@ -445,7 +480,8 @@ internal object GedcomCodec {
                 "CHIL" -> { line.value.trim().takeIf { it.isNotBlank() }?.let(children::add); i++ }
                 "NOTE" -> {
                     val (text, next) = collectText(lines, i, 1)
-                    if (text.isNotBlank()) notes.add(GenealogyNote(ownerId = id, text = text))
+                    val (srcId, attr) = extractChildSource(lines, i + 1, next, sourLevel = 2)
+                    if (text.isNotBlank()) notes.add(GenealogyNote(ownerId = id, text = text, attribution = attr, sourceId = srcId))
                     i = next
                 }
                 "MARR", "DIV" -> {
@@ -461,10 +497,13 @@ internal object GedcomCodec {
                         }
                         j++
                     }
+                    val (evSourceId, evAttr) = extractChildSource(lines, i + 1, j, sourLevel = 2)
                     val parsed = parseGedcomDate(dateRaw)
                     if (line.tag == "MARR") {
                         if (marriageDate.isEmpty()) marriageDate = dateRaw
                         if (marriagePlace.isEmpty()) marriagePlace = place
+                        if (marriageSourceId.isEmpty()) marriageSourceId = evSourceId
+                        if (marriageAttribution.isEmpty()) marriageAttribution = evAttr
                     } else {
                         divorced = true
                         if (divorceDate.isEmpty()) divorceDate = dateRaw
@@ -479,6 +518,8 @@ internal object GedcomCodec {
                             month = parsed.month,
                             day = parsed.day,
                             place = place,
+                            attribution = evAttr,
+                            sourceId = evSourceId,
                         ),
                     )
                     i = j
@@ -496,6 +537,8 @@ internal object GedcomCodec {
             marriageMonth = marrParsed.month,
             marriageDay = marrParsed.day,
             marriagePlace = marriagePlace,
+            marriageAttribution = marriageAttribution,
+            marriageSourceId = marriageSourceId,
             divorced = divorced,
             divorceDate = divorceDate,
             childIds = children.distinct(),
@@ -527,6 +570,7 @@ internal object GedcomCodec {
     internal fun eventLabelForTag(tag: String): String = when (tag.uppercase(Locale.ROOT)) {
         "BIRT" -> "Birth"
         "CHR" -> "Christening"
+        "BAPM" -> "Baptism"
         "DEAT" -> "Death"
         "BURI" -> "Burial"
         "RESI" -> "Residence"
@@ -538,6 +582,9 @@ internal object GedcomCodec {
         "IMMI" -> "Immigration"
         "EMIG" -> "Emigration"
         "NATU" -> "Naturalization"
+        "PROB" -> "Probate"
+        "WILL" -> "Will"
+        "RETI" -> "Retirement"
         else -> "Event"
     }
 
@@ -591,11 +638,23 @@ internal object GedcomCodec {
             }
 
             events.forEach { ev ->
-                writeEvent(writer, ev.tag, if (ev.tag == "EVEN") ev.label else "", ev.dateRaw, ev.place, ev.description)
+                writeEvent(
+                    writer = writer,
+                    tag = ev.tag,
+                    type = if (ev.tag == "EVEN") ev.label else "",
+                    date = ev.dateRaw,
+                    place = ev.place,
+                    desc = ev.description,
+                    sourceId = ev.sourceId,
+                    attribution = ev.attribution,
+                )
             }
             famcIds.forEach { famId -> writer.write("1 FAMC $famId\n") }
             famsIds.forEach { famId -> writer.write("1 FAMS $famId\n") }
-            notes.forEach { note -> writeMultilineTag(writer, 1, "NOTE", note.text) }
+            notes.forEach { note ->
+                writeMultilineTag(writer, 1, "NOTE", note.text)
+                writeSubSource(writer, 2, note.sourceId, note.attribution)
+            }
             personSourceIdsProvider(person.id).forEach { sid ->
                 writer.write("1 SOUR $sid\n")
             }
@@ -616,12 +675,24 @@ internal object GedcomCodec {
             family.wifeId?.let { writer.write("1 WIFE $it\n") }
             family.childIds.forEach { writer.write("1 CHIL $it\n") }
             if (family.marriageDate.isNotBlank() || family.marriagePlace.isNotBlank()) {
-                writeEvent(writer, "MARR", "", family.marriageDate, family.marriagePlace, "")
+                writeEvent(
+                    writer = writer,
+                    tag = "MARR",
+                    type = "",
+                    date = family.marriageDate,
+                    place = family.marriagePlace,
+                    desc = "",
+                    sourceId = family.marriageSourceId,
+                    attribution = family.marriageAttribution,
+                )
             }
             if (family.divorced) {
                 writeEvent(writer, "DIV", "", family.divorceDate, "", "")
             }
-            notes.forEach { note -> writeMultilineTag(writer, 1, "NOTE", note.text) }
+            notes.forEach { note ->
+                writeMultilineTag(writer, 1, "NOTE", note.text)
+                writeSubSource(writer, 2, note.sourceId, note.attribution)
+            }
         }
 
         forEachSource { src ->
@@ -685,12 +756,33 @@ internal object GedcomCodec {
         return parts.joinToString(" ").ifBlank { person.fullName }
     }
 
-    private fun writeEvent(writer: BufferedWriter, tag: String, type: String, date: String, place: String, desc: String) {
+    private fun writeEvent(
+        writer: BufferedWriter,
+        tag: String,
+        type: String,
+        date: String,
+        place: String,
+        desc: String,
+        sourceId: String = "",
+        attribution: String = "",
+    ) {
         writer.write("1 $tag\n")
         if (type.isNotBlank()) writer.write("2 TYPE ${escapeGedcom7(type)}\n")
         if (date.isNotBlank()) writer.write("2 DATE ${escapeGedcom7(date)}\n")
         if (place.isNotBlank()) writer.write("2 PLAC ${escapeGedcom7(place)}\n")
         if (desc.isNotBlank()) writeMultilineTag(writer, 2, "NOTE", desc)
+        writeSubSource(writer, 2, sourceId, attribution)
+    }
+
+    private fun writeSubSource(writer: BufferedWriter, level: Int, sourceId: String, attribution: String) {
+        val sid = sourceId.trim()
+        val attr = attribution.trim()
+        if (sid.isNotBlank()) {
+            writer.write("$level SOUR $sid\n")
+            if (attr.isNotBlank()) writer.write("${level + 1} PAGE ${escapeGedcom7(attr)}\n")
+        } else if (attr.isNotBlank()) {
+            writer.write("$level SOUR ${escapeGedcom7(attr)}\n")
+        }
     }
 
     private fun writeMultilineTag(writer: BufferedWriter, level: Int, tag: String, text: String) {

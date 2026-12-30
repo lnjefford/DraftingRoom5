@@ -503,8 +503,17 @@ internal object GenealogyAiResearchEngine {
             sb.appendLine("- Siblings: ${detail.siblings.take(6).joinToString { "${it.fullName} (${it.lifespanLabel})" }}")
         }
         if (detail.events.isNotEmpty()) {
-            val evSummary = detail.events.take(6).joinToString("; ") { "${it.label} ${it.dateRaw} ${it.place}".trim() }
-            sb.appendLine("- Recorded events: $evSummary")
+            sb.appendLine("- Recorded events:")
+            detail.events.take(18).forEach { ev ->
+                val idTag = if (ev.id > 0L) "[Event id=${ev.id}]" else if (!ev.familyId.isNullOrBlank()) "[Marriage]" else "[Event]"
+                val parts = listOf(
+                    ev.dateRaw.takeIf { it.isNotBlank() },
+                    ev.place.takeIf { it.isNotBlank() },
+                    ev.description.takeIf { it.isNotBlank() }?.take(220),
+                    ev.attribution.takeIf { it.isNotBlank() }?.let { "Source: $it" },
+                ).filterNotNull().joinToString(" | ")
+                sb.appendLine("  $idTag ${ev.label} (${ev.tag}): ${parts.ifBlank { "no details" }}")
+            }
         }
         if (detail.notes.isNotEmpty()) {
             sb.appendLine("- Notes:")
@@ -512,7 +521,8 @@ internal object GenealogyAiResearchEngine {
             detail.notes.forEach { n ->
                 if (remaining <= 0) return@forEach
                 val slice = n.text.take(remaining)
-                sb.appendLine("  [Note id=${n.id}]")
+                val attrTag = if (n.attribution.isNotBlank()) " attribution=\"${n.attribution}\"" else ""
+                sb.appendLine("  [Note id=${n.id}$attrTag]")
                 sb.appendLine(slice)
                 remaining -= slice.length
             }
@@ -521,11 +531,12 @@ internal object GenealogyAiResearchEngine {
 
     internal fun buildGeminiPrompt(detail: GenealogyPersonDetail, findings: List<ArchiveFinding>): String {
         val sb = StringBuilder()
-        sb.appendLine("You are a rigorous forensic genealogist validating records and cleaning typos for a family tree.")
+        sb.appendLine("You are a rigorous forensic genealogist validating records, structuring timelines, and cleaning typos for a family tree.")
         sb.appendLine("Use Google Search to check public genealogical records (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) for this person, and cross-check parents/spouses/locations to avoid namesakes.")
-        sb.appendLine("NEVER invent facts. Do TWO things:")
-        sb.appendLine("1) Propose verified missing or corrected facts/images backed by concrete supporting evidence and source URLs.")
-        sb.appendLine("2) Audit ALL existing fields — name, birth/death/burial, RECORDED EVENTS (including marriage dates & places like '!st Baptist Church' -> '1st Baptist Church'), and ALL notes — for clear typos, Shift-key glitches, OCR errors, stray characters (e.g. '2010l', 'Cemetary'), awkward spacing, repeated spaces, excessive blank lines, or broken mid-sentence hard-wrapped newlines from old GEDCOM exports, while strictly preserving all factual & historical meaning.")
+        sb.appendLine("NEVER invent facts. Do THREE things so this person's record is as clean and discretely documented as possible:")
+        sb.appendLine("1) Propose verified missing or corrected facts, discrete life events, and images backed by concrete supporting evidence and source URLs.")
+        sb.appendLine("2) Log discrete life events and move event-specific details out of general notes into those events: whenever existing notes OR verified records describe specific dated/located life events (Census, Residence, Occupation, Military Service, Education, Baptism, Christening, Marriage, Immigration, Emigration, Naturalization, Burial, Probate, Will, Land/Homestead, Church/Community role, or details about Birth/Death), create structured entries in \"events\" (or enrich an existing [Event id=...] via \"eventUpdates\") with the relevant note details moved into each event's \"description\" (and optional \"attribution\" if the note cites a source). Then update \"cleanedNotes\" so general notes keep ONLY non-event biographical context without duplicating moved event facts, or put a note's ID in \"deletedNoteIds\" if 100% of that note's facts were moved into discrete events/vital fields. NEVER discard any factual detail — every fact removed from a note MUST be preserved inside an event description or vital field.")
+        sb.appendLine("3) Audit ALL existing fields — name, birth/death/burial, recorded events (including marriage dates & places like '!st Baptist Church' -> '1st Baptist Church'), and remaining notes — for clear typos, Shift-key glitches, OCR errors, stray characters (e.g. '2010l', 'Cemetary'), awkward spacing, repeated spaces, excessive blank lines, or broken mid-sentence hard-wrapped newlines from old GEDCOM exports.")
         sb.appendLine()
         appendPersonContext(sb, "TARGET PERSON", detail)
         sb.appendLine()
@@ -541,8 +552,8 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts or exact typo/formatting fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"cleaned full text of that note\"}], \"note\": \"\"}]}.")
-        sb.appendLine("Only populate fields that are new or corrected. When cleaning notes (weird spacing, broken newlines, typos), use cleanedNotes with exact noteId values (or cleanedNote if there is only one note) and keep paragraphs clean with single spaces and proper line breaks. Leave \"note\" EMPTY for typo/formatting/date/place fixes — only put genuine new biographical facts in \"note\", NEVER edit logs. For internal typo or formatting fixes, leave \"sourceUrl\" empty and set \"sourceName\" to \"Record Cleanup\".")
+        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts, events structured, or exact typo/formatting fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"events\": [{\"label\": \"Census\", \"tag\": \"CENS\", \"dateRaw\": \"1920\", \"place\": \"Tell City, Perry County, Indiana\", \"description\": \"Clean event-specific details moved from notes or record.\", \"attribution\": \"optional source cited in note\"}], \"eventUpdates\": [{\"eventId\": 42, \"label\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"Details moved into this existing event.\"}], \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"cleaned remaining text of that note (or empty with remove:true if 100% moved to events)\", \"remove\": false}], \"deletedNoteIds\": [124], \"note\": \"\"}]}.")
+        sb.appendLine("Only populate fields that are new, structured, or corrected. Prefer structured \"events\" and \"eventUpdates\" over dumping facts into general \"note\". Use GEDCOM dates (e.g. '14 JUN 1918', '1920', 'ABT 1852'). Keep paragraphs clean with single spaces and proper line breaks. Leave \"note\" EMPTY for typo/formatting/date/place/event-organization fixes — only put genuine general biographical context that does not fit any discrete event in \"note\", NEVER edit logs. For internal typo, formatting, or note-to-event cleanup without a new web source, leave \"sourceUrl\" empty and set \"sourceName\" to \"Record Cleanup\".")
         return sb.toString()
     }
 
@@ -554,7 +565,7 @@ internal object GenealogyAiResearchEngine {
         val sb = StringBuilder()
         sb.appendLine("You are a forensic genealogist resolving a specific timeline conflict in a family tree.")
         sb.appendLine("The user does NOT personally know this ancestor and relies on you to gather supporting facts from Google Search (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) and the person's family context.")
-        sb.appendLine("NEVER guess or fabricate dates. Only propose a corrected date/place if supported by real records or unmistakable internal evidence (such as a clear note/event in the record).")
+        sb.appendLine("NEVER guess or fabricate dates. Only propose a corrected date/place if supported by real records or unmistakable internal evidence (such as a clear note/event in the record). Log any supporting dated facts (e.g., Census, Residence, Burial, Military Service) as discrete entries in \"events\" rather than dumping them into unstructured notes.")
         sb.appendLine()
         sb.appendLine("CONFLICT TO RESOLVE:")
         sb.appendLine("- Issue: ${conflict.headline}")
@@ -571,8 +582,8 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Correct death date to 10 May 2010\", \"reasoning\": \"2-3 sentences explaining the supporting evidence (source, matching spouse/parents/location, why the recorded date was wrong)\", \"confidence\": 88, \"sourceName\": \"e.g. Find A Grave\", \"sourceUrl\": \"https://...\", \"imageUrl\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"note\": \"\"}]}.")
-        sb.appendLine("Leave \"note\" empty unless adding a genuinely new biographical fact. If you could NOT verify a reliable correction from real evidence, return a single entry with confidence 40, empty change fields, and a brief reasoning summarizing what you searched and why it remains unverified.")
+        sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Correct death date to 10 May 2010\", \"reasoning\": \"2-3 sentences explaining the supporting evidence (source, matching spouse/parents/location, why the recorded date was wrong)\", \"confidence\": 88, \"sourceName\": \"e.g. Find A Grave\", \"sourceUrl\": \"https://...\", \"imageUrl\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": [{\"label\": \"Census\", \"tag\": \"CENS\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"eventUpdates\": [], \"cleanedNotes\": [], \"deletedNoteIds\": [], \"note\": \"\"}]}.")
+        sb.appendLine("Leave \"note\" empty unless adding genuine general biographical context that does not fit an event. If you could NOT verify a reliable correction from real evidence, return a single entry with confidence 40, empty change fields, and a brief reasoning summarizing what you searched and why it remains unverified.")
         return sb.toString()
     }
 
@@ -596,7 +607,7 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON: {\"verdict\": \"MERGE\" | \"DISTINCT\" | \"UNCERTAIN\", \"confidence\": 88, \"headline\": \"short verdict title\", \"reasoning\": \"2-3 sentences citing specific matching or contradicting facts (parents, spouses, dates, places, or records)\", \"sourceName\": \"Gemini Verified or archive name\", \"sourceUrl\": \"optional https url\", \"profileAChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\"}, \"profileBChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\"}}.")
+        sb.appendLine("Return ONLY raw valid JSON: {\"verdict\": \"MERGE\" | \"DISTINCT\" | \"UNCERTAIN\", \"confidence\": 88, \"headline\": \"short verdict title\", \"reasoning\": \"2-3 sentences citing specific matching or contradicting facts (parents, spouses, dates, places, or records)\", \"sourceName\": \"Gemini Verified or archive name\", \"sourceUrl\": \"optional https url\", \"profileAChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": []}, \"profileBChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": []}}.")
         sb.appendLine("If they are DISTINCT people and a date or place was mistakenly conflated onto either Profile A or Profile B (for example, an aunt given her niece's birth date), populate ONLY the corrected verified fields inside profileAChanges and/or profileBChanges so the user can clean them up in one tap. Leave empty objects if no field corrections are verified.")
         return sb.toString()
     }
@@ -1194,7 +1205,7 @@ internal object GenealogyAiResearchEngine {
                   "deathDate": "", "deathPlace": "",
                   "burialDate": "", "burialPlace": "",
                   "marriageDate": "", "marriagePlace": "",
-                  "events": [{"label": "Military Service", "dateRaw": "1943", "place": "", "description": "Served in US Army"}]
+                  "events": [{"label": "Military Service", "tag": "EVEN", "dateRaw": "1943", "place": "", "description": "Served in US Army"}]
                 }
               ],
               "newRelatives": [
@@ -1216,9 +1227,51 @@ internal object GenealogyAiResearchEngine {
         )
         sb.appendLine("Rules:")
         sb.appendLine("- Include EVERY existing family member ID genuinely confirmed in the source in mentionedExistingIds (e.g., if this is the grandfather's obituary, include the grandfather's ID plus every spouse/child/grandchild/parent/sibling named).")
+        sb.appendLine("- Log EVERY discrete dated or located life fact mentioned in the source (Residence, Census, Occupation, Military Service, Education, Baptism, Burial, Immigration, Church/Community role, etc.) as structured entries inside \"events\" with clean details in each event's \"description\".")
         sb.appendLine("- Only emit an existingPersonUpdates entry when the source adds genuinely NEW or CORRECTED information, an event, a portrait/headstone image, OR when this person is the primary subject of the document (so the archived source is linked to them).")
         sb.appendLine("- Only emit a newRelatives entry when the person is clearly named in the source AND does NOT already appear in EXISTING FAMILY TREE MEMBERS above.")
         return sb.toString()
+    }
+
+    private fun sanitizeEventsJsonArray(eventsArr: JSONArray?): JSONArray {
+        val cleanEvents = JSONArray()
+        if (eventsArr == null) return cleanEvents
+        for (e in 0 until eventsArr.length()) {
+            val ev = eventsArr.optJSONObject(e) ?: continue
+            val label = ev.optString("label").trim()
+            if (label.isBlank()) continue
+            val cleaned = JSONObject().apply {
+                put("label", label)
+                ev.optString("tag").trim().uppercase().takeIf { it.length == 4 }?.let { put("tag", it) }
+                ev.optString("dateRaw").trim().takeIf { it.isNotBlank() }?.let { put("dateRaw", it) }
+                ev.optString("place").trim().takeIf { it.isNotBlank() }?.let { put("place", it) }
+                GenealogyGraph.cleanNoteText(ev.optString("description")).takeIf { it.isNotBlank() }?.let { put("description", it) }
+                ev.optString("attribution").trim().takeIf { it.isNotBlank() }?.let { put("attribution", it) }
+            }
+            cleanEvents.put(cleaned)
+        }
+        return cleanEvents
+    }
+
+    private fun sanitizeEventUpdatesJsonArray(updatesArr: JSONArray?): JSONArray {
+        val cleanUpdates = JSONArray()
+        if (updatesArr == null) return cleanUpdates
+        for (e in 0 until updatesArr.length()) {
+            val ev = updatesArr.optJSONObject(e) ?: continue
+            val eventId = ev.optLong("eventId", -1L)
+            if (eventId <= 0L) continue
+            val cleaned = JSONObject().apply {
+                put("eventId", eventId)
+                ev.optString("label").trim().takeIf { it.isNotBlank() }?.let { put("label", it) }
+                ev.optString("tag").trim().uppercase().takeIf { it.length == 4 }?.let { put("tag", it) }
+                ev.optString("dateRaw").trim().takeIf { it.isNotBlank() }?.let { put("dateRaw", it) }
+                ev.optString("place").trim().takeIf { it.isNotBlank() }?.let { put("place", it) }
+                GenealogyGraph.cleanNoteText(ev.optString("description")).takeIf { it.isNotBlank() }?.let { put("description", it) }
+                ev.optString("attribution").trim().takeIf { it.isNotBlank() }?.let { put("attribution", it) }
+            }
+            if (cleaned.length() > 1) cleanUpdates.put(cleaned)
+        }
+        return cleanUpdates
     }
 
     internal fun parseSourceMiningResponse(
@@ -1264,16 +1317,8 @@ internal object GenealogyAiResearchEngine {
                     "aka", "birthDate", "birthPlace", "deathDate", "deathPlace",
                     "burialDate", "burialPlace", "marriageDate", "marriagePlace",
                 ).forEach { key -> item.optString(key).trim().takeIf { it.isNotBlank() }?.let { changes.put(key, it) } }
-                val eventsArr = item.optJSONArray("events")
-                if (eventsArr != null && eventsArr.length() > 0) {
-                    val cleanEvents = JSONArray()
-                    for (e in 0 until eventsArr.length()) {
-                        val ev = eventsArr.optJSONObject(e) ?: continue
-                        val label = ev.optString("label").trim()
-                        if (label.isNotBlank()) cleanEvents.put(ev)
-                    }
-                    if (cleanEvents.length() > 0) changes.put("events", cleanEvents)
-                }
+                val cleanEvents = sanitizeEventsJsonArray(item.optJSONArray("events"))
+                if (cleanEvents.length() > 0) changes.put("events", cleanEvents)
                 attachArchiveMeta(changes)
                 val imgUrl = item.optString("imageUrl").trim().takeIf { it.startsWith("https://") }
                 proposals.add(
@@ -1381,6 +1426,7 @@ internal object GenealogyAiResearchEngine {
             val headline = obj.optString("headline").takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val reasoning = obj.optString("reasoning").takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val confidence = obj.optInt("confidence", 0)
+            val deletedNoteIds = LinkedHashSet<Long>()
             val changes = JSONObject().apply {
                 listOf(
                     "givenName", "surname", "aka",
@@ -1388,6 +1434,13 @@ internal object GenealogyAiResearchEngine {
                     "burialDate", "burialPlace", "marriageDate", "marriagePlace",
                     "mediaTitle", "note",
                 ).forEach { key -> obj.optString(key).takeIf { it.isNotBlank() }?.let { put(key, it) } }
+
+                val cleanEvents = sanitizeEventsJsonArray(obj.optJSONArray("events"))
+                if (cleanEvents.length() > 0) put("events", cleanEvents)
+
+                val cleanUpdates = sanitizeEventUpdatesJsonArray(obj.optJSONArray("eventUpdates"))
+                if (cleanUpdates.length() > 0) put("eventUpdates", cleanUpdates)
+
                 obj.optString("cleanedNote").takeIf { it.isNotBlank() }?.let {
                     put("cleanedNote", GenealogyGraph.cleanNoteText(it))
                 }
@@ -1396,22 +1449,42 @@ internal object GenealogyAiResearchEngine {
                     for (n in 0 until notesArr.length()) {
                         val item = notesArr.optJSONObject(n) ?: continue
                         val nid = item.optLong("noteId", -1L)
+                        val shouldRemove = item.optBoolean("remove", false)
                         val text = GenealogyGraph.cleanNoteText(item.optString("text"))
-                        if (nid > 0L && text.isNotBlank()) {
-                            cleanedArr.put(JSONObject().put("noteId", nid).put("text", text))
+                        if (nid > 0L) {
+                            if (shouldRemove || text.isBlank()) {
+                                deletedNoteIds.add(nid)
+                            } else {
+                                cleanedArr.put(JSONObject().put("noteId", nid).put("text", text))
+                            }
                         }
                     }
                     if (cleanedArr.length() > 0) put("cleanedNotes", cleanedArr)
                 }
+                obj.optJSONArray("deletedNoteIds")?.let { delArr ->
+                    for (n in 0 until delArr.length()) {
+                        val nid = delArr.optLong(n, -1L)
+                        if (nid > 0L) deletedNoteIds.add(nid)
+                    }
+                }
+                if (deletedNoteIds.isNotEmpty()) {
+                    put("deletedNoteIds", JSONArray().apply { deletedNoteIds.forEach { put(it) } })
+                }
             }
             val rawUrl = obj.optString("sourceUrl").takeIf { it.startsWith("http") }
             val rawSource = obj.optString("sourceName").takeIf { it.isNotBlank() }
-            val isInternalCleanup = changes.has("cleanedNote") ||
-                changes.has("cleanedNotes") ||
-                headline.contains("typo", ignoreCase = true) ||
-                headline.contains("spelling", ignoreCase = true) ||
-                headline.contains("formatting", ignoreCase = true) ||
-                rawSource.equals("Record Cleanup", ignoreCase = true)
+            val isInternalCleanup = rawUrl == null && (
+                changes.has("cleanedNote") ||
+                    changes.has("cleanedNotes") ||
+                    changes.has("deletedNoteIds") ||
+                    changes.has("eventUpdates") ||
+                    headline.contains("typo", ignoreCase = true) ||
+                    headline.contains("spelling", ignoreCase = true) ||
+                    headline.contains("formatting", ignoreCase = true) ||
+                    headline.contains("organize", ignoreCase = true) ||
+                    headline.contains("move note", ignoreCase = true) ||
+                    rawSource.equals("Record Cleanup", ignoreCase = true)
+                )
             AiValidationProposal(
                 headline = headline,
                 reasoning = reasoning,

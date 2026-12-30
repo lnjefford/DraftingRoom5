@@ -157,6 +157,8 @@ internal data class GenealogyFamily(
     val marriageMonth: Int? = null,
     val marriageDay: Int? = null,
     val marriagePlace: String = "",
+    val marriageAttribution: String = "",
+    val marriageSourceId: String = "",
     val divorced: Boolean = false,
     val divorceDate: String = "",
     val childIds: List<String> = emptyList(),
@@ -174,13 +176,48 @@ internal data class GenealogyEvent(
     val day: Int? = null,
     val place: String = "",
     val description: String = "",
+    val attribution: String = "",
+    val sourceId: String = "",
 )
 
 internal data class GenealogyNote(
     val id: Long = 0L,
     val ownerId: String,
     val text: String,
+    val attribution: String = "",
+    val sourceId: String = "",
 )
+
+internal data class ManualAttribution(
+    val label: String = DEFAULT_LABEL,
+    val sourceId: String = "",
+    val detail: String = "",
+    val url: String = "",
+) {
+    val displayLabel: String
+        get() {
+            val base = label.trim().ifBlank { DEFAULT_LABEL }
+            val extra = detail.trim()
+            return if (extra.isNotBlank() && !base.contains(extra, ignoreCase = true)) "$base · $extra" else base
+        }
+
+    val isSelf: Boolean
+        get() = sourceId == SELF_SOURCE_ID ||
+            (sourceId.isBlank() && label.trim().let { it.isEmpty() || it.equals(DEFAULT_LABEL, ignoreCase = true) })
+
+    companion object {
+        const val DEFAULT_LABEL = "Me"
+        const val SELF_SOURCE_ID = "@S_SELF@"
+        val ME = ManualAttribution(label = DEFAULT_LABEL, sourceId = SELF_SOURCE_ID)
+
+        fun selfFor(rootPersonName: String?, detail: String = ""): ManualAttribution =
+            ManualAttribution(
+                label = rootPersonName?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_LABEL,
+                sourceId = SELF_SOURCE_ID,
+                detail = detail.trim(),
+            )
+    }
+}
 
 internal data class GenealogyMedia(
     val id: Long = 0L,
