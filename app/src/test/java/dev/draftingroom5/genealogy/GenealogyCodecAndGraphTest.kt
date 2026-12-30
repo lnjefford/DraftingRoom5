@@ -530,4 +530,100 @@ class GenealogyCodecAndGraphTest {
         assertEquals("@S3@", parsedFamily?.marriageSourceId)
         assertEquals("Family Bible", parsedFamily?.marriageAttribution)
     }
+
+    @Test
+    fun `conflict resolution options prioritize removing unsupported birth date and offer ABT death year`() {
+        val nellie = GenealogyPerson(
+            id = "@I99@",
+            fullName = "Nellie D Barnard",
+            givenName = "Nellie D",
+            surname = "Barnard",
+            sex = "F",
+            birthDate = "ABT 1897",
+            birthYear = 1897,
+            deathDate = "3 FEB 1896",
+            deathYear = 1896,
+            deathMonth = 2,
+            deathDay = 3,
+        )
+        val proposal = GenealogyProposal(
+            id = "conflict:nellie",
+            kind = ProposalKind.CONFLICT,
+            personId = nellie.id,
+            personName = "Nellie D Barnard (1897–1896)",
+            confidence = 95,
+            sourceName = "Gemini Checked",
+            headline = "Death (1896) precedes birth (1897)",
+            reasoning = "Recorded death is earlier than recorded birth.",
+        )
+
+        val options = buildConflictResolutionOptions(nellie, proposal)
+        assertTrue(options.size >= 4)
+        assertEquals("Remove birth date", options.first().label)
+        assertTrue(options.first().clearBirthDate)
+        assertTrue(options.first().recommended)
+        assertTrue(options.any { it.birthDate == "ABT 1896" })
+        assertTrue(options.any { it.birthDate == "BEF 1896" })
+        assertTrue(options.any { it.clearDeathDate })
+
+        // AI-suggested resolution should appear first and deduplicate matching deterministic entry
+        val withAiJson = proposal.copy(
+            proposedChangesJson = """{"resolutions":[{"label":"Set birth to ABT 1896 (stillbirth)","detail":"Match confirmed death year.","birthDate":"ABT 1896"}]}""",
+        )
+        val merged = buildConflictResolutionOptions(nellie, withAiJson)
+        assertTrue(merged.first().fromAi)
+        assertEquals("ABT 1896", merged.first().birthDate)
+        assertEquals(1, merged.count { it.birthDate == "ABT 1896" })
+    }
+
+    @Test
+    fun `gemini validation parser extracts clearBirthDate, resolutions, and directed prompts include user tweak`() {
+        val rawResponse = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [{
+                    "text": "{\"proposals\":[{\"headline\":\"Confirm death 3 Feb 1896 and remove unsupported birth\",\"reasoning\":\"Burial confirms death on 3 Feb 1896; birth ABT 1897 has no support.\",\"confidence\":88,\"sourceName\":\"Find A Grave\",\"sourceUrl\":\"https://findagrave.com/123\",\"clearBirthDate\":true,\"deathDate\":\"3 FEB 1896\",\"resolutions\":[{\"label\":\"Remove birth date\",\"detail\":\"Clear ABT 1897.\",\"clearBirthDate\":true},{\"label\":\"Set birth to ABT 1896\",\"detail\":\"Infant death.\",\"birthDate\":\"ABT 1896\"}]}]}"
+                  }]
+                }
+              }]
+            }
+        """.trimIndent()
+        val parsed = GenealogyAiResearchEngine.parseGeminiValidationResponse(rawResponse)
+        assertEquals(1, parsed.size)
+        val changes = parsed.first().proposedChanges
+        assertTrue(changes.optBoolean("clearBirthDate"))
+        assertEquals("3 FEB 1896", changes.optString("deathDate"))
+        assertEquals(2, changes.optJSONArray("resolutions")?.length())
+
+        val detail = GenealogyPersonDetail(
+            person = GenealogyPerson("@I99@", "Nellie D Barnard", "Nellie D", "Barnard", birthDate = "ABT 1897", deathDate = "3 FEB 1896"),
+            parents = emptyList(),
+            spouseGroups = emptyList(),
+            siblings = emptyList(),
+            events = emptyList(),
+            notes = emptyList(),
+            media = emptyList(),
+            sources = emptyList(),
+        )
+        val existingProposal = GenealogyProposal(
+            id = "ev:1",
+            kind = ProposalKind.EVIDENCE,
+            personId = "@I99@",
+            personName = "Nellie D Barnard",
+            confidence = 85,
+            sourceName = "Find A Grave",
+            headline = "Add burial event",
+            reasoning = "Buried at Eden Cemetery.",
+            proposedChangesJson = """{"burialPlace":"Eden Cemetery"}""",
+        )
+        val revPrompt = GenealogyAiResearchEngine.buildProposalRevisionPrompt(
+            detail = detail,
+            currentProposal = existingProposal,
+            userDirection = "Keep the burial event, and also remove the birth date.",
+        )
+        assertTrue(revPrompt.contains("USER DIRECTION / TWEAK REQUESTED:"))
+        assertTrue(revPrompt.contains("Keep the burial event, and also remove the birth date."))
+        assertTrue(revPrompt.contains("Eden Cemetery"))
+    }
 }

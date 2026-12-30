@@ -217,14 +217,24 @@ internal object GenealogyAiResearchEngine {
         ResearchRunReport(1, 0, added, usedGemini = apiKey != null)
     }
 
+    private fun hasActionableMutation(changes: JSONObject): Boolean {
+        val keys = changes.keys()
+        while (keys.hasNext()) {
+            if (keys.next() != "resolutions") return true
+        }
+        return false
+    }
+
     /**
      * Investigates a local timeline conflict using open archives + Gemini Flash with Google Search grounding.
-     * Downloads verified sources locally, mines related family facts, and inserts actionable Evidence fixes.
+     * Downloads verified sources locally, mines related family facts, and inserts actionable Evidence fixes
+     * or attaches pragmatic resolution options to the conflict card.
      */
     suspend fun investigateConflict(
         context: Context,
         db: GenealogyDatabase,
         proposal: GenealogyProposal,
+        userDirection: String = "",
     ): ResearchRunReport = withContext(Dispatchers.IO) {
         val detail = db.getPersonDetail(proposal.personId)
             ?: return@withContext ResearchRunReport(0, 0, 0, false, "Person not found.")
@@ -237,8 +247,9 @@ internal object GenealogyAiResearchEngine {
                 error = "Add your Gemini API key in Genealogy → Settings to investigate conflicts with AI.",
             )
 
+        val cleanDirection = userDirection.trim()
         val findings = GenealogyExternalArchives.searchAllOpenArchives(detail.person)
-        val prompt = buildConflictInvestigationPrompt(detail, proposal, findings)
+        val prompt = buildConflictInvestigationPrompt(detail, proposal, findings, cleanDirection)
         val result = runCatching { evaluateWithGeminiDetailed(apiKey, prompt) }
         if (result.isFailure) {
             val msg = result.exceptionOrNull()?.message ?: "Gemini request failed."
@@ -246,40 +257,54 @@ internal object GenealogyAiResearchEngine {
         }
 
         val (proposals, citations) = result.getOrDefault(emptyList<AiValidationProposal>() to emptyList())
-        val actionable = proposals.filter { it.confidence >= 65 && it.proposedChanges.length() > 0 }
+        val actionable = proposals.filter { it.confidence >= 65 && hasActionableMutation(it.proposedChanges) }
         val enriched = archiveAndMineSources(db, apiKey, detail.person, actionable, citations)
         val added = saveEvidenceProposals(db, detail.person, enriched)
         db.markResearched(detail.person.id)
 
         if (added > 0) {
             db.markProposalResolved(proposal.id)
+            val msg = if (cleanDirection.isNotBlank()) {
+                "AI created a directed fix for ${detail.person.fullName} — review & approve above."
+            } else {
+                "AI found supporting evidence for ${detail.person.fullName} — review & approve the fix above."
+            }
             ResearchRunReport(
                 peopleChecked = 1,
                 localAuditAdded = 0,
                 proposalsAdded = added,
                 usedGemini = true,
                 conflictsResolved = 1,
-                summary = "AI found supporting evidence for ${detail.person.fullName} — review & approve the fix above.",
+                summary = msg,
             )
         } else {
-            val note = proposals.firstOrNull()?.reasoning?.takeIf { it.isNotBlank() }
+            val first = proposals.firstOrNull()
+            val note = first?.reasoning?.takeIf { it.isNotBlank() }
                 ?: "AI searched live web records and open archives but could not confirm a definitive replacement date yet."
-            val url = proposals.firstOrNull()?.sourceUrl.orEmpty()
-            val src = proposals.firstOrNull()?.sourceName?.takeIf { it.isNotBlank() } ?: "Gemini Checked"
+            val url = first?.sourceUrl.orEmpty()
+            val src = first?.sourceName?.takeIf { it.isNotBlank() } ?: "Gemini Checked"
+            val resolutionsArr = first?.proposedChanges?.optJSONArray("resolutions")
+            val updatedChangesJson = if (resolutionsArr != null && resolutionsArr.length() > 0) {
+                JSONObject().put("resolutions", resolutionsArr).toString()
+            } else {
+                proposal.proposedChangesJson
+            }
+            val baseReasoning = proposal.reasoning.substringBefore("\n\nAI check:").trim()
             db.updateProposalAnalysis(
                 proposalId = proposal.id,
                 headline = proposal.headline,
-                reasoning = "${proposal.reasoning}\n\nAI check: $note",
+                reasoning = "$baseReasoning\n\nAI check: $note",
                 confidence = proposal.confidence,
                 sourceName = if (src == "Gemini Research") "Gemini Checked" else "$src · Checked",
                 sourceUrl = url.ifBlank { proposal.sourceUrl },
+                proposedChangesJson = updatedChangesJson,
             )
             ResearchRunReport(
                 peopleChecked = 1,
                 localAuditAdded = 0,
                 proposalsAdded = 0,
                 usedGemini = true,
-                summary = "AI checked ${detail.person.fullName} — no definitive date confirmed yet. Notes added to card.",
+                summary = "AI checked ${detail.person.fullName} — tap Resolve on the card to apply a fix.",
             )
         }
     }
@@ -292,6 +317,7 @@ internal object GenealogyAiResearchEngine {
         context: Context,
         db: GenealogyDatabase,
         proposal: GenealogyProposal,
+        userDirection: String = "",
     ): ResearchRunReport = withContext(Dispatchers.IO) {
         val secondaryId = proposal.secondaryPersonId
             ?: return@withContext ResearchRunReport(0, 0, 0, false, "Missing secondary profile.")
@@ -308,8 +334,15 @@ internal object GenealogyAiResearchEngine {
                 error = "Add your Gemini API key in Genealogy → Settings to verify duplicates with AI.",
             )
 
+        val cleanDirection = userDirection.trim()
         val findings = GenealogyExternalArchives.searchAllOpenArchives(detailA.person)
-        val prompt = buildDuplicateVerificationPrompt(detailA, detailB, findings)
+        val prompt = buildDuplicateVerificationPrompt(
+            detailA = detailA,
+            detailB = detailB,
+            findings = findings,
+            currentProposal = if (cleanDirection.isNotBlank()) proposal else null,
+            userDirection = cleanDirection,
+        )
         val verdict = runCatching { evaluateDuplicateWithGemini(apiKey, prompt) }
         if (verdict.isFailure) {
             val msg = verdict.exceptionOrNull()?.message ?: "Gemini request failed."
@@ -323,15 +356,16 @@ internal object GenealogyAiResearchEngine {
             "DISTINCT" -> v.headline.ifBlank { "AI found distinct people — keep separate" }
             else -> v.headline.ifBlank { "AI check inconclusive — review details" }
         }
-        var resolvedUrl = v.sourceUrl
-        var sourceTitle = v.sourceName.ifBlank { "Gemini Verified" }
-        var archivePath = ""
-        var sourceMime = "text/plain"
-        var sourceExcerpt = v.reasoning
-        if (resolvedUrl.startsWith("http")) {
+        val existingObj = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
+        var resolvedUrl = v.sourceUrl.ifBlank { existingObj?.optString("resolvedSourceUrl").orEmpty().ifBlank { proposal.sourceUrl } }
+        var sourceTitle = v.sourceName.ifBlank { existingObj?.optString("sourceTitle").orEmpty().ifBlank { "Gemini Verified" } }
+        var archivePath = existingObj?.optString("sourceArchivePath").orEmpty()
+        var sourceMime = existingObj?.optString("sourceMimeType").orEmpty().ifBlank { "text/plain" }
+        var sourceExcerpt = existingObj?.optString("sourceExcerpt").orEmpty().ifBlank { v.reasoning }
+        if (v.sourceUrl.startsWith("http") && (archivePath.isBlank() || v.sourceUrl != proposal.sourceUrl)) {
             val archived = withTimeoutOrNull(12_000L) {
                 GenealogyExternalArchives.downloadAndArchiveResource(
-                    resourceUrl = resolvedUrl,
+                    resourceUrl = v.sourceUrl,
                     destDir = db.capturedSourcesDir,
                     fileStem = "dup_${detailA.person.id.trim('@')}_${System.currentTimeMillis()}",
                 )
@@ -365,13 +399,95 @@ internal object GenealogyAiResearchEngine {
         )
         val hasCleanup = (v.profileAChanges?.length() ?: 0) > 0 || (v.profileBChanges?.length() ?: 0) > 0
         val summarySuffix = if (v.verdict.equals("DISTINCT", ignoreCase = true) && hasCleanup) " — cleanup fixes ready." else "."
+        val prefix = if (cleanDirection.isNotBlank()) "Updated proposal for" else "AI verdict for"
         ResearchRunReport(
             peopleChecked = 2,
             localAuditAdded = 0,
             proposalsAdded = 0,
             usedGemini = true,
             duplicatesVerified = 1,
-            summary = "AI verdict for ${detailA.person.fullName}: ${v.verdict.lowercase().replaceFirstChar { it.uppercase() }} (${v.confidence}%)$summarySuffix",
+            summary = "$prefix ${detailA.person.fullName}: ${v.verdict.lowercase().replaceFirstChar { it.uppercase() }} (${v.confidence}%)$summarySuffix",
+        )
+    }
+
+    /**
+     * Revises an existing review proposal (Evidence, Conflict, or Duplicate) using the user's explicit
+     * natural-language direction so they can tweak what AI proposed before approving.
+     */
+    suspend fun reviseProposalWithDirection(
+        context: Context,
+        db: GenealogyDatabase,
+        proposal: GenealogyProposal,
+        userDirection: String,
+    ): ResearchRunReport = withContext(Dispatchers.IO) {
+        val cleanDirection = userDirection.trim()
+        if (cleanDirection.isBlank()) {
+            return@withContext ResearchRunReport(0, 0, 0, false, error = "Enter a direction for AI first.")
+        }
+        when (proposal.kind) {
+            ProposalKind.CONFLICT -> return@withContext investigateConflict(context, db, proposal, userDirection = cleanDirection)
+            ProposalKind.DUPLICATE -> return@withContext investigateDuplicate(context, db, proposal, userDirection = cleanDirection)
+            ProposalKind.EVIDENCE -> Unit
+        }
+
+        val detail = db.getPersonDetail(proposal.personId)
+            ?: return@withContext ResearchRunReport(0, 0, 0, false, "Person not found.")
+        val apiKey = GenealogyAiKeyStore(context).load()
+            ?: return@withContext ResearchRunReport(
+                peopleChecked = 0,
+                localAuditAdded = 0,
+                proposalsAdded = 0,
+                usedGemini = false,
+                error = "Add your Gemini API key in Genealogy → Settings to direct AI proposals.",
+            )
+
+        val prompt = buildProposalRevisionPrompt(detail, proposal, cleanDirection)
+        val result = runCatching { evaluateWithGeminiDetailed(apiKey, prompt) }
+        if (result.isFailure) {
+            val msg = result.exceptionOrNull()?.message ?: "Gemini request failed."
+            return@withContext ResearchRunReport(1, 0, 0, true, error = "AI revision failed: $msg")
+        }
+        val (proposals, citations) = result.getOrDefault(emptyList<AiValidationProposal>() to emptyList())
+        val revised = proposals.firstOrNull()
+            ?: return@withContext ResearchRunReport(1, 0, 0, true, error = "AI did not return a revised proposal. Try rephrasing your direction.")
+
+        val enrichedList = archiveAndMineSources(db, apiKey, detail.person, listOf(revised), citations)
+        val updatedProposal = enrichedList.firstOrNull() ?: revised
+        val existingObj = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
+        val mergedChanges = JSONObject(updatedProposal.proposedChanges.toString()).apply {
+            // Preserve previously downloaded offline source metadata if the revision didn't replace it.
+            listOf(
+                "resolvedSourceUrl",
+                "sourceArchivePath",
+                "sourceTitle",
+                "sourceMimeType",
+                "sourceExcerpt",
+                "linkedPersonIds",
+            ).forEach { key ->
+                if (!has(key) && existingObj != null && existingObj.has(key)) {
+                    put(key, existingObj.get(key))
+                }
+            }
+        }
+        val finalSourceName = updatedProposal.sourceName.takeIf { it.isNotBlank() && it != "Gemini Research" }
+            ?: proposal.sourceName.ifBlank { "Gemini Research" }
+        val finalSourceUrl = updatedProposal.sourceUrl.ifBlank { proposal.sourceUrl }
+
+        db.updateProposalAnalysis(
+            proposalId = proposal.id,
+            headline = updatedProposal.headline.ifBlank { proposal.headline },
+            reasoning = updatedProposal.reasoning.ifBlank { proposal.reasoning },
+            confidence = updatedProposal.confidence.coerceIn(50, 99),
+            sourceName = finalSourceName,
+            sourceUrl = finalSourceUrl,
+            proposedChangesJson = mergedChanges.toString(),
+        )
+        ResearchRunReport(
+            peopleChecked = 1,
+            localAuditAdded = 0,
+            proposalsAdded = 0,
+            usedGemini = true,
+            summary = "Updated proposal for ${detail.person.fullName} with your direction — review & approve.",
         )
     }
 
@@ -567,15 +683,25 @@ internal object GenealogyAiResearchEngine {
         detail: GenealogyPersonDetail,
         conflict: GenealogyProposal,
         findings: List<ArchiveFinding>,
+        userDirection: String = "",
     ): String {
         val sb = StringBuilder()
         sb.appendLine("You are a forensic genealogist resolving a specific timeline conflict in a family tree.")
-        sb.appendLine("The user does NOT personally know this ancestor and relies on you to gather supporting facts from Google Search (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) and the person's family context.")
-        sb.appendLine("NEVER guess or fabricate dates. Only propose a corrected date/place if supported by real records or unmistakable internal evidence (such as a clear note/event in the record). Log any supporting dated facts (e.g., Census, Residence, Burial, Military Service) as discrete entries in \"events\" rather than dumping them into unstructured notes.")
+        sb.appendLine("The user relies on you to gather supporting facts from Google Search (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) and the person's family context, AND to give a clear resolution path so records are never left stuck in conflict.")
+        sb.appendLine("NEVER fabricate exact dates. Only propose an exact replacement date if supported by real records or unmistakable internal evidence. However, if ONE date (such as death) is confirmed by records and the conflicting approximate/unsupported date (such as birth) has no record, you SHOULD either:")
+        sb.appendLine("- Propose removing the unsupported date (\"clearBirthDate\": true or \"clearDeathDate\": true) along with any confirmed supporting events (like Burial) if that cleanup is clearly justified; OR")
+        sb.appendLine("- Return ranked pragmatic options in \"resolutions\" (for example: removing the unsupported birth date, or setting birthDate to \"ABT <deathYear>\" for a possible stillbirth/infant death, or \"BEF <deathYear>\") so the user can choose in one tap.")
+        sb.appendLine("Log any supporting dated facts (e.g., Census, Residence, Burial, Military Service) as discrete entries in \"events\" rather than dumping them into unstructured notes.")
         sb.appendLine()
         sb.appendLine("CONFLICT TO RESOLVE:")
         sb.appendLine("- Issue: ${conflict.headline}")
         sb.appendLine("- Detail: ${conflict.reasoning}")
+        if (userDirection.isNotBlank()) {
+            sb.appendLine()
+            sb.appendLine("USER DIRECTION (FOLLOW THIS CAREFULLY):")
+            sb.appendLine(userDirection)
+            sb.appendLine("Apply the user's requested resolution or tweak directly in the proposal fields (using clearBirthDate/clearDeathDate, GEDCOM dates like 'ABT 1896', events, etc.) with confidence >= 80 so they can approve it right away, while still honoring factual accuracy.")
+        }
         sb.appendLine()
         appendPersonContext(sb, "PERSON WITH CONFLICT", detail)
         sb.appendLine()
@@ -588,8 +714,33 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Correct death date to 10 May 2010\", \"reasoning\": \"2-3 sentences explaining the supporting evidence (source, matching spouse/parents/location, why the recorded date was wrong)\", \"confidence\": 88, \"sourceName\": \"e.g. Find A Grave\", \"sourceUrl\": \"https://...\", \"imageUrl\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": [{\"label\": \"Census\", \"tag\": \"CENS\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"eventUpdates\": [], \"cleanedNotes\": [], \"deletedNoteIds\": [], \"note\": \"\"}]}.")
-        sb.appendLine("Leave \"note\" empty unless adding genuine general biographical context that does not fit an event. If you could NOT verify a reliable correction from real evidence, return a single entry with confidence 40, empty change fields, and a brief reasoning summarizing what you searched and why it remains unverified.")
+        sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Confirm death 3 Feb 1896 and remove unsupported birth date\", \"reasoning\": \"2-3 sentences explaining the supporting evidence and resolution\", \"confidence\": 88, \"sourceName\": \"e.g. Find A Grave\", \"sourceUrl\": \"https://...\", \"imageUrl\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": [{\"label\": \"Burial\", \"tag\": \"BURI\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"eventUpdates\": [], \"cleanedNotes\": [], \"deletedNoteIds\": [], \"resolutions\": [{\"label\": \"Remove birth date\", \"detail\": \"Keep confirmed death and clear unsupported birth date.\", \"birthDate\": \"\", \"clearBirthDate\": true, \"deathDate\": \"\", \"clearDeathDate\": false}], \"note\": \"\"}]}.")
+        sb.appendLine("Leave \"note\" empty unless adding genuine general biographical context that does not fit an event. If you could NOT confirm a single definitive fix and the user gave no specific resolution instruction, return a single entry with confidence 40, empty direct change fields, a clear reasoning summary of what was confirmed vs. unverified, and 2-3 pragmatic choices in \"resolutions\".")
+        return sb.toString()
+    }
+
+    internal fun buildProposalRevisionPrompt(
+        detail: GenealogyPersonDetail,
+        currentProposal: GenealogyProposal,
+        userDirection: String,
+    ): String {
+        val sb = StringBuilder()
+        sb.appendLine("You are a forensic genealogist revising an existing AI review proposal based on the user's explicit tweak or direction.")
+        sb.appendLine("Keep everything from the current proposal that the user did NOT ask to change, and apply the exact adjustments they requested. Use Google Search only if their direction asks to check additional facts or sources.")
+        sb.appendLine()
+        sb.appendLine("CURRENT PROPOSAL TO REVISE:")
+        sb.appendLine("- Headline: ${currentProposal.headline}")
+        sb.appendLine("- Reasoning: ${currentProposal.reasoning}")
+        sb.appendLine("- Source: ${currentProposal.sourceName}${if (currentProposal.sourceUrl.isNotBlank()) " (${currentProposal.sourceUrl})" else ""}")
+        sb.appendLine("- Current Proposed Changes JSON: ${currentProposal.proposedChangesJson}")
+        sb.appendLine()
+        sb.appendLine("USER DIRECTION / TWEAK REQUESTED:")
+        sb.appendLine(userDirection)
+        sb.appendLine()
+        appendPersonContext(sb, "TARGET PERSON", detail)
+        sb.appendLine()
+        sb.appendLine("Return ONLY raw valid JSON with ONE revised proposal: {\"proposals\": [{\"headline\": \"short updated title\", \"reasoning\": \"2-3 sentences summarizing the updated proposal and how the user's direction was applied\", \"confidence\": 88, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"events\": [{\"label\": \"\", \"tag\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\", \"attribution\": \"\"}], \"eventUpdates\": [{\"eventId\": 42, \"label\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"\", \"remove\": false}], \"deletedNoteIds\": [], \"note\": \"\"}]}.")
+        sb.appendLine("Populate ALL fields that should remain in the final proposal (omit any change the user asked to drop). Use GEDCOM dates (e.g. '3 FEB 1896', 'ABT 1896', 'BEF 1896'). Leave \"note\" empty unless genuine general biographical context belongs there.")
         return sb.toString()
     }
 
@@ -597,10 +748,23 @@ internal object GenealogyAiResearchEngine {
         detailA: GenealogyPersonDetail,
         detailB: GenealogyPersonDetail,
         findings: List<ArchiveFinding>,
+        currentProposal: GenealogyProposal? = null,
+        userDirection: String = "",
     ): String {
         val sb = StringBuilder()
         sb.appendLine("You are a forensic genealogist determining whether TWO profiles in a family tree represent the SAME person or TWO DISTINCT people.")
         sb.appendLine("Compare parents, spouses, children, siblings, dates, places, notes, and use Google Search to cross-check public records if helpful. Never guess.")
+        if (currentProposal != null && userDirection.isNotBlank()) {
+            sb.appendLine()
+            sb.appendLine("CURRENT PROPOSAL TO REVISE:")
+            sb.appendLine("- Headline: ${currentProposal.headline}")
+            sb.appendLine("- Reasoning: ${currentProposal.reasoning}")
+            sb.appendLine("- Current Proposed Changes JSON: ${currentProposal.proposedChangesJson}")
+            sb.appendLine()
+            sb.appendLine("USER DIRECTION / TWEAK REQUESTED:")
+            sb.appendLine(userDirection)
+            sb.appendLine("Honor the user's requested tweak to the verdict or to profileAChanges/profileBChanges while keeping the rest of the valid cleanup intact.")
+        }
         sb.appendLine()
         appendPersonContext(sb, "PROFILE A", detailA)
         sb.appendLine()
@@ -613,8 +777,8 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON: {\"verdict\": \"MERGE\" | \"DISTINCT\" | \"UNCERTAIN\", \"confidence\": 88, \"headline\": \"short verdict title\", \"reasoning\": \"2-3 sentences citing specific matching or contradicting facts (parents, spouses, dates, places, or records)\", \"sourceName\": \"Gemini Verified or archive name\", \"sourceUrl\": \"optional https url\", \"profileAChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": []}, \"profileBChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": []}}.")
-        sb.appendLine("If they are DISTINCT people and a date or place was mistakenly conflated onto either Profile A or Profile B (for example, an aunt given her niece's birth date), populate ONLY the corrected verified fields inside profileAChanges and/or profileBChanges so the user can clean them up in one tap. Leave empty objects if no field corrections are verified.")
+        sb.appendLine("Return ONLY raw valid JSON: {\"verdict\": \"MERGE\" | \"DISTINCT\" | \"UNCERTAIN\", \"confidence\": 88, \"headline\": \"short verdict title\", \"reasoning\": \"2-3 sentences citing specific matching or contradicting facts (parents, spouses, dates, places, or records)\", \"sourceName\": \"Gemini Verified or archive name\", \"sourceUrl\": \"optional https url\", \"profileAChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": []}, \"profileBChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": []}}.")
+        sb.appendLine("If they are DISTINCT people and a date or place was mistakenly conflated onto either Profile A or Profile B (for example, an aunt given her niece's birth date), populate ONLY the corrected verified fields (or clearBirthDate/clearDeathDate) inside profileAChanges and/or profileBChanges so the user can clean them up in one tap. Leave empty objects if no field corrections are verified.")
         return sb.toString()
     }
 
@@ -1490,6 +1654,39 @@ internal object GenealogyAiResearchEngine {
                     "mediaTitle", "note",
                 ).forEach { key -> obj.optString(key).takeIf { it.isNotBlank() }?.let { put(key, it) } }
 
+                if (obj.optBoolean("clearBirthDate", false) && !has("birthDate")) {
+                    put("clearBirthDate", true)
+                }
+                if (obj.optBoolean("clearDeathDate", false) && !has("deathDate")) {
+                    put("clearDeathDate", true)
+                }
+
+                obj.optJSONArray("resolutions")?.let { resArr ->
+                    val cleanRes = JSONArray()
+                    for (r in 0 until resArr.length().coerceAtMost(4)) {
+                        val item = resArr.optJSONObject(r) ?: continue
+                        val label = item.optString("label").trim()
+                        val detail = item.optString("detail").trim()
+                        val bDate = item.optString("birthDate").trim()
+                        val clearB = item.optBoolean("clearBirthDate", false)
+                        val dDate = item.optString("deathDate").trim()
+                        val clearD = item.optBoolean("clearDeathDate", false)
+                        if (label.isNotBlank() && (bDate.isNotBlank() || clearB || dDate.isNotBlank() || clearD)) {
+                            cleanRes.put(
+                                JSONObject().apply {
+                                    put("label", label)
+                                    if (detail.isNotBlank()) put("detail", detail)
+                                    if (bDate.isNotBlank()) put("birthDate", bDate)
+                                    if (clearB) put("clearBirthDate", true)
+                                    if (dDate.isNotBlank()) put("deathDate", dDate)
+                                    if (clearD) put("clearDeathDate", true)
+                                },
+                            )
+                        }
+                    }
+                    if (cleanRes.length() > 0) put("resolutions", cleanRes)
+                }
+
                 val cleanEvents = sanitizeEventsJsonArray(obj.optJSONArray("events"))
                 if (cleanEvents.length() > 0) put("events", cleanEvents)
 
@@ -1568,7 +1765,10 @@ internal object GenealogyAiResearchEngine {
                 "birthDate", "birthPlace", "deathDate", "deathPlace",
                 "burialDate", "burialPlace", "marriageDate", "marriagePlace",
             ).forEach { k -> obj.optString(k).trim().takeIf { it.isNotBlank() }?.let { out.put(k, it) } }
-            obj.optJSONArray("events")?.takeIf { it.length() > 0 }?.let { out.put("events", it) }
+            if (obj.optBoolean("clearBirthDate", false) && !out.has("birthDate")) out.put("clearBirthDate", true)
+            if (obj.optBoolean("clearDeathDate", false) && !out.has("deathDate")) out.put("clearDeathDate", true)
+            val cleanEv = sanitizeEventsJsonArray(obj.optJSONArray("events"))
+            if (cleanEv.length() > 0) out.put("events", cleanEv)
             return if (out.length() > 0) out else null
         }
         return DuplicateAiVerdict(
@@ -1830,6 +2030,24 @@ internal object GenealogyResearchCoordinator {
         )
     }
 
+    fun enqueueDirectedRevision(context: Context, proposal: GenealogyProposal, instruction: String) {
+        val clean = instruction.trim()
+        if (isAnyActive || clean.isBlank()) return
+        val appContext = context.applicationContext
+        activeBatchRunning = false
+        activeProposalId = proposal.id
+        activePersonId = null
+        liveStatusMessage = "Updating AI proposal for ${proposal.personName} with your direction…"
+        GenealogyResearchWorker.enqueueUserWork(
+            context = appContext,
+            mode = GenealogyResearchWorker.MODE_REFINE,
+            proposalId = proposal.id,
+            personId = proposal.personId,
+            label = proposal.personName,
+            userInstruction = clean,
+        )
+    }
+
     fun enqueuePersonResearch(context: Context, personId: String, personName: String) {
         if (isAnyActive) return
         val appContext = context.applicationContext
@@ -1885,6 +2103,12 @@ internal object GenealogyResearchCoordinator {
                     activeProposalId = proposalId
                     activePersonId = null
                     liveStatusMessage = "AI searching archives & web records for $label…"
+                }
+                GenealogyResearchWorker.MODE_REFINE -> {
+                    activeBatchRunning = false
+                    activeProposalId = proposalId
+                    activePersonId = null
+                    liveStatusMessage = "Updating AI proposal for $label with your direction…"
                 }
                 GenealogyResearchWorker.MODE_PERSON -> {
                     activeBatchRunning = false
@@ -1955,6 +2179,7 @@ internal class GenealogyResearchWorker(
         val personId = inputData.getString(KEY_PERSON_ID)
         val label = inputData.getString(KEY_LABEL).orEmpty().ifBlank { "family tree" }
         val maxPeople = inputData.getInt(KEY_MAX_PEOPLE, 5).coerceIn(1, 10)
+        val userInstruction = inputData.getString(KEY_USER_INSTRUCTION).orEmpty()
 
         val db = GenealogyDatabase.get(applicationContext)
         if (mode == MODE_PERIODIC && (!db.stats().agentEnabled || db.stats().personCount == 0)) {
@@ -1987,6 +2212,21 @@ internal class GenealogyResearchWorker(
                             ProposalKind.EVIDENCE -> GenealogyAiResearchEngine.researchPerson(applicationContext, db, proposal.personId)
                         }
                         finalMessage = report.error ?: report.summary ?: "AI check finished."
+                    }
+                    Result.success()
+                }
+                MODE_REFINE -> {
+                    val proposal = proposalId?.let { db.getProposal(it) }
+                    if (proposal == null) {
+                        finalMessage = "Item is no longer pending."
+                    } else {
+                        val report = GenealogyAiResearchEngine.reviseProposalWithDirection(
+                            context = applicationContext,
+                            db = db,
+                            proposal = proposal,
+                            userDirection = userInstruction,
+                        )
+                        finalMessage = report.error ?: report.summary ?: "AI proposal updated."
                     }
                     Result.success()
                 }
@@ -2086,6 +2326,7 @@ internal class GenealogyResearchWorker(
         internal const val MODE_PERIODIC = "periodic"
         internal const val MODE_BATCH = "batch"
         internal const val MODE_INVESTIGATE = "investigate"
+        internal const val MODE_REFINE = "refine"
         internal const val MODE_PERSON = "person"
 
         private const val KEY_MODE = "mode"
@@ -2094,6 +2335,7 @@ internal class GenealogyResearchWorker(
         private const val KEY_PERSON_ID = "person_id"
         private const val KEY_LABEL = "label"
         private const val KEY_MAX_PEOPLE = "max_people"
+        private const val KEY_USER_INSTRUCTION = "user_instruction"
 
         fun schedulePeriodic(context: Context, enabled: Boolean, replaceExisting: Boolean = true) {
             val wm = WorkManager.getInstance(context.applicationContext)
@@ -2120,6 +2362,7 @@ internal class GenealogyResearchWorker(
             personId: String? = null,
             label: String = "",
             maxPeople: Int = 5,
+            userInstruction: String? = null,
         ) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -2131,6 +2374,7 @@ internal class GenealogyResearchWorker(
                 KEY_PERSON_ID to personId,
                 KEY_LABEL to label,
                 KEY_MAX_PEOPLE to maxPeople,
+                KEY_USER_INSTRUCTION to userInstruction,
             )
             val request = OneTimeWorkRequestBuilder<GenealogyResearchWorker>()
                 .setConstraints(constraints)

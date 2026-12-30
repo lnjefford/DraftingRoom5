@@ -1489,6 +1489,54 @@ internal class GenealogyDatabase private constructor(context: Context) {
         return true
     }
 
+    fun resolveConflictProposal(
+        proposalId: String,
+        personId: String,
+        newBirthDate: String?,
+        clearBirthDate: Boolean,
+        newDeathDate: String?,
+        clearDeathDate: Boolean,
+        attribution: ManualAttribution,
+        resolutionSummary: String = "Resolved timeline conflict",
+    ): Boolean {
+        val person = getPerson(personId) ?: return false
+        var updated = person
+        if (clearBirthDate) {
+            updated = updated.copy(birthDate = "", birthYear = null, birthMonth = null, birthDay = null)
+        } else if (newBirthDate != null) {
+            val clean = newBirthDate.trim()
+            val parsed = parseGedcomDate(clean)
+            updated = updated.copy(
+                birthDate = clean,
+                birthYear = parsed.year,
+                birthMonth = parsed.month,
+                birthDay = parsed.day,
+            )
+        }
+        if (clearDeathDate) {
+            updated = updated.copy(deathDate = "", deathYear = null, deathMonth = null, deathDay = null)
+        } else if (newDeathDate != null) {
+            val clean = newDeathDate.trim()
+            val parsed = parseGedcomDate(clean)
+            updated = updated.copy(
+                deathDate = clean,
+                deathYear = parsed.year,
+                deathMonth = parsed.month,
+                deathDay = parsed.day,
+            )
+        }
+        val (attrLabel, srcId) = recordManualAttribution(
+            personIds = listOf(personId),
+            attribution = attribution,
+            actionSummary = resolutionSummary,
+        )
+        if (updated != person) {
+            updatePerson(updated, vitalAttribution = attrLabel, vitalSourceId = srcId)
+        }
+        markProposalResolved(proposalId)
+        return true
+    }
+
     private fun applyEvidenceChanges(proposal: GenealogyProposal) {
         val person = getPerson(proposal.personId) ?: return
         val changes = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrDefault(JSONObject())
@@ -1572,14 +1620,22 @@ internal class GenealogyDatabase private constructor(context: Context) {
             updated = updated.copy(fullName = rebuilt)
         }
         changes.optString("aka").takeIf { it.isNotBlank() }?.let { updated = updated.copy(aka = it) }
-        changes.optString("birthDate").takeIf { it.isNotBlank() }?.let { raw ->
-            val parsed = parseGedcomDate(raw)
-            updated = updated.copy(birthDate = raw, birthYear = parsed.year ?: updated.birthYear, birthMonth = parsed.month ?: updated.birthMonth, birthDay = parsed.day ?: updated.birthDay)
+        if (changes.optBoolean("clearBirthDate", false)) {
+            updated = updated.copy(birthDate = "", birthYear = null, birthMonth = null, birthDay = null)
+        } else {
+            changes.optString("birthDate").takeIf { it.isNotBlank() }?.let { raw ->
+                val parsed = parseGedcomDate(raw)
+                updated = updated.copy(birthDate = raw, birthYear = parsed.year, birthMonth = parsed.month, birthDay = parsed.day)
+            }
         }
         changes.optString("birthPlace").takeIf { it.isNotBlank() }?.let { updated = updated.copy(birthPlace = it) }
-        changes.optString("deathDate").takeIf { it.isNotBlank() }?.let { raw ->
-            val parsed = parseGedcomDate(raw)
-            updated = updated.copy(deathDate = raw, deathYear = parsed.year ?: updated.deathYear, deathMonth = parsed.month ?: updated.deathMonth, deathDay = parsed.day ?: updated.deathDay)
+        if (changes.optBoolean("clearDeathDate", false)) {
+            updated = updated.copy(deathDate = "", deathYear = null, deathMonth = null, deathDay = null)
+        } else {
+            changes.optString("deathDate").takeIf { it.isNotBlank() }?.let { raw ->
+                val parsed = parseGedcomDate(raw)
+                updated = updated.copy(deathDate = raw, deathYear = parsed.year, deathMonth = parsed.month, deathDay = parsed.day)
+            }
         }
         changes.optString("deathPlace").takeIf { it.isNotBlank() }?.let { updated = updated.copy(deathPlace = it) }
         changes.optString("burialDate").takeIf { it.isNotBlank() }?.let { updated = updated.copy(burialDate = it) }

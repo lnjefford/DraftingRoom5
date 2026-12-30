@@ -326,3 +326,135 @@ internal data class GenealogyStats(
     val agentEnabled: Boolean = true,
     val lastAgentRunAtMillis: Long? = null,
 )
+
+internal data class ConflictResolutionOption(
+    val label: String,
+    val detail: String,
+    val birthDate: String? = null,
+    val clearBirthDate: Boolean = false,
+    val deathDate: String? = null,
+    val clearDeathDate: Boolean = false,
+    val recommended: Boolean = false,
+    val fromAi: Boolean = false,
+)
+
+internal fun buildConflictResolutionOptions(
+    person: GenealogyPerson,
+    proposal: GenealogyProposal,
+): List<ConflictResolutionOption> {
+    val out = mutableListOf<ConflictResolutionOption>()
+    val seenKeys = HashSet<String>()
+
+    fun addIfNew(opt: ConflictResolutionOption) {
+        val key = "${opt.clearBirthDate}|${opt.birthDate.orEmpty().uppercase(Locale.ROOT)}|${opt.clearDeathDate}|${opt.deathDate.orEmpty().uppercase(Locale.ROOT)}"
+        if (seenKeys.add(key)) out.add(opt)
+    }
+
+    // 1. Any AI-recommended resolution options stored on the conflict card
+    val changesObj = runCatching { org.json.JSONObject(proposal.proposedChangesJson) }.getOrNull()
+    changesObj?.optJSONArray("resolutions")?.let { arr ->
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val label = item.optString("label").trim().ifBlank { continue }
+            val detail = item.optString("detail").trim()
+            val bDate = item.optString("birthDate").trim().takeIf { it.isNotBlank() }
+            val clearB = item.optBoolean("clearBirthDate", false)
+            val dDate = item.optString("deathDate").trim().takeIf { it.isNotBlank() }
+            val clearD = item.optBoolean("clearDeathDate", false)
+            if (bDate != null || clearB || dDate != null || clearD) {
+                addIfNew(
+                    ConflictResolutionOption(
+                        label = label,
+                        detail = detail.ifBlank { "Suggested by AI review." },
+                        birthDate = bDate,
+                        clearBirthDate = clearB,
+                        deathDate = dDate,
+                        clearDeathDate = clearD,
+                        recommended = i == 0,
+                        fromAi = true,
+                    ),
+                )
+            }
+        }
+    }
+
+    // 2. Smart deterministic options based on the person's recorded birth/death dates
+    val bParsed = parseGedcomDate(person.birthDate)
+    val dParsed = parseGedcomDate(person.deathDate)
+    val birthYear = person.birthYear ?: bParsed.year
+    val deathYear = person.deathYear ?: dParsed.year
+    val birthLabel = person.birthDate.ifBlank { birthYear?.toString().orEmpty() }
+    val deathLabel = person.deathDate.ifBlank { deathYear?.toString().orEmpty() }
+    val deathPrecedesBirth = (birthYear != null && deathYear != null && deathYear < birthYear) ||
+        proposal.headline.contains("precedes birth", ignoreCase = true)
+
+    val deterministic = mutableListOf<ConflictResolutionOption>()
+    if (deathPrecedesBirth && deathYear != null) {
+        val birthApprox = bParsed.approximate || (person.birthDay == null && person.deathDay != null)
+        val deathApprox = dParsed.approximate || (person.deathDay == null && person.birthDay != null)
+        val aiAlreadyRecommended = out.any { it.recommended }
+
+        val removeBirthOpt = ConflictResolutionOption(
+            label = "Remove birth date",
+            detail = "Keep death ($deathLabel) and clear conflicting birth${if (birthLabel.isNotBlank()) " ($birthLabel)" else ""}.",
+            clearBirthDate = true,
+            recommended = !aiAlreadyRecommended && (birthApprox || !deathApprox),
+        )
+        val abtSameYearOpt = ConflictResolutionOption(
+            label = "Set birth to ABT $deathYear",
+            detail = "Estimate birth in same year as death (for example, an infant death or stillbirth).",
+            birthDate = "ABT $deathYear",
+            recommended = false,
+        )
+        val befDeathOpt = ConflictResolutionOption(
+            label = "Set birth to BEF $deathYear",
+            detail = "Record birth as occurring before death year $deathYear.",
+            birthDate = "BEF $deathYear",
+            recommended = false,
+        )
+        val removeDeathOpt = ConflictResolutionOption(
+            label = "Remove death date",
+            detail = "Keep birth ($birthLabel) and clear conflicting death ($deathLabel).",
+            clearDeathDate = true,
+            recommended = !aiAlreadyRecommended && deathApprox && !birthApprox,
+        )
+
+        if (removeDeathOpt.recommended) {
+            deterministic.add(removeDeathOpt)
+            deterministic.add(removeBirthOpt)
+        } else {
+            deterministic.add(removeBirthOpt)
+            deterministic.add(abtSameYearOpt)
+            deterministic.add(befDeathOpt)
+            deterministic.add(removeDeathOpt)
+        }
+        if (removeDeathOpt.recommended) {
+            deterministic.add(abtSameYearOpt)
+            deterministic.add(befDeathOpt)
+        }
+    } else {
+        if (birthLabel.isNotBlank()) {
+            deterministic.add(
+                ConflictResolutionOption(
+                    label = "Remove birth date",
+                    detail = "Clear recorded birth date ($birthLabel).",
+                    clearBirthDate = true,
+                    recommended = out.isEmpty() && bParsed.approximate,
+                ),
+            )
+        }
+        if (deathLabel.isNotBlank()) {
+            deterministic.add(
+                ConflictResolutionOption(
+                    label = "Remove death date",
+                    detail = "Clear recorded death date ($deathLabel).",
+                    clearDeathDate = true,
+                    recommended = out.isEmpty() && !bParsed.approximate && dParsed.approximate,
+                ),
+            )
+        }
+    }
+
+    deterministic.forEach(::addIfNew)
+    return out
+}

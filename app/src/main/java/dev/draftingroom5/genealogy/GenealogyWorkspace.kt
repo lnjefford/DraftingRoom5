@@ -17,12 +17,15 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,6 +42,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudUpload
@@ -50,6 +54,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -203,6 +209,8 @@ internal fun GenealogyWorkspaceScreen(
     val aiAnswer = GenealogyWorkspaceSession.aiAnswer
     val aiAnswerBusy = GenealogyWorkspaceSession.aiAnswerBusy
     var bannerMessage by remember { mutableStateOf<String?>(null) }
+    var resolvingConflict by remember { mutableStateOf<GenealogyProposal?>(null) }
+    var directingProposal by remember { mutableStateOf<GenealogyProposal?>(null) }
     val keyboardController = LocalSoftwareKeyboardController.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -742,6 +750,12 @@ internal fun GenealogyWorkspaceScreen(
                                     bannerMessage = null
                                     GenealogyResearchCoordinator.enqueueInvestigation(context, proposal)
                                 },
+                                onResolveConflict = { proposal ->
+                                    resolvingConflict = proposal
+                                },
+                                onDirectAi = { proposal ->
+                                    directingProposal = proposal
+                                },
                                 onApprove = { proposal ->
                                     scope.launch {
                                         withContext(Dispatchers.IO) { db.approveProposal(proposal.id) }
@@ -771,6 +785,36 @@ internal fun GenealogyWorkspaceScreen(
                 }
             }
         }
+    }
+
+    resolvingConflict?.let { conflictProposal ->
+        ResolveConflictDialog(
+            proposal = conflictProposal,
+            db = db,
+            onDismiss = { resolvingConflict = null },
+            onResolved = { summary ->
+                resolvingConflict = null
+                bannerMessage = summary
+                reloadKey++
+            },
+        )
+    }
+
+    directingProposal?.let { targetProposal ->
+        DirectAiProposalDialog(
+            proposal = targetProposal,
+            hasGeminiKey = hasGeminiKey,
+            onOpenSettings = {
+                directingProposal = null
+                settingsOpen = true
+            },
+            onDismiss = { directingProposal = null },
+            onSubmit = { instruction ->
+                directingProposal = null
+                bannerMessage = null
+                GenealogyResearchCoordinator.enqueueDirectedRevision(context, targetProposal, instruction)
+            },
+        )
     }
 }
 
@@ -1398,6 +1442,8 @@ private fun GenealogyReviewTab(
     onRunNow: () -> Unit,
     onStopResearch: () -> Unit,
     onInvestigate: (GenealogyProposal) -> Unit,
+    onResolveConflict: (GenealogyProposal) -> Unit,
+    onDirectAi: (GenealogyProposal) -> Unit,
     onApprove: (GenealogyProposal) -> Unit,
     onReject: (GenealogyProposal) -> Unit,
     onOpenPerson: (String) -> Unit,
@@ -1539,6 +1585,8 @@ private fun GenealogyReviewTab(
                     isInvestigating = investigatingProposalId == proposal.id,
                     anyInvestigating = anyActive,
                     onInvestigate = { onInvestigate(proposal) },
+                    onResolveConflict = { onResolveConflict(proposal) },
+                    onDirectAi = { onDirectAi(proposal) },
                     onApprove = { onApprove(proposal) },
                     onReject = { onReject(proposal) },
                     onOpenPerson = { onOpenPerson(proposal.personId) },
@@ -1576,6 +1624,8 @@ private fun ProposalCard(
     isInvestigating: Boolean,
     anyInvestigating: Boolean,
     onInvestigate: () -> Unit,
+    onResolveConflict: () -> Unit,
+    onDirectAi: () -> Unit,
     onApprove: () -> Unit,
     onReject: () -> Unit,
     onOpenPerson: () -> Unit,
@@ -1588,6 +1638,7 @@ private fun ProposalCard(
         ProposalKind.CONFLICT -> GenCoral
     }
     val isDuplicateAiVerified = proposal.kind == ProposalKind.DUPLICATE && proposal.sourceName != "Local Tree Audit"
+    val isConflictAiChecked = proposal.kind == ProposalKind.CONFLICT && proposal.sourceName != "Local Tree Audit"
     val badgeText = when (proposal.kind) {
         ProposalKind.EVIDENCE -> "${proposal.confidence}% CONFIDENCE · EVIDENCE"
         ProposalKind.DUPLICATE -> if (isDuplicateAiVerified) "${proposal.confidence}% · AI VERIFIED" else "${proposal.confidence}% · LIKELY DUPLICATE"
@@ -1639,18 +1690,16 @@ private fun ProposalCard(
             val dupChanges = remember(proposal.proposedChangesJson) {
                 runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
             }
-            val dupVerdict = remember(dupChanges, proposal.headline) {
-                dupChanges?.optString("verdict")?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
-                    ?: if (proposal.headline.contains("distinct", ignoreCase = true)) "DISTINCT" else ""
-            }
             val dupCleanupLines = remember(dupChanges, proposal.personName, proposal.secondaryPersonName) {
                 fun summarizeChanges(label: String, obj: JSONObject?): String? {
                     if (obj == null || obj.length() == 0) return null
                     val parts = buildList {
                         obj.optString("givenName").takeIf { it.isNotBlank() }?.let { add("Given: $it") }
                         obj.optString("surname").takeIf { it.isNotBlank() }?.let { add("Surname: $it") }
+                        if (obj.optBoolean("clearBirthDate", false)) add("Remove birth date")
                         obj.optString("birthDate").takeIf { it.isNotBlank() }?.let { add("Birth: $it") }
                         obj.optString("birthPlace").takeIf { it.isNotBlank() }?.let { add("Birthplace: $it") }
+                        if (obj.optBoolean("clearDeathDate", false)) add("Remove death date")
                         obj.optString("deathDate").takeIf { it.isNotBlank() }?.let { add("Death: $it") }
                         obj.optString("deathPlace").takeIf { it.isNotBlank() }?.let { add("Death place: $it") }
                         obj.optString("burialDate").takeIf { it.isNotBlank() }?.let { add("Burial: $it") }
@@ -1720,8 +1769,10 @@ private fun ProposalCard(
                     obj?.optString("givenName")?.takeIf { it.isNotBlank() }?.let { add("+ Given name: $it") }
                     obj?.optString("surname")?.takeIf { it.isNotBlank() }?.let { add("+ Surname: $it") }
                     obj?.optString("aka")?.takeIf { it.isNotBlank() }?.let { add("+ Also known as: $it") }
+                    if (obj?.optBoolean("clearBirthDate", false) == true) add("+ Remove birth date")
                     obj?.optString("birthDate")?.takeIf { it.isNotBlank() }?.let { add("+ Birth: $it") }
                     obj?.optString("birthPlace")?.takeIf { it.isNotBlank() }?.let { add("+ Birthplace: $it") }
+                    if (obj?.optBoolean("clearDeathDate", false) == true) add("+ Remove death date")
                     obj?.optString("deathDate")?.takeIf { it.isNotBlank() }?.let { add("+ Death: $it") }
                     obj?.optString("deathPlace")?.takeIf { it.isNotBlank() }?.let { add("+ Death place: $it") }
                     obj?.optString("burialDate")?.takeIf { it.isNotBlank() }?.let { add("+ Burial: $it") }
@@ -1820,30 +1871,52 @@ private fun ProposalCard(
         ) {
             when (proposal.kind) {
                 ProposalKind.CONFLICT -> {
-                    Button(
-                        enabled = !anyInvestigating,
-                        onClick = onInvestigate,
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    ) {
-                        if (isInvestigating) {
-                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = GenBackground)
-                        } else {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                    if (!isConflictAiChecked) {
+                        Button(
+                            enabled = !anyInvestigating,
+                            onClick = onInvestigate,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            if (isInvestigating) {
+                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = GenBackground)
+                            } else {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (isInvestigating) "Researching…" else "Fix with AI",
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (isInvestigating) "Researching…" else "Fix with AI",
-                            fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
+                        OutlinedButton(
+                            enabled = !isInvestigating,
+                            onClick = onResolveConflict,
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Text("Resolve", color = GenMint, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        Button(
+                            enabled = !isInvestigating,
+                            onClick = onResolveConflict,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GenMint, contentColor = GenBackground),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Resolve", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                     OutlinedButton(
                         enabled = !isInvestigating,
                         onClick = onReject,
                         shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text("Dismiss", color = GenMuted, style = MaterialTheme.typography.labelMedium)
                     }
@@ -1922,6 +1995,7 @@ private fun ProposalCard(
                 }
                 ProposalKind.EVIDENCE -> {
                     Button(
+                        enabled = !isInvestigating,
                         onClick = onApprove,
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = GenBackground),
@@ -1930,6 +2004,7 @@ private fun ProposalCard(
                         Text("Approve & Apply", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
                     }
                     OutlinedButton(
+                        enabled = !isInvestigating,
                         onClick = onReject,
                         shape = RoundedCornerShape(999.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
@@ -1938,59 +2013,405 @@ private fun ProposalCard(
                     }
                 }
             }
-            if (!(proposal.kind == ProposalKind.DUPLICATE && isDuplicateAiVerified)) {
-                Spacer(Modifier.weight(1f))
-                if (proposal.sourceUrl.isNotBlank()) {
-                    Row(
-                        modifier = Modifier.clickable(onClick = onOpenSource).padding(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text("Source", color = GenGold, style = MaterialTheme.typography.labelSmall)
-                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = GenGold, modifier = Modifier.size(14.dp))
-                    }
-                }
-            }
         }
-        if (proposal.kind == ProposalKind.DUPLICATE && isDuplicateAiVerified) {
+
+        // Secondary utility row: Direct AI tweak + Re-check/Re-verify + external Source link
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
-                        .clickable(enabled = !anyInvestigating, onClick = onInvestigate)
+                        .clickable(enabled = !anyInvestigating, onClick = onDirectAi)
                         .padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    if (isInvestigating) {
+                    if (isInvestigating && (proposal.kind == ProposalKind.EVIDENCE || isConflictAiChecked || isDuplicateAiVerified)) {
                         CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.8.dp, color = GenGold)
                     } else {
-                        Icon(Icons.Default.Refresh, contentDescription = null, tint = GenGold, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Default.Tune, contentDescription = null, tint = if (!anyInvestigating) GenGold else GenMuted, modifier = Modifier.size(15.dp))
                     }
                     Text(
-                        text = if (isInvestigating) "Re-verifying…" else "Re-verify with AI",
+                        text = if (isInvestigating && proposal.kind == ProposalKind.EVIDENCE) "Updating…" else "Direct AI",
                         color = if (!anyInvestigating || isInvestigating) GenGold else GenMuted,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Medium,
                     )
                 }
-                if (proposal.sourceUrl.isNotBlank()) {
+
+                if (isConflictAiChecked || isDuplicateAiVerified) {
                     Row(
-                        modifier = Modifier.clickable(onClick = onOpenSource).padding(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(enabled = !anyInvestigating, onClick = onInvestigate)
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Text("Source", color = GenGold, style = MaterialTheme.typography.labelSmall)
-                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = GenGold, modifier = Modifier.size(14.dp))
+                        Icon(Icons.Default.Refresh, contentDescription = null, tint = if (!anyInvestigating) GenMuted else GenMuted.copy(alpha = 0.5f), modifier = Modifier.size(14.dp))
+                        Text(
+                            text = if (isDuplicateAiVerified) "Re-verify" else "Re-check",
+                            color = if (!anyInvestigating) GenMuted else GenMuted.copy(alpha = 0.5f),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                        )
                     }
+                }
+            }
+            if (proposal.sourceUrl.isNotBlank()) {
+                Row(
+                    modifier = Modifier.clickable(onClick = onOpenSource).padding(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text("Source", color = GenGold, style = MaterialTheme.typography.labelSmall)
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = GenGold, modifier = Modifier.size(14.dp))
                 }
             }
         }
     }
+}
+
+@Composable
+private fun ResolveConflictDialog(
+    proposal: GenealogyProposal,
+    db: GenealogyDatabase,
+    onDismiss: () -> Unit,
+    onResolved: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var person by remember(proposal.personId) { mutableStateOf<GenealogyPerson?>(null) }
+    var options by remember(proposal.id) { mutableStateOf<List<ConflictResolutionOption>>(emptyList()) }
+    var selectedIdx by remember(proposal.id) { mutableIntStateOf(0) }
+    var customMode by remember(proposal.id) { mutableStateOf(false) }
+    var customBirthDate by remember(proposal.id) { mutableStateOf("") }
+    var customDeathDate by remember(proposal.id) { mutableStateOf("") }
+    var attribution by remember(proposal.id) { mutableStateOf(ManualAttribution.selfFor(null)) }
+    var saving by remember { mutableStateOf(false) }
+
+    LaunchedEffect(proposal.id) {
+        val loaded = withContext(Dispatchers.IO) {
+            val p = db.getPerson(proposal.personId)
+            val homeName = runCatching { db.getHomePersonDisplayName() }.getOrNull()
+            Triple(p, homeName, p?.let { buildConflictResolutionOptions(it, proposal) }.orEmpty())
+        }
+        val (p, homeName, builtOptions) = loaded
+        person = p
+        options = builtOptions
+        customBirthDate = p?.birthDate.orEmpty()
+        customDeathDate = p?.deathDate.orEmpty()
+        attribution = ManualAttribution.selfFor(homeName)
+        if (builtOptions.isNotEmpty()) {
+            selectedIdx = builtOptions.indexOfFirst { it.recommended }.takeIf { it >= 0 } ?: 0
+            customMode = false
+        } else {
+            customMode = true
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("Resolve conflict") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "${person?.fullName ?: proposal.personName} · ${proposal.headline}",
+                    color = GenIvory,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                person?.let { p ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(GenBackground.copy(alpha = 0.65f))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Recorded birth", color = GenMuted, fontSize = 10.sp)
+                            Text(p.birthDate.ifBlank { "None" }, color = GenIvory, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text("Recorded death", color = GenMuted, fontSize = 10.sp)
+                            Text(p.deathDate.ifBlank { "None" }, color = GenIvory, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+
+                options.forEachIndexed { idx, opt ->
+                    val isSelected = !customMode && selectedIdx == idx
+                    val cardShape = RoundedCornerShape(12.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(cardShape)
+                            .background(if (isSelected) GenMint.copy(alpha = 0.14f) else GenSurfaceRaised)
+                            .border(1.2.dp, if (isSelected) GenMint else GenBorder, cardShape)
+                            .clickable {
+                                customMode = false
+                                selectedIdx = idx
+                            }
+                            .padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = opt.label,
+                                color = GenIvory,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (opt.recommended || opt.fromAi) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background((if (opt.fromAi) GenGold else GenMint).copy(alpha = 0.2f))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = if (opt.fromAi) "AI" else "Recommended",
+                                        color = if (opt.fromAi) GenGold else GenMint,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
+                        Text(opt.detail, color = GenMuted, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+
+                // Custom dates choice
+                val customShape = RoundedCornerShape(12.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(customShape)
+                        .background(if (customMode) GenGold.copy(alpha = 0.12f) else GenSurfaceRaised)
+                        .border(1.2.dp, if (customMode) GenGold else GenBorder, customShape)
+                        .clickable { customMode = true }
+                        .padding(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Edit birth and death dates manually",
+                        color = GenIvory,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (customMode) {
+                        GenealogyDateField(
+                            label = "Birth date",
+                            value = customBirthDate,
+                            onValueChange = { customBirthDate = it },
+                        )
+                        GenealogyDateField(
+                            label = "Death date",
+                            value = customDeathDate,
+                            onValueChange = { customDeathDate = it },
+                        )
+                    } else {
+                        Text("Pick exact, ABT, BEF, or AFT dates or clear either date.", color = GenMuted, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+
+                GenealogyAttributionField(
+                    value = attribution,
+                    db = db,
+                    personId = proposal.personId,
+                    onValueChange = { attribution = it },
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !saving && person != null,
+                onClick = {
+                    val p = person ?: return@Button
+                    saving = true
+                    scope.launch {
+                        val (bDate, clearB, dDate, clearD, summaryLabel) = if (customMode) {
+                            val bClean = customBirthDate.trim()
+                            val dClean = customDeathDate.trim()
+                            Tuple5(
+                                bClean.takeIf { it.isNotBlank() },
+                                bClean.isBlank(),
+                                dClean.takeIf { it.isNotBlank() },
+                                dClean.isBlank(),
+                                "Updated dates manually",
+                            )
+                        } else {
+                            val chosen = options.getOrNull(selectedIdx)
+                            if (chosen == null) {
+                                saving = false
+                                return@launch
+                            }
+                            Tuple5(chosen.birthDate, chosen.clearBirthDate, chosen.deathDate, chosen.clearDeathDate, chosen.label)
+                        }
+                        withContext(Dispatchers.IO) {
+                            db.resolveConflictProposal(
+                                proposalId = proposal.id,
+                                personId = p.id,
+                                newBirthDate = bDate,
+                                clearBirthDate = clearB,
+                                newDeathDate = dDate,
+                                clearDeathDate = clearD,
+                                attribution = attribution,
+                                resolutionSummary = summaryLabel,
+                            )
+                        }
+                        saving = false
+                        onResolved("$summaryLabel for ${p.fullName} (attributed to ${attribution.displayLabel}).")
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = GenMint, contentColor = GenBackground),
+            ) {
+                Text(if (saving) "Applying…" else "Apply resolution", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DirectAiProposalDialog(
+    proposal: GenealogyProposal,
+    hasGeminiKey: Boolean,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    var instruction by remember(proposal.id) { mutableStateOf("") }
+    val quickPrompts = remember(proposal.id, proposal.kind, proposal.headline) {
+        when (proposal.kind) {
+            ProposalKind.CONFLICT -> listOf(
+                "Death date is confirmed; remove the unsupported birth date and keep confirmed events",
+                "Set birth date to ABT the death year assuming infant death or stillbirth",
+                "Focus on burial and census records to verify the timeline",
+            )
+            ProposalKind.DUPLICATE -> listOf(
+                "Keep separate and move the misattributed date to the right profile",
+                "Keep the verdict, but do not change existing birth or death places",
+                "Re-check parents and spouses before deciding whether to merge",
+            )
+            ProposalKind.EVIDENCE -> listOf(
+                "Keep the structured events, but do not change existing birth or death dates",
+                "Keep the record cleanup, but leave the original notes untouched",
+                "Remove the unsupported birth date and log any burial details as an event",
+            )
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Direct AI solution") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 440.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "${proposal.personName} · ${proposal.headline}",
+                    color = GenIvory,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (!hasGeminiKey) {
+                    Text(
+                        text = "Add your Gemini API key in Genealogy → Settings to direct AI revisions.",
+                        color = GenCoral,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    Text(
+                        text = "Tell AI what to keep, tweak, or drop from this proposal. It will revise this card in the background so you can review and approve.",
+                        color = GenMuted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = instruction,
+                        onValueChange = { instruction = it },
+                        label = { Text("Your direction or tweak") },
+                        placeholder = { Text("e.g. Keep the burial event, but remove the birth date instead…") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("Quick ideas", color = GenMuted, style = MaterialTheme.typography.labelSmall)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        quickPrompts.forEach { suggestion ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(GenSurfaceRaised)
+                                    .border(1.dp, GenBorder, RoundedCornerShape(10.dp))
+                                    .clickable { instruction = suggestion }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(suggestion, color = GenIvory, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (!hasGeminiKey) {
+                Button(
+                    onClick = onOpenSettings,
+                    colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+                ) {
+                    Text("Open Settings", fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Button(
+                    enabled = instruction.trim().isNotBlank(),
+                    onClick = { onSubmit(instruction.trim()) },
+                    colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Update with AI", fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable
