@@ -626,4 +626,84 @@ class GenealogyCodecAndGraphTest {
         assertTrue(revPrompt.contains("Keep the burial event, and also remove the birth date."))
         assertTrue(revPrompt.contains("Eden Cemetery"))
     }
+
+    @Test
+    fun `family connection validation prompt, parser, and parent-unlink conflict resolution work together`() {
+        val john = GenealogyPerson(
+            id = "@I10@",
+            fullName = "John Cooksey",
+            givenName = "John",
+            surname = "Cooksey",
+            sex = "M",
+            birthDate = "1750",
+            birthYear = 1750,
+            deathDate = "1809",
+            deathYear = 1809,
+            deathPlace = "Kentucky",
+        )
+        val emily = GenealogyPerson(
+            id = "@I11@",
+            fullName = "Emily Evaline Cooksey",
+            givenName = "Emily Evaline",
+            surname = "Cooksey",
+            sex = "F",
+            birthDate = "1862",
+            birthYear = 1862,
+            deathDate = "1930",
+            deathYear = 1930,
+        )
+        val detail = GenealogyPersonDetail(
+            person = emily,
+            parents = listOf(john),
+            spouseGroups = emptyList(),
+            siblings = emptyList(),
+            events = emptyList(),
+            notes = emptyList(),
+            media = emptyList(),
+            sources = emptyList(),
+        )
+        val prompt = GenealogyAiResearchEngine.buildGeminiPrompt(detail, emptyList())
+        assertTrue(prompt.contains("VALIDATE EVERY RECORDED FAMILY CONNECTION"))
+        assertTrue(prompt.contains("[id=@I10@] John Cooksey"))
+        assertTrue(prompt.contains("connectionFixes"))
+        assertTrue(prompt.contains("connectionWarnings"))
+
+        val conflictProposal = GenealogyProposal(
+            id = "conflict:emily",
+            kind = ProposalKind.CONFLICT,
+            personId = emily.id,
+            personName = "Emily Evaline Cooksey (1862 – 1930)",
+            confidence = 96,
+            sourceName = "Local Tree Audit",
+            headline = "Born (1862) after parent John Cooksey died (1809)",
+            reasoning = "Emily Evaline Cooksey is recorded born in 1862, after parent John Cooksey's death in 1809.",
+        )
+        val options = buildConflictResolutionOptions(emily, conflictProposal, listOf(john))
+        assertTrue(options.first().label.contains("Unlink parent John Cooksey"))
+        assertEquals("@I10@", options.first().unlinkParentId)
+        assertTrue(options.first().recommended)
+
+        val rawResponse = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [{
+                    "text": "{\"proposals\":[{\"headline\":\"Unlink mislinked father John Cooksey (d. 1809)\",\"reasoning\":\"1880 Census shows Emily's father was William Cooksey, not John Cooksey who died in 1809.\",\"confidence\":91,\"sourceName\":\"1880 US Census\",\"sourceUrl\":\"https://familysearch.org/ark/123\",\"connectionFixes\":[{\"action\":\"UNLINK_PARENT\",\"relatedPersonId\":\"@I10@\",\"relatedPersonName\":\"John Cooksey\"},{\"action\":\"ADD_FATHER\",\"givenName\":\"William\",\"surname\":\"Cooksey\",\"birthDate\":\"1830\"}],\"connectionWarnings\":[{\"headline\":\"Parent John Cooksey died 53 years before Emily's birth\",\"reasoning\":\"John Cooksey died in 1809 while Emily was born in 1862.\",\"relatedPersonId\":\"@I10@\",\"relatedPersonName\":\"John Cooksey\",\"relationship\":\"PARENT\",\"confidence\":95}]}]}"
+                  }]
+                }
+              }]
+            }
+        """.trimIndent()
+        val parsed = GenealogyAiResearchEngine.parseGeminiValidationResponse(rawResponse)
+        assertEquals(1, parsed.size)
+        val changes = parsed.first().proposedChanges
+        val fixes = changes.optJSONArray("connectionFixes")
+        assertEquals(2, fixes?.length())
+        assertEquals("UNLINK_PARENT", fixes?.optJSONObject(0)?.optString("action"))
+        assertEquals("@I10@", fixes?.optJSONObject(0)?.optString("relatedPersonId"))
+        assertEquals("ADD_FATHER", fixes?.optJSONObject(1)?.optString("action"))
+        val warnings = changes.optJSONArray("connectionWarnings")
+        assertEquals(1, warnings?.length())
+        assertEquals("PARENT", warnings?.optJSONObject(0)?.optString("relationship"))
+    }
 }

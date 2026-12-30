@@ -330,8 +330,30 @@ internal class GenealogyDatabase private constructor(context: Context) {
         val families = countTable("families")
         val notes = countTable("notes")
         val media = countTable("media")
-        val pending = db.rawQuery("SELECT COUNT(*) FROM proposals WHERE status = 'PENDING'", null).use {
-            if (it.moveToFirst()) it.getInt(0) else 0
+        var pendingTotal = 0
+        var pendingEvidence = 0
+        var pendingDuplicate = 0
+        var pendingConflict = 0
+        var uncheckedConflict = 0
+        var uncheckedDuplicate = 0
+        db.rawQuery("SELECT kind, source_name, COUNT(*) FROM proposals WHERE status = 'PENDING' GROUP BY kind, source_name", null).use { c ->
+            while (c.moveToNext()) {
+                val kind = c.getString(0)
+                val sourceName = c.getString(1).orEmpty()
+                val count = c.getInt(2)
+                pendingTotal += count
+                when (kind) {
+                    ProposalKind.EVIDENCE.name -> pendingEvidence += count
+                    ProposalKind.DUPLICATE.name -> {
+                        pendingDuplicate += count
+                        if (sourceName == "Local Tree Audit") uncheckedDuplicate += count
+                    }
+                    ProposalKind.CONFLICT.name -> {
+                        pendingConflict += count
+                        if (sourceName == "Local Tree Audit") uncheckedConflict += count
+                    }
+                }
+            }
         }
         val researched = countTable("researched")
         return GenealogyStats(
@@ -339,7 +361,12 @@ internal class GenealogyDatabase private constructor(context: Context) {
             familyCount = families,
             noteCount = notes,
             mediaCount = media,
-            pendingProposalCount = pending,
+            pendingProposalCount = pendingTotal,
+            pendingEvidenceCount = pendingEvidence,
+            pendingDuplicateCount = pendingDuplicate,
+            pendingConflictCount = pendingConflict,
+            uncheckedConflictCount = uncheckedConflict,
+            uncheckedDuplicateCount = uncheckedDuplicate,
             researchedCount = researched,
             homePersonId = getMeta("home_person_id"),
             photosFolderUri = getMeta("photos_folder_uri"),
@@ -1498,6 +1525,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
         clearDeathDate: Boolean,
         attribution: ManualAttribution,
         resolutionSummary: String = "Resolved timeline conflict",
+        unlinkParentId: String? = null,
     ): Boolean {
         val person = getPerson(personId) ?: return false
         var updated = person
@@ -1530,6 +1558,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
             attribution = attribution,
             actionSummary = resolutionSummary,
         )
+        if (!unlinkParentId.isNullOrBlank()) {
+            unlinkParentFromPerson(childId = personId, parentId = unlinkParentId)
+        }
         if (updated != person) {
             updatePerson(updated, vitalAttribution = attrLabel, vitalSourceId = srcId)
         }
@@ -1984,6 +2015,143 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         ),
                     )
                     updatePerson(created.copy(primaryPhotoFileName = fn, primaryPhotoLocalPath = proposal.capturedImagePath))
+                }
+            }
+        }
+
+        // 7. Apply verified family connection fixes (unlinking mislinked relatives or linking/adding verified ones)
+        val connFixes = changes.optJSONArray("connectionFixes")
+        if (connFixes != null && connFixes.length() > 0) {
+            fun resolveRelatedPersonId(item: JSONObject, relationshipHint: String): String? {
+                val directId = item.optString("relatedPersonId").trim()
+                if (directId.isNotBlank() && getPerson(directId) != null) return directId
+                val relName = item.optString("relatedPersonName").trim()
+                if (relName.isBlank()) return null
+                val detail = getPersonDetail(person.id) ?: return null
+                val pool = when (relationshipHint) {
+                    "PARENT" -> detail.parents
+                    "SPOUSE" -> detail.spouseGroups.mapNotNull { it.spouse }
+                    "CHILD" -> detail.spouseGroups.flatMap { it.children }
+                    else -> detail.parents + detail.spouseGroups.mapNotNull { it.spouse } + detail.spouseGroups.flatMap { it.children }
+                }
+                return pool.firstOrNull { it.fullName.equals(relName, ignoreCase = true) }?.id
+                    ?: pool.firstOrNull { it.fullName.contains(relName, ignoreCase = true) }?.id
+            }
+
+            // Run UNLINK operations before ADD/LINK operations so parent/spouse replacements are clean.
+            val fixItems = (0 until connFixes.length()).mapNotNull { connFixes.optJSONObject(it) }
+            val orderedFixes = fixItems.sortedBy { item ->
+                if (item.optString("action").trim().uppercase(Locale.ROOT).startsWith("UNLINK")) 0 else 1
+            }
+            for (item in orderedFixes) {
+                val action = item.optString("action").trim().uppercase(Locale.ROOT)
+                when (action) {
+                    "UNLINK_PARENT" -> {
+                        val targetParentId = resolveRelatedPersonId(item, "PARENT")
+                        if (!targetParentId.isNullOrBlank()) {
+                            unlinkParentFromPerson(childId = person.id, parentId = targetParentId)
+                        }
+                    }
+                    "UNLINK_SPOUSE" -> {
+                        val targetSpouseId = resolveRelatedPersonId(item, "SPOUSE")
+                        if (!targetSpouseId.isNullOrBlank()) {
+                            unlinkSpouseFromPerson(personId = person.id, spouseId = targetSpouseId)
+                        }
+                    }
+                    "UNLINK_CHILD" -> {
+                        val targetChildId = resolveRelatedPersonId(item, "CHILD")
+                        if (!targetChildId.isNullOrBlank()) {
+                            unlinkParentFromPerson(childId = targetChildId, parentId = person.id)
+                        }
+                    }
+                    "ADD_PARENT", "ADD_FATHER", "ADD_MOTHER", "LINK_PARENT",
+                    "ADD_SPOUSE", "LINK_SPOUSE", "ADD_CHILD", "LINK_CHILD",
+                    -> {
+                        val relKind = item.optString("relationship").trim().uppercase(Locale.ROOT)
+                        val isMother = action == "ADD_MOTHER" || relKind == "MOTHER" || item.optString("sex").trim().equals("F", ignoreCase = true)
+                        val given = item.optString("givenName").trim()
+                        val surname = item.optString("surname").trim()
+                        val fallbackName = item.optString("relatedPersonName").trim()
+                        val resolvedGiven = given.ifBlank { fallbackName.substringBeforeLast(' ', fallbackName).trim() }
+                        val resolvedSurname = surname.ifBlank { if (' ' in fallbackName) fallbackName.substringAfterLast(' ').trim() else "" }
+                        val fullName = listOf(resolvedGiven, resolvedSurname).filter { it.isNotBlank() }.joinToString(" ").ifBlank { fallbackName }
+                        val bRaw = item.optString("birthDate").trim()
+                        val bp = parseGedcomDate(bRaw)
+                        val dRaw = item.optString("deathDate").trim()
+                        val dp = parseGedcomDate(dRaw)
+                        val directId = item.optString("relatedPersonId").trim().takeIf { it.isNotBlank() && it != person.id && getPerson(it) != null }
+                        val existingMatch = directId?.let { getPerson(it) }
+                            ?: if (fullName.isNotBlank()) findExistingPersonForLink(resolvedGiven, resolvedSurname, bp.year, excludeId = person.id) else null
+
+                        val linkedPersonId: String? = if (existingMatch != null) {
+                            when {
+                                action.endsWith("PARENT") || action == "ADD_FATHER" || action == "ADD_MOTHER" -> {
+                                    linkExistingParentToPerson(childId = person.id, parentId = existingMatch.id, isMother = isMother)
+                                    existingMatch.id
+                                }
+                                action.endsWith("SPOUSE") -> {
+                                    linkExistingSpouseToPerson(
+                                        personId = person.id,
+                                        spouseId = existingMatch.id,
+                                        marriageDate = item.optString("marriageDate").trim(),
+                                        marriagePlace = item.optString("marriagePlace").trim(),
+                                        attribution = defaultSourceAttr,
+                                        sourceId = defaultSourceId,
+                                    )
+                                    existingMatch.id
+                                }
+                                else -> {
+                                    linkExistingChildToPerson(parentId = person.id, childId = existingMatch.id)
+                                    existingMatch.id
+                                }
+                            }
+                        } else if (fullName.isNotBlank()) {
+                            val relSex = item.optString("sex").trim().uppercase(Locale.ROOT).takeIf { it in setOf("M", "F", "U") }
+                                ?: when {
+                                    action == "ADD_MOTHER" || relKind == "MOTHER" -> "F"
+                                    action == "ADD_FATHER" || relKind == "FATHER" -> "M"
+                                    else -> "U"
+                                }
+                            val newRelPerson = GenealogyPerson(
+                                id = "",
+                                fullName = fullName,
+                                givenName = resolvedGiven,
+                                surname = resolvedSurname,
+                                sex = relSex,
+                                birthDate = bRaw,
+                                birthYear = bp.year,
+                                birthMonth = bp.month,
+                                birthDay = bp.day,
+                                birthPlace = item.optString("birthPlace").trim(),
+                                deathDate = dRaw,
+                                deathYear = dp.year,
+                                deathMonth = dp.month,
+                                deathDay = dp.day,
+                                deathPlace = item.optString("deathPlace").trim(),
+                            )
+                            val created = when {
+                                action.endsWith("PARENT") || action == "ADD_FATHER" || action == "ADD_MOTHER" ->
+                                    addParentToPerson(person.id, newRelPerson, isMother = isMother, attribution = defaultSourceAttr, sourceId = defaultSourceId)
+                                action.endsWith("SPOUSE") ->
+                                    addSpouseToPerson(
+                                        person.id,
+                                        newRelPerson,
+                                        marriageDate = item.optString("marriageDate").trim(),
+                                        marriagePlace = item.optString("marriagePlace").trim(),
+                                        attribution = defaultSourceAttr,
+                                        sourceId = defaultSourceId,
+                                    )
+                                else ->
+                                    addChildToPerson(person.id, null, newRelPerson, attribution = defaultSourceAttr, sourceId = defaultSourceId)
+                            }
+                            created.id
+                        } else {
+                            null
+                        }
+                        if (savedSource != null && !linkedPersonId.isNullOrBlank()) {
+                            linkSourceToPerson(linkedPersonId, savedSource.id, "Connection verified via ${savedSource.title}")
+                        }
+                    }
                 }
             }
         }
@@ -2528,6 +2696,225 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }
         markGenealogyDirty()
         return savedParent
+    }
+
+    /**
+     * Disconnects a parent from a child without deleting either profile.
+     * If the child belonged to a two-parent family, preserves the link to the other parent in a separate
+     * single-parent family so the parents' own marriage is untouched.
+     */
+    fun unlinkParentFromPerson(childId: String, parentId: String): Boolean {
+        if (childId.isBlank() || parentId.isBlank()) return false
+        val matchingFamilies = mutableListOf<Triple<String, String?, String?>>()
+        db.rawQuery(
+            """
+            SELECT f.id, f.husband_id, f.wife_id FROM families f
+            INNER JOIN family_children fc ON f.id = fc.family_id
+            WHERE fc.child_id = ? AND (f.husband_id = ? OR f.wife_id = ?)
+            """.trimIndent(),
+            arrayOf(childId, parentId, parentId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                matchingFamilies.add(Triple(c.getString(0), c.getString(1), c.getString(2)))
+            }
+        }
+        if (matchingFamilies.isEmpty()) return false
+        for ((famId, husbandId, wifeId) in matchingFamilies) {
+            db.delete("family_children", "family_id = ? AND child_id = ?", arrayOf(famId, childId))
+            val otherParentId = when (parentId) {
+                husbandId -> wifeId?.takeIf { it.isNotBlank() && it != parentId }
+                wifeId -> husbandId?.takeIf { it.isNotBlank() && it != parentId }
+                else -> null
+            }
+            if (otherParentId != null) {
+                val otherIsMother = otherParentId == wifeId
+                linkExistingParentToPerson(childId = childId, parentId = otherParentId, isMother = otherIsMother)
+            }
+        }
+        markGenealogyDirty()
+        return true
+    }
+
+    /**
+     * Disconnects a spouse link without deleting either profile or orphaning any children.
+     */
+    fun unlinkSpouseFromPerson(personId: String, spouseId: String): Boolean {
+        if (personId.isBlank() || spouseId.isBlank() || personId == spouseId) return false
+        val matchingFamilies = mutableListOf<Triple<String, String?, String?>>()
+        db.rawQuery(
+            """
+            SELECT id, husband_id, wife_id FROM families
+            WHERE (husband_id = ? AND wife_id = ?) OR (husband_id = ? AND wife_id = ?)
+            """.trimIndent(),
+            arrayOf(personId, spouseId, spouseId, personId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                matchingFamilies.add(Triple(c.getString(0), c.getString(1), c.getString(2)))
+            }
+        }
+        if (matchingFamilies.isEmpty()) return false
+        for ((famId, husbandId, wifeId) in matchingFamilies) {
+            val childCount = db.rawQuery(
+                "SELECT COUNT(*) FROM family_children WHERE family_id = ?",
+                arrayOf(famId),
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+            if (childCount == 0) {
+                db.delete("events", "family_id = ?", arrayOf(famId))
+                db.delete("families", "id = ?", arrayOf(famId))
+            } else {
+                val clearCol = if (husbandId == spouseId) "husband_id" else if (wifeId == spouseId) "wife_id" else null
+                if (clearCol != null) {
+                    db.update(
+                        "families",
+                        ContentValues().apply {
+                            putNull(clearCol)
+                            put("marriage_date", "")
+                            putNull("marriage_year")
+                            putNull("marriage_month")
+                            putNull("marriage_day")
+                            put("marriage_place", "")
+                            put("marriage_attribution", "")
+                            put("marriage_source_id", "")
+                        },
+                        "id = ?",
+                        arrayOf(famId),
+                    )
+                }
+            }
+        }
+        markGenealogyDirty()
+        return true
+    }
+
+    fun linkExistingParentToPerson(childId: String, parentId: String, isMother: Boolean): Boolean {
+        if (childId.isBlank() || parentId.isBlank() || childId == parentId) return false
+        if (getPerson(childId) == null || getPerson(parentId) == null) return false
+        val alreadyLinked = db.rawQuery(
+            """
+            SELECT 1 FROM families f
+            INNER JOIN family_children fc ON f.id = fc.family_id
+            WHERE fc.child_id = ? AND (f.husband_id = ? OR f.wife_id = ?)
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(childId, parentId, parentId),
+        ).use { it.moveToFirst() }
+        if (alreadyLinked) return true
+
+        val existingFam = db.rawQuery(
+            """
+            SELECT f.id, f.husband_id, f.wife_id FROM families f
+            INNER JOIN family_children fc ON f.id = fc.family_id
+            WHERE fc.child_id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(childId),
+        ).use { c -> if (c.moveToFirst()) Triple(c.getString(0), c.getString(1), c.getString(2)) else null }
+
+        if (existingFam != null && ((isMother && existingFam.third.isNullOrBlank()) || (!isMother && existingFam.second.isNullOrBlank()))) {
+            val col = if (isMother) "wife_id" else "husband_id"
+            db.update("families", ContentValues().apply { put(col, parentId) }, "id = ?", arrayOf(existingFam.first))
+        } else {
+            val famId = newId("F")
+            db.insert("families", null, ContentValues().apply {
+                put("id", famId)
+                if (isMother) {
+                    putNull("husband_id")
+                    put("wife_id", parentId)
+                } else {
+                    put("husband_id", parentId)
+                    putNull("wife_id")
+                }
+                put("marriage_date", "")
+                put("marriage_place", "")
+                put("divorced", 0)
+                put("divorce_date", "")
+            })
+            db.insertWithOnConflict(
+                "family_children",
+                null,
+                ContentValues().apply {
+                    put("family_id", famId)
+                    put("child_id", childId)
+                    put("position", 0)
+                },
+                SQLiteDatabase.CONFLICT_IGNORE,
+            )
+        }
+        markGenealogyDirty()
+        return true
+    }
+
+    fun linkExistingSpouseToPerson(
+        personId: String,
+        spouseId: String,
+        marriageDate: String = "",
+        marriagePlace: String = "",
+        attribution: String = "",
+        sourceId: String = "",
+    ): Boolean {
+        if (personId.isBlank() || spouseId.isBlank() || personId == spouseId) return false
+        val person = getPerson(personId) ?: return false
+        val spouse = getPerson(spouseId) ?: return false
+        val alreadyLinked = db.rawQuery(
+            "SELECT id FROM families WHERE (husband_id = ? AND wife_id = ?) OR (husband_id = ? AND wife_id = ?) LIMIT 1",
+            arrayOf(personId, spouseId, spouseId, personId),
+        ).use { it.moveToFirst() }
+        if (alreadyLinked) return true
+
+        val famId = newId("F")
+        val parsed = parseGedcomDate(marriageDate)
+        val personIsWife = person.sex == "F" && spouse.sex != "F"
+        db.insert("families", null, ContentValues().apply {
+            put("id", famId)
+            put("husband_id", if (personIsWife) spouseId else personId)
+            put("wife_id", if (personIsWife) personId else spouseId)
+            put("marriage_date", marriageDate.trim())
+            putNullableInt("marriage_year", parsed.year)
+            putNullableInt("marriage_month", parsed.month)
+            putNullableInt("marriage_day", parsed.day)
+            put("marriage_place", marriagePlace.trim())
+            put("divorced", 0)
+            put("divorce_date", "")
+            put("marriage_attribution", if (marriageDate.isNotBlank() || marriagePlace.isNotBlank()) attribution.trim() else "")
+            put("marriage_source_id", if (marriageDate.isNotBlank() || marriagePlace.isNotBlank()) sourceId.trim() else "")
+        })
+        markGenealogyDirty()
+        return true
+    }
+
+    fun linkExistingChildToPerson(parentId: String, childId: String): Boolean {
+        val parent = getPerson(parentId) ?: return false
+        return linkExistingParentToPerson(childId = childId, parentId = parentId, isMother = parent.sex == "F")
+    }
+
+    private fun findExistingPersonForLink(
+        givenName: String,
+        surname: String,
+        birthYear: Int?,
+        excludeId: String,
+    ): GenealogyPerson? {
+        if (surname.isBlank() || givenName.isBlank()) return null
+        val fullName = "$givenName $surname".trim()
+        val matches = mutableListOf<GenealogyPerson>()
+        db.rawQuery(
+            "SELECT * FROM people WHERE surname = ? COLLATE NOCASE AND id != ? LIMIT 40",
+            arrayOf(surname, excludeId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val p = c.toPerson()
+                if (p.fullName.equals(fullName, ignoreCase = true) ||
+                    p.givenName.equals(givenName, ignoreCase = true)
+                ) {
+                    matches.add(p)
+                }
+            }
+        }
+        if (matches.isEmpty()) return null
+        if (birthYear != null) {
+            matches.firstOrNull { it.birthYear != null && kotlin.math.abs(it.birthYear - birthYear) <= 2 }?.let { return it }
+            return null
+        }
+        return if (matches.size == 1) matches.first() else null
     }
 
     fun addMedia(media: GenealogyMedia) {

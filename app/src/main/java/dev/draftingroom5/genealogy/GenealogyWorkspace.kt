@@ -742,6 +742,14 @@ internal fun GenealogyWorkspaceScreen(
                                     bannerMessage = null
                                     GenealogyResearchCoordinator.enqueueBatch(context, maxPeople = 5)
                                 },
+                                onFixAllIssues = { kindFilter, count ->
+                                    bannerMessage = null
+                                    if (!hasGeminiKey) {
+                                        settingsOpen = true
+                                    } else {
+                                        GenealogyResearchCoordinator.enqueueFixAllIssues(context, kindFilter, count)
+                                    }
+                                },
                                 onStopResearch = {
                                     bannerMessage = null
                                     GenealogyResearchCoordinator.cancelActive(context)
@@ -1440,6 +1448,7 @@ private fun GenealogyReviewTab(
     proposals: List<GenealogyProposal>,
     onFilterChange: (ProposalKind?) -> Unit,
     onRunNow: () -> Unit,
+    onFixAllIssues: (ProposalKind?, Int) -> Unit,
     onStopResearch: () -> Unit,
     onInvestigate: (GenealogyProposal) -> Unit,
     onResolveConflict: (GenealogyProposal) -> Unit,
@@ -1451,6 +1460,21 @@ private fun GenealogyReviewTab(
     onOpenUrl: (String) -> Unit,
 ) {
     val anyActive = agentBusy || investigatingProposalId != null
+    val fixAllFilter = when (filter) {
+        ProposalKind.CONFLICT -> ProposalKind.CONFLICT
+        ProposalKind.DUPLICATE -> ProposalKind.DUPLICATE
+        else -> null
+    }
+    val fixAllCount = when (fixAllFilter) {
+        ProposalKind.CONFLICT -> stats.uncheckedConflictCount
+        ProposalKind.DUPLICATE -> stats.uncheckedDuplicateCount
+        else -> stats.uncheckedConflictCount + stats.uncheckedDuplicateCount
+    }
+    val fixAllLabel = when (fixAllFilter) {
+        ProposalKind.CONFLICT -> if (fixAllCount == 1) "Fix 1 conflict with AI" else "Fix all $fixAllCount conflicts with AI"
+        ProposalKind.DUPLICATE -> if (fixAllCount == 1) "Verify 1 duplicate with AI" else "Verify all $fixAllCount duplicates with AI"
+        else -> if (fixAllCount == 1) "Fix 1 active issue with AI" else "Fix all $fixAllCount active issues with AI"
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1527,6 +1551,20 @@ private fun GenealogyReviewTab(
                     }
                 }
             }
+            if (!anyActive && fixAllCount > 0) {
+                HorizontalDivider(color = GenBorder.copy(alpha = 0.55f))
+                Button(
+                    onClick = { onFixAllIssues(fixAllFilter, fixAllCount) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(fixAllLabel, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                }
+            }
             if (!anyActive && !liveStatusMessage.isNullOrBlank()) {
                 HorizontalDivider(color = GenBorder.copy(alpha = 0.55f))
                 Row(
@@ -1552,10 +1590,10 @@ private fun GenealogyReviewTab(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            FilterChipPill("All", filter == null, GenGold) { onFilterChange(null) }
-            FilterChipPill("Evidence", filter == ProposalKind.EVIDENCE, GenMint) { onFilterChange(ProposalKind.EVIDENCE) }
-            FilterChipPill("Duplicates", filter == ProposalKind.DUPLICATE, GenGold) { onFilterChange(ProposalKind.DUPLICATE) }
-            FilterChipPill("Conflicts", filter == ProposalKind.CONFLICT, GenCoral) { onFilterChange(ProposalKind.CONFLICT) }
+            FilterChipPill("All", stats.pendingProposalCount, filter == null, GenGold) { onFilterChange(null) }
+            FilterChipPill("Evidence", stats.pendingEvidenceCount, filter == ProposalKind.EVIDENCE, GenMint) { onFilterChange(ProposalKind.EVIDENCE) }
+            FilterChipPill("Duplicates", stats.pendingDuplicateCount, filter == ProposalKind.DUPLICATE, GenGold) { onFilterChange(ProposalKind.DUPLICATE) }
+            FilterChipPill("Conflicts", stats.pendingConflictCount, filter == ProposalKind.CONFLICT, GenCoral) { onFilterChange(ProposalKind.CONFLICT) }
         }
 
         if (proposals.isEmpty()) {
@@ -1599,15 +1637,23 @@ private fun GenealogyReviewTab(
 }
 
 @Composable
-private fun FilterChipPill(label: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
+private fun FilterChipPill(
+    label: String,
+    count: Int,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+) {
     val shape = RoundedCornerShape(999.dp)
-    Box(
+    Row(
         modifier = Modifier
             .clip(shape)
             .background(if (selected) accent else GenSurface)
             .border(1.dp, if (selected) accent else GenBorder, shape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
             text = label,
@@ -1615,6 +1661,19 @@ private fun FilterChipPill(label: String, selected: Boolean, accent: Color, onCl
             style = MaterialTheme.typography.labelMedium,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
         )
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (selected) GenBackground.copy(alpha = 0.2f) else accent.copy(alpha = if (count > 0) 0.2f else 0.08f))
+                .padding(horizontal = 6.dp, vertical = 1.dp),
+        ) {
+            Text(
+                text = count.toString(),
+                color = if (selected) GenBackground else if (count > 0) accent else GenMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
     }
 }
 
@@ -1765,6 +1824,34 @@ private fun ProposalCard(
                         val anchorPart = if (anchor.isNotBlank()) " of $anchor" else ""
                         val datePart = if (dates.isNotBlank()) " ($dates)" else ""
                         add("+ New $rel$anchorPart: $name$datePart")
+                    }
+                    obj?.optJSONArray("connectionFixes")?.let { fixes ->
+                        for (i in 0 until fixes.length().coerceAtMost(5)) {
+                            val fix = fixes.optJSONObject(i) ?: continue
+                            val action = fix.optString("action").trim().uppercase(Locale.ROOT)
+                            val name = listOf(fix.optString("givenName"), fix.optString("surname"))
+                                .filter { it.isNotBlank() }
+                                .joinToString(" ")
+                                .ifBlank { fix.optString("relatedPersonName").ifBlank { fix.optString("relatedPersonId") } }
+                            if (name.isBlank()) continue
+                            val dates = listOf(
+                                fix.optString("birthDate").takeIf { it.isNotBlank() }?.let { "b. $it" },
+                                fix.optString("deathDate").takeIf { it.isNotBlank() }?.let { "d. $it" },
+                            ).filterNotNull().joinToString(", ")
+                            val dateSuffix = if (dates.isNotBlank()) " ($dates)" else ""
+                            val line = when (action) {
+                                "UNLINK_PARENT" -> "- Unlink parent: $name"
+                                "UNLINK_SPOUSE" -> "- Unlink spouse: $name"
+                                "UNLINK_CHILD" -> "- Unlink child: $name"
+                                "ADD_FATHER" -> "+ Link/add father: $name$dateSuffix"
+                                "ADD_MOTHER" -> "+ Link/add mother: $name$dateSuffix"
+                                "ADD_PARENT", "LINK_PARENT" -> "+ Link/add parent: $name$dateSuffix"
+                                "ADD_SPOUSE", "LINK_SPOUSE" -> "+ Link/add spouse: $name$dateSuffix"
+                                "ADD_CHILD", "LINK_CHILD" -> "+ Link/add child: $name$dateSuffix"
+                                else -> null
+                            }
+                            if (line != null) add(line)
+                        }
                     }
                     obj?.optString("givenName")?.takeIf { it.isNotBlank() }?.let { add("+ Given name: $it") }
                     obj?.optString("surname")?.takeIf { it.isNotBlank() }?.let { add("+ Surname: $it") }
@@ -2098,9 +2185,11 @@ private fun ResolveConflictDialog(
 
     LaunchedEffect(proposal.id) {
         val loaded = withContext(Dispatchers.IO) {
-            val p = db.getPerson(proposal.personId)
+            val detail = db.getPersonDetail(proposal.personId)
+            val p = detail?.person ?: db.getPerson(proposal.personId)
+            val parents = detail?.parents.orEmpty()
             val homeName = runCatching { db.getHomePersonDisplayName() }.getOrNull()
-            Triple(p, homeName, p?.let { buildConflictResolutionOptions(it, proposal) }.orEmpty())
+            Triple(p, homeName, p?.let { buildConflictResolutionOptions(it, proposal, parents) }.orEmpty())
         }
         val (p, homeName, builtOptions) = loaded
         person = p
@@ -2250,24 +2339,17 @@ private fun ResolveConflictDialog(
                     val p = person ?: return@Button
                     saving = true
                     scope.launch {
-                        val (bDate, clearB, dDate, clearD, summaryLabel) = if (customMode) {
-                            val bClean = customBirthDate.trim()
-                            val dClean = customDeathDate.trim()
-                            Tuple5(
-                                bClean.takeIf { it.isNotBlank() },
-                                bClean.isBlank(),
-                                dClean.takeIf { it.isNotBlank() },
-                                dClean.isBlank(),
-                                "Updated dates manually",
-                            )
-                        } else {
-                            val chosen = options.getOrNull(selectedIdx)
-                            if (chosen == null) {
-                                saving = false
-                                return@launch
-                            }
-                            Tuple5(chosen.birthDate, chosen.clearBirthDate, chosen.deathDate, chosen.clearDeathDate, chosen.label)
+                        val chosenOption = if (customMode) null else options.getOrNull(selectedIdx)
+                        if (!customMode && chosenOption == null) {
+                            saving = false
+                            return@launch
                         }
+                        val bDate = if (customMode) customBirthDate.trim().takeIf { it.isNotBlank() } else chosenOption?.birthDate
+                        val clearB = if (customMode) customBirthDate.trim().isBlank() else (chosenOption?.clearBirthDate == true)
+                        val dDate = if (customMode) customDeathDate.trim().takeIf { it.isNotBlank() } else chosenOption?.deathDate
+                        val clearD = if (customMode) customDeathDate.trim().isBlank() else (chosenOption?.clearDeathDate == true)
+                        val unlinkPid = if (customMode) null else chosenOption?.unlinkParentId
+                        val summaryLabel = if (customMode) "Updated dates manually" else chosenOption!!.label
                         withContext(Dispatchers.IO) {
                             db.resolveConflictProposal(
                                 proposalId = proposal.id,
@@ -2278,6 +2360,7 @@ private fun ResolveConflictDialog(
                                 clearDeathDate = clearD,
                                 attribution = attribution,
                                 resolutionSummary = summaryLabel,
+                                unlinkParentId = unlinkPid,
                             )
                         }
                         saving = false
@@ -2296,8 +2379,6 @@ private fun ResolveConflictDialog(
         },
     )
 }
-
-private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

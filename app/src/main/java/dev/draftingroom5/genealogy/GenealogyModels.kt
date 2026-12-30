@@ -318,6 +318,11 @@ internal data class GenealogyStats(
     val noteCount: Int = 0,
     val mediaCount: Int = 0,
     val pendingProposalCount: Int = 0,
+    val pendingEvidenceCount: Int = 0,
+    val pendingDuplicateCount: Int = 0,
+    val pendingConflictCount: Int = 0,
+    val uncheckedConflictCount: Int = 0,
+    val uncheckedDuplicateCount: Int = 0,
     val researchedCount: Int = 0,
     val homePersonId: String? = null,
     val photosFolderUri: String? = null,
@@ -334,6 +339,8 @@ internal data class ConflictResolutionOption(
     val clearBirthDate: Boolean = false,
     val deathDate: String? = null,
     val clearDeathDate: Boolean = false,
+    val unlinkParentId: String? = null,
+    val unlinkParentName: String? = null,
     val recommended: Boolean = false,
     val fromAi: Boolean = false,
 )
@@ -341,12 +348,13 @@ internal data class ConflictResolutionOption(
 internal fun buildConflictResolutionOptions(
     person: GenealogyPerson,
     proposal: GenealogyProposal,
+    parents: List<GenealogyPerson> = emptyList(),
 ): List<ConflictResolutionOption> {
     val out = mutableListOf<ConflictResolutionOption>()
     val seenKeys = HashSet<String>()
 
     fun addIfNew(opt: ConflictResolutionOption) {
-        val key = "${opt.clearBirthDate}|${opt.birthDate.orEmpty().uppercase(Locale.ROOT)}|${opt.clearDeathDate}|${opt.deathDate.orEmpty().uppercase(Locale.ROOT)}"
+        val key = "${opt.clearBirthDate}|${opt.birthDate.orEmpty().uppercase(Locale.ROOT)}|${opt.clearDeathDate}|${opt.deathDate.orEmpty().uppercase(Locale.ROOT)}|${opt.unlinkParentId.orEmpty()}"
         if (seenKeys.add(key)) out.add(opt)
     }
 
@@ -361,7 +369,9 @@ internal fun buildConflictResolutionOptions(
             val clearB = item.optBoolean("clearBirthDate", false)
             val dDate = item.optString("deathDate").trim().takeIf { it.isNotBlank() }
             val clearD = item.optBoolean("clearDeathDate", false)
-            if (bDate != null || clearB || dDate != null || clearD) {
+            val unlinkParentId = item.optString("unlinkParentId").trim().takeIf { it.isNotBlank() }
+            val unlinkParentName = item.optString("unlinkParentName").trim().takeIf { it.isNotBlank() }
+            if (bDate != null || clearB || dDate != null || clearD || unlinkParentId != null) {
                 addIfNew(
                     ConflictResolutionOption(
                         label = label,
@@ -370,6 +380,8 @@ internal fun buildConflictResolutionOptions(
                         clearBirthDate = clearB,
                         deathDate = dDate,
                         clearDeathDate = clearD,
+                        unlinkParentId = unlinkParentId,
+                        unlinkParentName = unlinkParentName,
                         recommended = i == 0,
                         fromAi = true,
                     ),
@@ -378,7 +390,7 @@ internal fun buildConflictResolutionOptions(
         }
     }
 
-    // 2. Smart deterministic options based on the person's recorded birth/death dates
+    // 2. Smart deterministic options based on the person's recorded birth/death dates & parents
     val bParsed = parseGedcomDate(person.birthDate)
     val dParsed = parseGedcomDate(person.deathDate)
     val birthYear = person.birthYear ?: bParsed.year
@@ -387,12 +399,36 @@ internal fun buildConflictResolutionOptions(
     val deathLabel = person.deathDate.ifBlank { deathYear?.toString().orEmpty() }
     val deathPrecedesBirth = (birthYear != null && deathYear != null && deathYear < birthYear) ||
         proposal.headline.contains("precedes birth", ignoreCase = true)
+    val conflictText = "${proposal.headline} ${proposal.reasoning}"
+    val conflictingParents = parents.filter { parent ->
+        val nameMatch = parent.fullName.isNotBlank() && conflictText.contains(parent.fullName, ignoreCase = true)
+        val impossibleTimeline = birthYear != null && (
+            (parent.deathYear != null && birthYear > parent.deathYear + 1) ||
+                (parent.birthYear != null && (birthYear - parent.birthYear < 12 || (parent.sex == "F" && birthYear - parent.birthYear > 60)))
+            )
+        nameMatch || impossibleTimeline
+    }
 
     val deterministic = mutableListOf<ConflictResolutionOption>()
+    if (conflictingParents.isNotEmpty()) {
+        val aiAlreadyRecommended = out.any { it.recommended }
+        conflictingParents.forEachIndexed { idx, parent ->
+            deterministic.add(
+                ConflictResolutionOption(
+                    label = "Unlink parent ${parent.fullName}",
+                    detail = "Disconnect ${parent.fullName} (${parent.lifespanLabel}) as parent without deleting either profile.",
+                    unlinkParentId = parent.id,
+                    unlinkParentName = parent.fullName,
+                    recommended = !aiAlreadyRecommended && idx == 0 && !deathPrecedesBirth,
+                ),
+            )
+        }
+    }
+
     if (deathPrecedesBirth && deathYear != null) {
         val birthApprox = bParsed.approximate || (person.birthDay == null && person.deathDay != null)
         val deathApprox = dParsed.approximate || (person.deathDay == null && person.birthDay != null)
-        val aiAlreadyRecommended = out.any { it.recommended }
+        val aiAlreadyRecommended = out.any { it.recommended } || deterministic.any { it.recommended }
 
         val removeBirthOpt = ConflictResolutionOption(
             label = "Remove birth date",
@@ -422,24 +458,23 @@ internal fun buildConflictResolutionOptions(
         if (removeDeathOpt.recommended) {
             deterministic.add(removeDeathOpt)
             deterministic.add(removeBirthOpt)
+            deterministic.add(abtSameYearOpt)
+            deterministic.add(befDeathOpt)
         } else {
             deterministic.add(removeBirthOpt)
             deterministic.add(abtSameYearOpt)
             deterministic.add(befDeathOpt)
             deterministic.add(removeDeathOpt)
         }
-        if (removeDeathOpt.recommended) {
-            deterministic.add(abtSameYearOpt)
-            deterministic.add(befDeathOpt)
-        }
     } else {
+        val alreadyRec = out.any { it.recommended } || deterministic.any { it.recommended }
         if (birthLabel.isNotBlank()) {
             deterministic.add(
                 ConflictResolutionOption(
                     label = "Remove birth date",
                     detail = "Clear recorded birth date ($birthLabel).",
                     clearBirthDate = true,
-                    recommended = out.isEmpty() && bParsed.approximate,
+                    recommended = !alreadyRec && bParsed.approximate,
                 ),
             )
         }
@@ -449,7 +484,7 @@ internal fun buildConflictResolutionOptions(
                     label = "Remove death date",
                     detail = "Clear recorded death date ($deathLabel).",
                     clearDeathDate = true,
-                    recommended = out.isEmpty() && !bParsed.approximate && dParsed.approximate,
+                    recommended = !alreadyRec && !bParsed.approximate && dParsed.approximate,
                 ),
             )
         }

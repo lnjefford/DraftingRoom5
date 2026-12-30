@@ -36,6 +36,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
@@ -220,7 +221,8 @@ internal object GenealogyAiResearchEngine {
     private fun hasActionableMutation(changes: JSONObject): Boolean {
         val keys = changes.keys()
         while (keys.hasNext()) {
-            if (keys.next() != "resolutions") return true
+            val k = keys.next()
+            if (k != "resolutions" && k != "connectionWarnings") return true
         }
         return false
     }
@@ -565,6 +567,109 @@ internal object GenealogyAiResearchEngine {
         )
     }
 
+    /**
+     * Sequentially investigates every unchecked active conflict and/or duplicate in the Review queue
+     * so the user can fix all pending issues in one tap without clicking one at a time.
+     */
+    suspend fun investigateAllActiveIssues(
+        context: Context,
+        db: GenealogyDatabase,
+        kindFilter: ProposalKind? = null,
+        onItemStarted: ((String) -> Unit)? = null,
+        onItemFinished: (() -> Unit)? = null,
+        onProgress: ((String) -> Unit)? = null,
+    ): ResearchRunReport = withContext(Dispatchers.IO) {
+        if (!GenealogyAiKeyStore(context).hasKey()) {
+            return@withContext ResearchRunReport(
+                peopleChecked = 0,
+                localAuditAdded = 0,
+                proposalsAdded = 0,
+                usedGemini = false,
+                error = "Add your Gemini API key in Genealogy → Settings to fix active issues with AI.",
+            )
+        }
+        val queue = buildList {
+            if (kindFilter == null || kindFilter == ProposalKind.CONFLICT) {
+                addAll(
+                    db.getPendingProposals(kind = ProposalKind.CONFLICT, limit = 200)
+                        .filter { it.sourceName == "Local Tree Audit" },
+                )
+            }
+            if (kindFilter == null || kindFilter == ProposalKind.DUPLICATE) {
+                addAll(
+                    db.getPendingProposals(kind = ProposalKind.DUPLICATE, limit = 200)
+                        .filter { it.sourceName == "Local Tree Audit" },
+                )
+            }
+        }
+        if (queue.isEmpty()) {
+            return@withContext ResearchRunReport(
+                peopleChecked = 0,
+                localAuditAdded = 0,
+                proposalsAdded = 0,
+                usedGemini = false,
+                summary = "All active issues have already been checked by AI.",
+            )
+        }
+
+        var checked = 0
+        var proposalsAdded = 0
+        var conflictsResolved = 0
+        var duplicatesVerified = 0
+        var failed = 0
+
+        for ((idx, item) in queue.withIndex()) {
+            coroutineContext.ensureActive()
+            val verb = if (item.kind == ProposalKind.DUPLICATE) "Verifying" else "Fixing"
+            onItemStarted?.invoke(item.id)
+            onProgress?.invoke("$verb ${idx + 1}/${queue.size}: ${item.personName}…")
+            val report = runCatching {
+                when (item.kind) {
+                    ProposalKind.CONFLICT -> investigateConflict(context, db, item)
+                    ProposalKind.DUPLICATE -> investigateDuplicate(context, db, item)
+                    ProposalKind.EVIDENCE -> ResearchRunReport(0, 0, 0, false)
+                }
+            }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                ResearchRunReport(1, 0, 0, true, error = formatAiNetworkError(err))
+            }
+            if (report.error != null) {
+                failed++
+            } else {
+                checked++
+                proposalsAdded += report.proposalsAdded
+                conflictsResolved += report.conflictsResolved
+                duplicatesVerified += report.duplicatesVerified
+            }
+            onItemFinished?.invoke()
+        }
+
+        val summaryParts = buildList {
+            val issueWord = if (checked == 1) "issue" else "issues"
+            add("Checked $checked $issueWord")
+            if (conflictsResolved > 0) {
+                val cWord = if (conflictsResolved == 1) "conflict" else "conflicts"
+                add("$conflictsResolved $cWord ready to apply")
+            }
+            if (duplicatesVerified > 0) {
+                val dWord = if (duplicatesVerified == 1) "duplicate" else "duplicates"
+                add("$duplicatesVerified $dWord verified")
+            }
+            if (failed > 0) {
+                add("$failed skipped after error")
+            }
+        }
+        ResearchRunReport(
+            peopleChecked = checked,
+            localAuditAdded = 0,
+            proposalsAdded = proposalsAdded,
+            usedGemini = true,
+            conflictsResolved = conflictsResolved,
+            duplicatesVerified = duplicatesVerified,
+            summary = summaryParts.joinToString(" · "),
+        )
+    }
+
     private suspend fun saveEvidenceProposals(
         db: GenealogyDatabase,
         person: GenealogyPerson,
@@ -572,8 +677,53 @@ internal object GenealogyAiResearchEngine {
     ): Int {
         var added = 0
         for ((index, proposal) in evaluated.withIndex()) {
-            if (proposal.confidence < 65) continue
             val target = proposal.targetPersonId?.takeIf { it.isNotBlank() }?.let { db.getPerson(it) } ?: person
+
+            // Surface any flagged suspicious/contradicted family connections as Conflict review cards
+            proposal.proposedChanges.optJSONArray("connectionWarnings")?.let { warnArr ->
+                for (w in 0 until warnArr.length()) {
+                    val item = warnArr.optJSONObject(w) ?: continue
+                    val warnHeadline = item.optString("headline").trim().ifBlank { continue }
+                    val warnReasoning = item.optString("reasoning").trim().ifBlank { continue }
+                    val warnConf = item.optInt("confidence", 80).coerceIn(55, 99)
+                    val relId = item.optString("relatedPersonId").trim()
+                    val relName = item.optString("relatedPersonName").trim()
+                    val relType = item.optString("relationship").trim().uppercase(Locale.ROOT)
+                    val warnJson = JSONObject().apply {
+                        if (relType == "PARENT" && relId.isNotBlank()) {
+                            put(
+                                "resolutions",
+                                JSONArray().put(
+                                    JSONObject().apply {
+                                        put("label", if (relName.isNotBlank()) "Unlink parent $relName" else "Unlink conflicting parent")
+                                        put("detail", warnReasoning.take(160))
+                                        put("unlinkParentId", relId)
+                                        if (relName.isNotBlank()) put("unlinkParentName", relName)
+                                    },
+                                ),
+                            )
+                        }
+                    }
+                    val warnId = "connwarn:${target.id}:${warnHeadline.hashCode()}"
+                    val insertedWarn = db.insertProposalIfNew(
+                        GenealogyProposal(
+                            id = warnId,
+                            kind = ProposalKind.CONFLICT,
+                            personId = target.id,
+                            personName = "${target.fullName} (${target.lifespanLabel})",
+                            confidence = warnConf,
+                            sourceName = proposal.sourceName.takeIf { it.isNotBlank() && it != "Record Cleanup" } ?: "AI Connection Audit",
+                            sourceUrl = proposal.sourceUrl,
+                            headline = warnHeadline,
+                            reasoning = warnReasoning,
+                            proposedChangesJson = warnJson.toString(),
+                        ),
+                    )
+                    if (insertedWarn) added++
+                }
+            }
+
+            if (proposal.confidence < 65 || !hasActionableMutation(proposal.proposedChanges)) continue
             val localImage = proposal.imageUrl?.let { url ->
                 GenealogyExternalArchives.downloadEvidenceImage(
                     imageUrl = url,
@@ -603,6 +753,15 @@ internal object GenealogyAiResearchEngine {
         return added
     }
 
+    private fun formatRelativeSummary(rel: GenealogyPerson): String {
+        val extras = buildList {
+            add(rel.lifespanLabel)
+            if (rel.birthPlace.isNotBlank()) add("b. ${rel.birthPlace}")
+            if (rel.deathPlace.isNotBlank()) add("d. ${rel.deathPlace}")
+        }.joinToString(", ")
+        return "[id=${rel.id}] ${rel.fullName} ($extras)"
+    }
+
     private fun appendPersonContext(sb: StringBuilder, label: String, detail: GenealogyPersonDetail) {
         val p = detail.person
         sb.appendLine("$label:")
@@ -611,18 +770,22 @@ internal object GenealogyAiResearchEngine {
         sb.appendLine("- Death: ${p.deathDate.ifBlank { "unknown" }} | Place: ${p.deathPlace.ifBlank { "unknown" }}")
         sb.appendLine("- Burial: ${p.burialDate.ifBlank { "unknown" }} | ${p.burialPlace.ifBlank { "unknown" }}")
         if (detail.parents.isNotEmpty()) {
-            sb.appendLine("- Parents: ${detail.parents.joinToString { "${it.fullName} (${it.lifespanLabel})" }}")
+            sb.appendLine("- Parents: ${detail.parents.joinToString("; ") { formatRelativeSummary(it) }}")
+        } else {
+            sb.appendLine("- Parents: (none recorded)")
         }
         if (detail.spouseGroups.isNotEmpty()) {
             val spousesText = detail.spouseGroups.joinToString("; ") { g ->
-                val sp = g.spouse?.let { "${it.fullName} (${it.lifespanLabel})" } ?: "Unknown spouse"
-                val kids = if (g.children.isNotEmpty()) " -> children: ${g.children.take(5).joinToString { "${it.fullName} (${it.lifespanLabel})" }}" else ""
-                "$sp$kids"
+                val sp = g.spouse?.let { formatRelativeSummary(it) } ?: "Unknown spouse"
+                val marr = listOf(g.family.marriageDate, g.family.marriagePlace).filter { it.isNotBlank() }.joinToString(", ")
+                val marrPart = if (marr.isNotBlank()) " [m. $marr]" else ""
+                val kids = if (g.children.isNotEmpty()) " -> children: ${g.children.take(6).joinToString(", ") { formatRelativeSummary(it) }}" else ""
+                "$sp$marrPart$kids"
             }
             sb.appendLine("- Spouses & children: $spousesText")
         }
         if (detail.siblings.isNotEmpty()) {
-            sb.appendLine("- Siblings: ${detail.siblings.take(6).joinToString { "${it.fullName} (${it.lifespanLabel})" }}")
+            sb.appendLine("- Siblings: ${detail.siblings.take(6).joinToString("; ") { formatRelativeSummary(it) }}")
         }
         if (detail.events.isNotEmpty()) {
             sb.appendLine("- Recorded events:")
@@ -653,12 +816,13 @@ internal object GenealogyAiResearchEngine {
 
     internal fun buildGeminiPrompt(detail: GenealogyPersonDetail, findings: List<ArchiveFinding>): String {
         val sb = StringBuilder()
-        sb.appendLine("You are a rigorous forensic genealogist validating records, structuring timelines, and cleaning typos for a family tree.")
+        sb.appendLine("You are a rigorous forensic genealogist validating records, family tree connections, timelines, and typos for a family tree.")
         sb.appendLine("Use Google Search to check public genealogical records (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) for this person, and cross-check parents/spouses/locations to avoid namesakes.")
-        sb.appendLine("NEVER invent facts. Do THREE things so this person's record is as clean and discretely documented as possible:")
+        sb.appendLine("NEVER invent facts. Do FOUR things so this person's record and tree connections are verified, clean, and discretely documented:")
         sb.appendLine("1) Propose verified missing or corrected facts, discrete life events, and images backed by concrete supporting evidence and source URLs.")
         sb.appendLine("2) Log discrete life events and move event-specific details out of general notes into those events: whenever existing notes OR verified records describe specific dated/located life events (Census, Residence, Occupation, Military Service, Education, Baptism, Christening, Marriage, Immigration, Emigration, Naturalization, Burial, Probate, Will, Land/Homestead, Church/Community role, or details about Birth/Death), create structured entries in \"events\" (or enrich an existing [Event id=...] via \"eventUpdates\") with the relevant note details moved into each event's \"description\" (and optional \"attribution\" if the note cites a source). Then update \"cleanedNotes\" so general notes keep ONLY non-event biographical context without duplicating moved event facts, or put a note's ID in \"deletedNoteIds\" if 100% of that note's facts were moved into discrete events/vital fields. NEVER discard any factual detail — every fact removed from a note MUST be preserved inside an event description or vital field.")
         sb.appendLine("3) Audit ALL existing fields — name, birth/death/burial, recorded events (including marriage dates & places like '!st Baptist Church' -> '1st Baptist Church'), and remaining notes — for clear typos, Shift-key glitches, OCR errors, stray characters (e.g. '2010l', 'Cemetary'), awkward spacing, repeated spaces, excessive blank lines, or broken mid-sentence hard-wrapped newlines from old GEDCOM exports.")
+        sb.appendLine("4) VALIDATE EVERY RECORDED FAMILY CONNECTION (parents, spouses, children, and siblings listed with [id=...] above): verify against census households, birth/marriage/death records, obituaries, Find A Grave, and biological/geographic plausibility that the recorded parents, spouses, and children actually belong to this person and were not attached to a namesake, grandparent, or wrong generation. If records prove a connection is wrong or a verified parent/spouse/child is missing, include structured entries in \"connectionFixes\" (for example, UNLINK_PARENT using the exact [id=...] and/or ADD_FATHER, ADD_MOTHER, ADD_SPOUSE, ADD_CHILD). If records strongly contradict a recorded family connection (or make it biologically/historically implausible) even when the true relative is not yet confirmed, report it in \"connectionWarnings\" so the user is alerted in Review.")
         sb.appendLine()
         appendPersonContext(sb, "TARGET PERSON", detail)
         sb.appendLine()
@@ -674,7 +838,7 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts, events structured, or exact typo/formatting fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"events\": [{\"label\": \"Census\", \"tag\": \"CENS\", \"dateRaw\": \"1920\", \"place\": \"Tell City, Perry County, Indiana\", \"description\": \"Clean event-specific details moved from notes or record.\", \"attribution\": \"optional source cited in note\"}], \"eventUpdates\": [{\"eventId\": 42, \"label\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"Details moved into this existing event.\"}], \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"cleaned remaining text of that note (or empty with remove:true if 100% moved to events)\", \"remove\": false}], \"deletedNoteIds\": [124], \"note\": \"\"}]}.")
+        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts, verified or corrected family connections, events structured, or exact typo/formatting fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"events\": [{\"label\": \"Census\", \"tag\": \"CENS\", \"dateRaw\": \"1920\", \"place\": \"Tell City, Perry County, Indiana\", \"description\": \"Clean event-specific details moved from notes or record.\", \"attribution\": \"optional source cited in note\"}], \"eventUpdates\": [{\"eventId\": 42, \"label\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"Details moved into this existing event.\"}], \"connectionFixes\": [{\"action\": \"UNLINK_PARENT\" | \"UNLINK_SPOUSE\" | \"UNLINK_CHILD\" | \"ADD_FATHER\" | \"ADD_MOTHER\" | \"ADD_SPOUSE\" | \"ADD_CHILD\", \"relatedPersonId\": \"@I123@\", \"relatedPersonName\": \"John Cooksey\", \"givenName\": \"\", \"surname\": \"\", \"sex\": \"M\" | \"F\" | \"U\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"reason\": \"why this connection fix is verified\"}], \"connectionWarnings\": [{\"headline\": \"Recorded father John Cooksey (d. 1809) contradicts 1880 Census\", \"reasoning\": \"2 sentences citing why this link appears incorrect\", \"relatedPersonId\": \"@I123@\", \"relatedPersonName\": \"John Cooksey\", \"relationship\": \"PARENT\" | \"SPOUSE\" | \"CHILD\", \"confidence\": 85}], \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"cleaned remaining text of that note (or empty with remove:true if 100% moved to events)\", \"remove\": false}], \"deletedNoteIds\": [124], \"note\": \"\"}]}.")
         sb.appendLine("Only populate fields that are new, structured, or corrected. Prefer structured \"events\" and \"eventUpdates\" over dumping facts into general \"note\". Use GEDCOM dates (e.g. '14 JUN 1918', '1920', 'ABT 1852'). Keep paragraphs clean with single spaces and proper line breaks. Leave \"note\" EMPTY for typo/formatting/date/place/event-organization fixes — only put genuine general biographical context that does not fit any discrete event in \"note\", NEVER edit logs. For internal typo, formatting, or note-to-event cleanup without a new web source, leave \"sourceUrl\" empty and set \"sourceName\" to \"Record Cleanup\".")
         return sb.toString()
     }
@@ -686,11 +850,11 @@ internal object GenealogyAiResearchEngine {
         userDirection: String = "",
     ): String {
         val sb = StringBuilder()
-        sb.appendLine("You are a forensic genealogist resolving a specific timeline conflict in a family tree.")
+        sb.appendLine("You are a forensic genealogist resolving a specific timeline or family-connection conflict in a family tree.")
         sb.appendLine("The user relies on you to gather supporting facts from Google Search (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) and the person's family context, AND to give a clear resolution path so records are never left stuck in conflict.")
-        sb.appendLine("NEVER fabricate exact dates. Only propose an exact replacement date if supported by real records or unmistakable internal evidence. However, if ONE date (such as death) is confirmed by records and the conflicting approximate/unsupported date (such as birth) has no record, you SHOULD either:")
-        sb.appendLine("- Propose removing the unsupported date (\"clearBirthDate\": true or \"clearDeathDate\": true) along with any confirmed supporting events (like Burial) if that cleanup is clearly justified; OR")
-        sb.appendLine("- Return ranked pragmatic options in \"resolutions\" (for example: removing the unsupported birth date, or setting birthDate to \"ABT <deathYear>\" for a possible stillbirth/infant death, or \"BEF <deathYear>\") so the user can choose in one tap.")
+        sb.appendLine("Check BOTH whether a date is wrong AND whether a recorded parent/spouse/child connection is mislinked (for example, a grandparent or namesake attached as a parent). NEVER fabricate exact dates.")
+        sb.appendLine("- If a recorded parent/spouse/child connection is clearly wrong according to records or timeline impossibility, propose \"connectionFixes\" (e.g. UNLINK_PARENT using the exact [id=...] and optionally ADD_FATHER/ADD_MOTHER with the verified parent).")
+        sb.appendLine("- If ONE date (such as death) is confirmed by records and the conflicting approximate/unsupported date (such as birth) has no record, either propose removing the unsupported date (\"clearBirthDate\": true or \"clearDeathDate\": true) along with any confirmed supporting events, OR return ranked pragmatic options in \"resolutions\" (removing the unsupported date, setting \"ABT <deathYear>\" for stillbirth/infant death, \"BEF <deathYear>\", or \"unlinkParentId\" for a mislinked parent).")
         sb.appendLine("Log any supporting dated facts (e.g., Census, Residence, Burial, Military Service) as discrete entries in \"events\" rather than dumping them into unstructured notes.")
         sb.appendLine()
         sb.appendLine("CONFLICT TO RESOLVE:")
@@ -700,7 +864,7 @@ internal object GenealogyAiResearchEngine {
             sb.appendLine()
             sb.appendLine("USER DIRECTION (FOLLOW THIS CAREFULLY):")
             sb.appendLine(userDirection)
-            sb.appendLine("Apply the user's requested resolution or tweak directly in the proposal fields (using clearBirthDate/clearDeathDate, GEDCOM dates like 'ABT 1896', events, etc.) with confidence >= 80 so they can approve it right away, while still honoring factual accuracy.")
+            sb.appendLine("Apply the user's requested resolution or tweak directly in the proposal fields (using clearBirthDate/clearDeathDate, GEDCOM dates like 'ABT 1896', connectionFixes, events, etc.) with confidence >= 80 so they can approve it right away, while still honoring factual accuracy.")
         }
         sb.appendLine()
         appendPersonContext(sb, "PERSON WITH CONFLICT", detail)
@@ -714,7 +878,7 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Confirm death 3 Feb 1896 and remove unsupported birth date\", \"reasoning\": \"2-3 sentences explaining the supporting evidence and resolution\", \"confidence\": 88, \"sourceName\": \"e.g. Find A Grave\", \"sourceUrl\": \"https://...\", \"imageUrl\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": [{\"label\": \"Burial\", \"tag\": \"BURI\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"eventUpdates\": [], \"cleanedNotes\": [], \"deletedNoteIds\": [], \"resolutions\": [{\"label\": \"Remove birth date\", \"detail\": \"Keep confirmed death and clear unsupported birth date.\", \"birthDate\": \"\", \"clearBirthDate\": true, \"deathDate\": \"\", \"clearDeathDate\": false}], \"note\": \"\"}]}.")
+        sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Unlink wrong father John Cooksey (d. 1809) and add William Cooksey\", \"reasoning\": \"2-3 sentences explaining the supporting evidence and resolution\", \"confidence\": 88, \"sourceName\": \"e.g. Find A Grave\", \"sourceUrl\": \"https://...\", \"imageUrl\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": [{\"label\": \"Burial\", \"tag\": \"BURI\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"eventUpdates\": [], \"connectionFixes\": [{\"action\": \"UNLINK_PARENT\" | \"UNLINK_SPOUSE\" | \"UNLINK_CHILD\" | \"ADD_FATHER\" | \"ADD_MOTHER\" | \"ADD_SPOUSE\" | \"ADD_CHILD\", \"relatedPersonId\": \"@I123@\", \"relatedPersonName\": \"\", \"givenName\": \"\", \"surname\": \"\", \"sex\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"reason\": \"\"}], \"cleanedNotes\": [], \"deletedNoteIds\": [], \"resolutions\": [{\"label\": \"Remove birth date\", \"detail\": \"Keep confirmed death and clear unsupported birth date.\", \"birthDate\": \"\", \"clearBirthDate\": true, \"deathDate\": \"\", \"clearDeathDate\": false, \"unlinkParentId\": \"\", \"unlinkParentName\": \"\"}], \"note\": \"\"}]}.")
         sb.appendLine("Leave \"note\" empty unless adding genuine general biographical context that does not fit an event. If you could NOT confirm a single definitive fix and the user gave no specific resolution instruction, return a single entry with confidence 40, empty direct change fields, a clear reasoning summary of what was confirmed vs. unverified, and 2-3 pragmatic choices in \"resolutions\".")
         return sb.toString()
     }
@@ -739,7 +903,7 @@ internal object GenealogyAiResearchEngine {
         sb.appendLine()
         appendPersonContext(sb, "TARGET PERSON", detail)
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON with ONE revised proposal: {\"proposals\": [{\"headline\": \"short updated title\", \"reasoning\": \"2-3 sentences summarizing the updated proposal and how the user's direction was applied\", \"confidence\": 88, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"events\": [{\"label\": \"\", \"tag\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\", \"attribution\": \"\"}], \"eventUpdates\": [{\"eventId\": 42, \"label\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"\", \"remove\": false}], \"deletedNoteIds\": [], \"note\": \"\"}]}.")
+        sb.appendLine("Return ONLY raw valid JSON with ONE revised proposal: {\"proposals\": [{\"headline\": \"short updated title\", \"reasoning\": \"2-3 sentences summarizing the updated proposal and how the user's direction was applied\", \"confidence\": 88, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"events\": [{\"label\": \"\", \"tag\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\", \"attribution\": \"\"}], \"eventUpdates\": [{\"eventId\": 42, \"label\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"connectionFixes\": [{\"action\": \"UNLINK_PARENT\" | \"UNLINK_SPOUSE\" | \"UNLINK_CHILD\" | \"ADD_FATHER\" | \"ADD_MOTHER\" | \"ADD_SPOUSE\" | \"ADD_CHILD\", \"relatedPersonId\": \"\", \"relatedPersonName\": \"\", \"givenName\": \"\", \"surname\": \"\", \"sex\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"reason\": \"\"}], \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"\", \"remove\": false}], \"deletedNoteIds\": [], \"note\": \"\"}]}.")
         sb.appendLine("Populate ALL fields that should remain in the final proposal (omit any change the user asked to drop). Use GEDCOM dates (e.g. '3 FEB 1896', 'ABT 1896', 'BEF 1896'). Leave \"note\" empty unless genuine general biographical context belongs there.")
         return sb.toString()
     }
@@ -1671,7 +1835,9 @@ internal object GenealogyAiResearchEngine {
                         val clearB = item.optBoolean("clearBirthDate", false)
                         val dDate = item.optString("deathDate").trim()
                         val clearD = item.optBoolean("clearDeathDate", false)
-                        if (label.isNotBlank() && (bDate.isNotBlank() || clearB || dDate.isNotBlank() || clearD)) {
+                        val unlinkParentId = item.optString("unlinkParentId").trim()
+                        val unlinkParentName = item.optString("unlinkParentName").trim()
+                        if (label.isNotBlank() && (bDate.isNotBlank() || clearB || dDate.isNotBlank() || clearD || unlinkParentId.isNotBlank())) {
                             cleanRes.put(
                                 JSONObject().apply {
                                     put("label", label)
@@ -1680,11 +1846,68 @@ internal object GenealogyAiResearchEngine {
                                     if (clearB) put("clearBirthDate", true)
                                     if (dDate.isNotBlank()) put("deathDate", dDate)
                                     if (clearD) put("clearDeathDate", true)
+                                    if (unlinkParentId.isNotBlank()) put("unlinkParentId", unlinkParentId)
+                                    if (unlinkParentName.isNotBlank()) put("unlinkParentName", unlinkParentName)
                                 },
                             )
                         }
                     }
                     if (cleanRes.length() > 0) put("resolutions", cleanRes)
+                }
+
+                obj.optJSONArray("connectionFixes")?.let { fixArr ->
+                    val validActions = setOf(
+                        "UNLINK_PARENT", "UNLINK_SPOUSE", "UNLINK_CHILD",
+                        "ADD_PARENT", "ADD_FATHER", "ADD_MOTHER", "LINK_PARENT",
+                        "ADD_SPOUSE", "LINK_SPOUSE", "ADD_CHILD", "LINK_CHILD",
+                    )
+                    val cleanFixes = JSONArray()
+                    for (f in 0 until fixArr.length().coerceAtMost(6)) {
+                        val item = fixArr.optJSONObject(f) ?: continue
+                        val action = item.optString("action").trim().uppercase(Locale.ROOT)
+                        if (action !in validActions) continue
+                        val relId = item.optString("relatedPersonId").trim()
+                        val relName = item.optString("relatedPersonName").trim()
+                        val given = item.optString("givenName").trim()
+                        val surname = item.optString("surname").trim()
+                        val hasIdentity = relId.isNotBlank() || relName.isNotBlank() || given.isNotBlank() || surname.isNotBlank()
+                        if (!hasIdentity) continue
+                        cleanFixes.put(
+                            JSONObject().apply {
+                                put("action", action)
+                                if (relId.isNotBlank()) put("relatedPersonId", relId)
+                                if (relName.isNotBlank()) put("relatedPersonName", relName)
+                                listOf(
+                                    "relationship", "givenName", "surname", "sex",
+                                    "birthDate", "birthPlace", "deathDate", "deathPlace",
+                                    "marriageDate", "marriagePlace", "reason",
+                                ).forEach { k -> item.optString(k).trim().takeIf { it.isNotBlank() }?.let { put(k, it) } }
+                            },
+                        )
+                    }
+                    if (cleanFixes.length() > 0) put("connectionFixes", cleanFixes)
+                }
+
+                obj.optJSONArray("connectionWarnings")?.let { warnArr ->
+                    val cleanWarnings = JSONArray()
+                    for (w in 0 until warnArr.length().coerceAtMost(4)) {
+                        val item = warnArr.optJSONObject(w) ?: continue
+                        val wHead = item.optString("headline").trim()
+                        val wReason = item.optString("reasoning").trim()
+                        if (wHead.isNotBlank() && wReason.isNotBlank()) {
+                            cleanWarnings.put(
+                                JSONObject().apply {
+                                    put("headline", wHead)
+                                    put("reasoning", wReason)
+                                    put("confidence", item.optInt("confidence", 80).coerceIn(55, 99))
+                                    listOf("relatedPersonId", "relatedPersonName", "relationship").forEach { k ->
+                                        item.optString(k).trim().takeIf { it.isNotBlank() }?.let { put(k, it) }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    if (cleanWarnings.length() > 0) put("connectionWarnings", cleanWarnings)
                 }
 
                 val cleanEvents = sanitizeEventsJsonArray(obj.optJSONArray("events"))
@@ -2063,6 +2286,26 @@ internal object GenealogyResearchCoordinator {
         )
     }
 
+    fun enqueueFixAllIssues(context: Context, kindFilter: ProposalKind?, count: Int) {
+        if (isAnyActive || count <= 0) return
+        val appContext = context.applicationContext
+        val kindLabel = when (kindFilter) {
+            ProposalKind.CONFLICT -> if (count == 1) "1 conflict" else "$count conflicts"
+            ProposalKind.DUPLICATE -> if (count == 1) "1 duplicate" else "$count duplicates"
+            else -> if (count == 1) "1 active issue" else "$count active issues"
+        }
+        activeBatchRunning = true
+        activeProposalId = null
+        activePersonId = null
+        liveStatusMessage = "Queued $kindLabel for AI — starting now…"
+        GenealogyResearchWorker.enqueueUserWork(
+            context = appContext,
+            mode = GenealogyResearchWorker.MODE_FIX_ALL,
+            label = kindLabel,
+            kindFilter = kindFilter?.name,
+        )
+    }
+
     fun cancelActive(context: Context) {
         WorkManager.getInstance(context.applicationContext)
             .cancelUniqueWork(GenealogyResearchWorker.USER_ACTIVE_WORK)
@@ -2087,6 +2330,14 @@ internal object GenealogyResearchCoordinator {
         runOnMain { liveStatusMessage = message }
     }
 
+    internal fun onActiveProposalChanged(proposalId: String?) {
+        runOnMain { activeProposalId = proposalId }
+    }
+
+    internal fun onItemCompleted() {
+        runOnMain { completedVersion++ }
+    }
+
     internal fun onWorkStarted(mode: String, proposalId: String?, personId: String?, label: String) {
         runOnMain {
             when (mode) {
@@ -2097,6 +2348,12 @@ internal object GenealogyResearchCoordinator {
                     if (liveStatusMessage.isNullOrBlank()) {
                         liveStatusMessage = "AI Agent running in background (safe to lock screen)…"
                     }
+                }
+                GenealogyResearchWorker.MODE_FIX_ALL -> {
+                    activeBatchRunning = true
+                    activeProposalId = null
+                    activePersonId = null
+                    liveStatusMessage = "Fixing $label with AI in background…"
                 }
                 GenealogyResearchWorker.MODE_INVESTIGATE -> {
                     activeBatchRunning = false
@@ -2180,6 +2437,9 @@ internal class GenealogyResearchWorker(
         val label = inputData.getString(KEY_LABEL).orEmpty().ifBlank { "family tree" }
         val maxPeople = inputData.getInt(KEY_MAX_PEOPLE, 5).coerceIn(1, 10)
         val userInstruction = inputData.getString(KEY_USER_INSTRUCTION).orEmpty()
+        val kindFilter = inputData.getString(KEY_KIND_FILTER)?.let { raw ->
+            runCatching { ProposalKind.valueOf(raw) }.getOrNull()
+        }
 
         val db = GenealogyDatabase.get(applicationContext)
         if (mode == MODE_PERIODIC && (!db.stats().agentEnabled || db.stats().personCount == 0)) {
@@ -2213,6 +2473,21 @@ internal class GenealogyResearchWorker(
                         }
                         finalMessage = report.error ?: report.summary ?: "AI check finished."
                     }
+                    Result.success()
+                }
+                MODE_FIX_ALL -> {
+                    val report = GenealogyAiResearchEngine.investigateAllActiveIssues(
+                        context = applicationContext,
+                        db = db,
+                        kindFilter = kindFilter,
+                        onItemStarted = { id -> GenealogyResearchCoordinator.onActiveProposalChanged(id) },
+                        onItemFinished = { GenealogyResearchCoordinator.onItemCompleted() },
+                        onProgress = { msg ->
+                            GenealogyResearchCoordinator.onProgress(msg)
+                            runCatching { setForegroundAsync(createForegroundInfo("Genealogy AI Research", msg)) }
+                        },
+                    )
+                    finalMessage = report.error ?: report.summary ?: "Finished checking active issues."
                     Result.success()
                 }
                 MODE_REFINE -> {
@@ -2325,6 +2600,7 @@ internal class GenealogyResearchWorker(
 
         internal const val MODE_PERIODIC = "periodic"
         internal const val MODE_BATCH = "batch"
+        internal const val MODE_FIX_ALL = "fix_all"
         internal const val MODE_INVESTIGATE = "investigate"
         internal const val MODE_REFINE = "refine"
         internal const val MODE_PERSON = "person"
@@ -2336,6 +2612,7 @@ internal class GenealogyResearchWorker(
         private const val KEY_LABEL = "label"
         private const val KEY_MAX_PEOPLE = "max_people"
         private const val KEY_USER_INSTRUCTION = "user_instruction"
+        private const val KEY_KIND_FILTER = "kind_filter"
 
         fun schedulePeriodic(context: Context, enabled: Boolean, replaceExisting: Boolean = true) {
             val wm = WorkManager.getInstance(context.applicationContext)
@@ -2363,6 +2640,7 @@ internal class GenealogyResearchWorker(
             label: String = "",
             maxPeople: Int = 5,
             userInstruction: String? = null,
+            kindFilter: String? = null,
         ) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -2375,6 +2653,7 @@ internal class GenealogyResearchWorker(
                 KEY_LABEL to label,
                 KEY_MAX_PEOPLE to maxPeople,
                 KEY_USER_INSTRUCTION to userInstruction,
+                KEY_KIND_FILTER to kindFilter,
             )
             val request = OneTimeWorkRequestBuilder<GenealogyResearchWorker>()
                 .setConstraints(constraints)
