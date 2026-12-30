@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 private enum class PersonTab(val label: String) {
     TIMELINE("Timeline"),
@@ -116,6 +117,8 @@ internal fun GenealogyPersonScreen(
     var editingNote by remember { mutableStateOf<GenealogyNote?>(null) }
     var deletingNote by remember { mutableStateOf<GenealogyNote?>(null) }
     var showAddEventDialog by remember { mutableStateOf(false) }
+    var editingEvent by remember { mutableStateOf<GenealogyEvent?>(null) }
+    var deletingEvent by remember { mutableStateOf<GenealogyEvent?>(null) }
     var editingMarriageEvent by remember { mutableStateOf<GenealogyEvent?>(null) }
     var addRelativeRequest by remember { mutableStateOf<Pair<RelativeAddKind, String?>?>(null) }
     var viewingSource by remember { mutableStateOf<GenealogySourceRecord?>(null) }
@@ -149,6 +152,7 @@ internal fun GenealogyPersonScreen(
     if (showEditDialog && currentDetail != null) {
         EditPersonDialog(
             person = currentDetail.person,
+            db = db,
             onDismiss = { showEditDialog = false },
             onSave = { updated ->
                 scope.launch {
@@ -209,8 +213,12 @@ internal fun GenealogyPersonScreen(
         )
     }
     if (showAddEventDialog && currentDetail != null) {
-        AddEventDialog(
+        EventEditorDialog(
+            title = "Add life event",
+            confirmLabel = "Add",
             personId = currentDetail.person.id,
+            initialEvent = null,
+            db = db,
             onDismiss = { showAddEventDialog = false },
             onSave = { ev ->
                 scope.launch {
@@ -222,12 +230,54 @@ internal fun GenealogyPersonScreen(
             },
         )
     }
+    editingEvent?.let { ev ->
+        if (currentDetail != null) {
+            EventEditorDialog(
+                title = "Edit ${ev.label.lowercase(Locale.ROOT)}",
+                confirmLabel = "Save",
+                personId = currentDetail.person.id,
+                initialEvent = ev,
+                db = db,
+                onDismiss = { editingEvent = null },
+                onSave = { updated ->
+                    scope.launch {
+                        withContext(Dispatchers.IO) { db.updateEvent(updated) }
+                        editingEvent = null
+                        statusMessage = "${updated.label} updated."
+                        reloadKey++
+                    }
+                },
+            )
+        }
+    }
+    deletingEvent?.let { ev ->
+        AlertDialog(
+            onDismissRequest = { deletingEvent = null },
+            title = { Text("Delete ${ev.label.lowercase(Locale.ROOT)}?") },
+            text = {
+                val summary = listOf(ev.dateRaw, ev.place, ev.description).filter { it.isNotBlank() }.joinToString(" · ")
+                Text(summary.ifBlank { "Remove this event from the timeline?" })
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        withContext(Dispatchers.IO) { db.deleteEvent(ev.id) }
+                        deletingEvent = null
+                        statusMessage = "Event removed."
+                        reloadKey++
+                    }
+                }) { Text("Delete", color = GenCoral) }
+            },
+            dismissButton = { TextButton(onClick = { deletingEvent = null }) { Text("Cancel") } },
+        )
+    }
     editingMarriageEvent?.let { ev ->
         val famId = ev.familyId
         if (famId != null) {
             EditMarriageDialog(
                 initialDate = ev.dateRaw,
                 initialPlace = ev.place,
+                db = db,
                 onDismiss = { editingMarriageEvent = null },
                 onSave = { dateRaw, place ->
                     scope.launch {
@@ -245,6 +295,7 @@ internal fun GenealogyPersonScreen(
             AddRelativeDialog(
                 kind = kind,
                 defaultSurname = if (kind == RelativeAddKind.CHILD || kind == RelativeAddKind.FATHER) currentDetail.person.surname else "",
+                db = db,
                 onDismiss = { addRelativeRequest = null },
                 onSave = { newPerson, marriageDate, marriagePlace ->
                     scope.launch {
@@ -497,14 +548,9 @@ internal fun GenealogyPersonScreen(
                     PersonTab.TIMELINE -> PersonTimelineSection(
                         events = currentDetail.events,
                         onAddEvent = { showAddEventDialog = true },
+                        onEditEvent = { ev -> editingEvent = ev },
                         onEditMarriage = { ev -> editingMarriageEvent = ev },
-                        onDeleteEvent = { ev ->
-                            scope.launch {
-                                withContext(Dispatchers.IO) { db.deleteEvent(ev.id) }
-                                statusMessage = "Event removed."
-                                reloadKey++
-                            }
-                        },
+                        onDeleteEvent = { ev -> deletingEvent = ev },
                     )
                     PersonTab.FAMILY -> PersonFamilySection(
                         detail = currentDetail,
@@ -701,6 +747,7 @@ private fun RelationshipBanner(
 private fun PersonTimelineSection(
     events: List<GenealogyEvent>,
     onAddEvent: () -> Unit,
+    onEditEvent: (GenealogyEvent) -> Unit,
     onEditMarriage: (GenealogyEvent) -> Unit,
     onDeleteEvent: (GenealogyEvent) -> Unit,
 ) {
@@ -709,6 +756,11 @@ private fun PersonTimelineSection(
             Text("No dated events recorded yet.", color = GenMuted, style = MaterialTheme.typography.bodySmall)
         } else {
             events.forEach { ev ->
+                val isMarriage = ev.tag == "MARR" && ev.familyId != null
+                val canDelete = ev.id > 0L && ev.tag != "BIRT" && ev.tag != "DEAT" && !isMarriage
+                val onEditClick: () -> Unit = {
+                    if (isMarriage) onEditMarriage(ev) else onEditEvent(ev)
+                }
                 val icon = when (ev.tag) {
                     "MARR" -> Icons.Default.Favorite
                     "RESI", "BURI" -> Icons.Default.LocationOn
@@ -729,6 +781,7 @@ private fun PersonTimelineSection(
                             .clip(RoundedCornerShape(14.dp))
                             .background(GenSurface)
                             .border(1.dp, GenBorder.copy(alpha = 0.75f), RoundedCornerShape(14.dp))
+                            .clickable(onClick = onEditClick)
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
@@ -737,22 +790,39 @@ private fun PersonTimelineSection(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 Icon(icon, contentDescription = null, tint = GenGold, modifier = Modifier.size(15.dp))
                                 Text(
                                     text = listOfNotNull(ev.year?.toString(), ev.label).joinToString("  ·  "),
                                     color = GenGold,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (ev.tag == "MARR" && ev.familyId != null) {
-                                IconButton(onClick = { onEditMarriage(ev) }, modifier = Modifier.size(28.dp)) {
-                                    Icon(Icons.Default.Edit, contentDescription = "Edit marriage", tint = GenMuted, modifier = Modifier.size(16.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = onEditClick, modifier = Modifier.size(28.dp)) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = if (isMarriage) "Edit marriage" else "Edit ${ev.label}",
+                                        tint = GenMuted,
+                                        modifier = Modifier.size(16.dp),
+                                    )
                                 }
-                            } else if (ev.id > 0L && ev.tag != "BIRT" && ev.tag != "DEAT") {
-                                IconButton(onClick = { onDeleteEvent(ev) }, modifier = Modifier.size(28.dp)) {
-                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete event", tint = GenMuted, modifier = Modifier.size(16.dp))
+                                if (canDelete) {
+                                    IconButton(onClick = { onDeleteEvent(ev) }, modifier = Modifier.size(28.dp)) {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteOutline,
+                                            contentDescription = "Delete event",
+                                            tint = GenCoral.copy(alpha = 0.85f),
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1197,6 +1267,7 @@ private fun ExternalDatabasesCard(person: GenealogyPerson, onOpenUrl: (String) -
 @Composable
 private fun EditPersonDialog(
     person: GenealogyPerson,
+    db: GenealogyDatabase,
     onDismiss: () -> Unit,
     onSave: (GenealogyPerson) -> Unit,
 ) {
@@ -1207,19 +1278,23 @@ private fun EditPersonDialog(
     var birthPlace by remember { mutableStateOf(person.birthPlace) }
     var deathDate by remember { mutableStateOf(person.deathDate) }
     var deathPlace by remember { mutableStateOf(person.deathPlace) }
+    var burialDate by remember { mutableStateOf(person.burialDate) }
+    var burialPlace by remember { mutableStateOf(person.burialPlace) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Edit profile") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(value = given, onValueChange = { given = it }, label = { Text("Given name") }, singleLine = true)
                 OutlinedTextField(value = surname, onValueChange = { surname = it }, label = { Text("Surname") }, singleLine = true)
                 OutlinedTextField(value = aka, onValueChange = { aka = it }, label = { Text("Nickname / AKA") }, singleLine = true)
-                OutlinedTextField(value = birthDate, onValueChange = { birthDate = it }, label = { Text("Birth date (e.g. 14 JUN 1918)") }, singleLine = true)
-                OutlinedTextField(value = birthPlace, onValueChange = { birthPlace = it }, label = { Text("Birth place") }, singleLine = true)
-                OutlinedTextField(value = deathDate, onValueChange = { deathDate = it }, label = { Text("Death date") }, singleLine = true)
-                OutlinedTextField(value = deathPlace, onValueChange = { deathPlace = it }, label = { Text("Death place") }, singleLine = true)
+                GenealogyDateField(label = "Birth date", value = birthDate, onValueChange = { birthDate = it })
+                GenealogyPlaceField(label = "Birth place", value = birthPlace, db = db, onValueChange = { birthPlace = it })
+                GenealogyDateField(label = "Death date", value = deathDate, onValueChange = { deathDate = it })
+                GenealogyPlaceField(label = "Death place", value = deathPlace, db = db, onValueChange = { deathPlace = it })
+                GenealogyDateField(label = "Burial date", value = burialDate, onValueChange = { burialDate = it })
+                GenealogyPlaceField(label = "Burial place", value = burialPlace, db = db, onValueChange = { burialPlace = it })
             }
         },
         confirmButton = {
@@ -1243,6 +1318,8 @@ private fun EditPersonDialog(
                         deathMonth = dp.month,
                         deathDay = dp.day,
                         deathPlace = deathPlace.trim(),
+                        burialDate = burialDate.trim(),
+                        burialPlace = burialPlace.trim(),
                     ),
                 )
             }) { Text("Save") }
@@ -1282,6 +1359,7 @@ private fun NoteEditorDialog(
 private fun EditMarriageDialog(
     initialDate: String,
     initialPlace: String,
+    db: GenealogyDatabase,
     onDismiss: () -> Unit,
     onSave: (String, String) -> Unit,
 ) {
@@ -1291,18 +1369,17 @@ private fun EditMarriageDialog(
         onDismissRequest = onDismiss,
         title = { Text("Edit marriage") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                GenealogyDateField(
+                    label = "Marriage date",
                     value = marriageDate,
                     onValueChange = { marriageDate = it },
-                    label = { Text("Marriage date (e.g. 14 JUN 1998)") },
-                    singleLine = true,
                 )
-                OutlinedTextField(
+                GenealogyPlaceField(
+                    label = "Marriage place",
                     value = marriagePlace,
+                    db = db,
                     onValueChange = { marriagePlace = it },
-                    label = { Text("Marriage place") },
-                    maxLines = 3,
                 )
             }
         },
@@ -1324,6 +1401,7 @@ private enum class RelativeAddKind(val title: String, val defaultSex: String) {
 private fun AddRelativeDialog(
     kind: RelativeAddKind,
     defaultSurname: String,
+    db: GenealogyDatabase,
     onDismiss: () -> Unit,
     onSave: (GenealogyPerson, String, String) -> Unit,
 ) {
@@ -1339,7 +1417,7 @@ private fun AddRelativeDialog(
         onDismissRequest = onDismiss,
         title = { Text(kind.title) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = given,
                     onValueChange = { given = it },
@@ -1378,30 +1456,28 @@ private fun AddRelativeDialog(
                         }
                     }
                 }
-                OutlinedTextField(
+                GenealogyDateField(
+                    label = "Birth date (optional)",
                     value = birthDate,
                     onValueChange = { birthDate = it },
-                    label = { Text("Birth date (optional)") },
-                    singleLine = true,
                 )
-                OutlinedTextField(
+                GenealogyPlaceField(
+                    label = "Birth place (optional)",
                     value = birthPlace,
+                    db = db,
                     onValueChange = { birthPlace = it },
-                    label = { Text("Birth place (optional)") },
-                    singleLine = true,
                 )
                 if (kind == RelativeAddKind.SPOUSE) {
-                    OutlinedTextField(
+                    GenealogyDateField(
+                        label = "Marriage date (optional)",
                         value = marriageDate,
                         onValueChange = { marriageDate = it },
-                        label = { Text("Marriage date (optional)") },
-                        singleLine = true,
                     )
-                    OutlinedTextField(
+                    GenealogyPlaceField(
+                        label = "Marriage place (optional)",
                         value = marriagePlace,
+                        db = db,
                         onValueChange = { marriagePlace = it },
-                        label = { Text("Marriage place (optional)") },
-                        singleLine = true,
                     )
                 }
             }
@@ -1439,38 +1515,98 @@ private fun AddRelativeDialog(
 }
 
 @Composable
-private fun AddEventDialog(personId: String, onDismiss: () -> Unit, onSave: (GenealogyEvent) -> Unit) {
-    var label by remember { mutableStateOf("Residence") }
-    var dateRaw by remember { mutableStateOf("") }
-    var place by remember { mutableStateOf("") }
-    var desc by remember { mutableStateOf("") }
+private fun EventEditorDialog(
+    title: String,
+    confirmLabel: String,
+    personId: String,
+    initialEvent: GenealogyEvent?,
+    db: GenealogyDatabase,
+    onDismiss: () -> Unit,
+    onSave: (GenealogyEvent) -> Unit,
+) {
+    val isEditingVital = initialEvent != null && initialEvent.tag in setOf("BIRT", "DEAT", "BURI")
+    val presetLabels = remember {
+        GENEALOGY_EVENT_PRESETS.filter { it.label != "Other" }.map { it.label.lowercase(Locale.ROOT) }.toSet()
+    }
+    var tag by remember(initialEvent) { mutableStateOf(initialEvent?.tag ?: "RESI") }
+    var label by remember(initialEvent) { mutableStateOf(initialEvent?.label?.ifBlank { "Residence" } ?: "Residence") }
+    var customLabelMode by remember(initialEvent) {
+        mutableStateOf(initialEvent != null && !isEditingVital && initialEvent.label.lowercase(Locale.ROOT) !in presetLabels)
+    }
+    var dateRaw by remember(initialEvent) { mutableStateOf(initialEvent?.dateRaw.orEmpty()) }
+    var place by remember(initialEvent) { mutableStateOf(initialEvent?.place.orEmpty()) }
+    var desc by remember(initialEvent) { mutableStateOf(initialEvent?.description.orEmpty()) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add life event") },
+        title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("Event type (e.g. Residence, Census)") }, singleLine = true)
-                OutlinedTextField(value = dateRaw, onValueChange = { dateRaw = it }, label = { Text("Date (e.g. 1950 or 27 JUN 1942)") }, singleLine = true)
-                OutlinedTextField(value = place, onValueChange = { place = it }, label = { Text("Place") }, singleLine = true)
-                OutlinedTextField(value = desc, onValueChange = { desc = it }, label = { Text("Details") }, maxLines = 3)
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                EventTypePicker(
+                    selectedTag = tag,
+                    selectedLabel = label,
+                    lockVitalType = isEditingVital,
+                    onSelect = { newTag, newLabel, isCustom ->
+                        tag = newTag
+                        label = newLabel
+                        customLabelMode = isCustom
+                    },
+                )
+                if (customLabelMode && !isEditingVital) {
+                    OutlinedTextField(
+                        value = label,
+                        onValueChange = { label = it },
+                        label = { Text("Custom event name") },
+                        singleLine = true,
+                    )
+                }
+                GenealogyDateField(
+                    label = "Event date",
+                    value = dateRaw,
+                    onValueChange = { dateRaw = it },
+                )
+                GenealogyPlaceField(
+                    label = "Event location",
+                    value = place,
+                    db = db,
+                    onValueChange = { place = it },
+                )
+                OutlinedTextField(
+                    value = desc,
+                    onValueChange = { desc = it },
+                    label = { Text("Details (optional)") },
+                    maxLines = 3,
+                )
             }
         },
         confirmButton = {
             TextButton(enabled = label.isNotBlank(), onClick = {
                 val parsed = parseGedcomDate(dateRaw)
-                val tag = when (label.trim().lowercase()) {
-                    "birth" -> "BIRT"
-                    "death" -> "DEAT"
-                    "burial" -> "BURI"
-                    "residence" -> "RESI"
-                    "census" -> "CENS"
-                    "occupation" -> "OCCU"
-                    else -> "EVEN"
+                val resolvedTag = if (isEditingVital) {
+                    initialEvent.tag
+                } else {
+                    when (label.trim().lowercase(Locale.ROOT)) {
+                        "birth" -> "BIRT"
+                        "death" -> "DEAT"
+                        "burial" -> "BURI"
+                        "residence" -> "RESI"
+                        "census" -> "CENS"
+                        "occupation" -> "OCCU"
+                        "immigration" -> "IMMI"
+                        "education" -> "EDUC"
+                        "baptism" -> "BAPM"
+                        else -> tag.ifBlank { "EVEN" }
+                    }
                 }
                 onSave(
                     GenealogyEvent(
-                        personId = personId,
-                        tag = tag,
+                        id = initialEvent?.id ?: 0L,
+                        personId = initialEvent?.personId ?: personId,
+                        familyId = initialEvent?.familyId,
+                        tag = resolvedTag,
                         label = label.trim(),
                         dateRaw = dateRaw.trim(),
                         year = parsed.year,
@@ -1480,7 +1616,7 @@ private fun AddEventDialog(personId: String, onDismiss: () -> Unit, onSave: (Gen
                         description = desc.trim(),
                     ),
                 )
-            }) { Text("Add") }
+            }) { Text(confirmLabel) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )

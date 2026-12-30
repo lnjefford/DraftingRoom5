@@ -740,6 +740,50 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }
         val siblings = siblingIds.mapNotNull(::getPerson)
 
+        if (events.none { it.tag == "BIRT" } && (person.birthDate.isNotBlank() || person.birthPlace.isNotBlank())) {
+            events.add(
+                GenealogyEvent(
+                    personId = person.id,
+                    tag = "BIRT",
+                    label = "Birth",
+                    dateRaw = person.birthDate,
+                    year = person.birthYear,
+                    month = person.birthMonth,
+                    day = person.birthDay,
+                    place = person.birthPlace,
+                ),
+            )
+        }
+        if (events.none { it.tag == "DEAT" } && (person.deathDate.isNotBlank() || person.deathPlace.isNotBlank())) {
+            events.add(
+                GenealogyEvent(
+                    personId = person.id,
+                    tag = "DEAT",
+                    label = "Death",
+                    dateRaw = person.deathDate,
+                    year = person.deathYear,
+                    month = person.deathMonth,
+                    day = person.deathDay,
+                    place = person.deathPlace,
+                ),
+            )
+        }
+        if (events.none { it.tag == "BURI" } && (person.burialDate.isNotBlank() || person.burialPlace.isNotBlank())) {
+            val bp = parseGedcomDate(person.burialDate)
+            events.add(
+                GenealogyEvent(
+                    personId = person.id,
+                    tag = "BURI",
+                    label = "Burial",
+                    dateRaw = person.burialDate,
+                    year = bp.year,
+                    month = bp.month,
+                    day = bp.day,
+                    place = person.burialPlace,
+                ),
+            )
+        }
+
         val sortedEvents = events.sortedWith(compareBy({ it.year ?: 9999 }, { it.month ?: 99 }, { it.day ?: 99 }))
         val sources = getSourcesForPerson(personId)
         return GenealogyPersonDetail(person, sortedEvents, notes, media, parents, spouseGroups, siblings, sources)
@@ -1751,8 +1795,60 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("updated_at", System.currentTimeMillis())
         }
         db.update("people", values, "id = ?", arrayOf(person.id))
+        syncPersonVitalEvent(person.id, "BIRT", "Birth", person.birthDate, person.birthYear, person.birthMonth, person.birthDay, person.birthPlace)
+        syncPersonVitalEvent(person.id, "DEAT", "Death", person.deathDate, person.deathYear, person.deathMonth, person.deathDay, person.deathPlace)
+        val burialParsed = parseGedcomDate(person.burialDate)
+        syncPersonVitalEvent(person.id, "BURI", "Burial", person.burialDate, burialParsed.year, burialParsed.month, burialParsed.day, person.burialPlace)
         refreshFtsRow(person.id)
         markGenealogyDirty()
+    }
+
+    private fun syncPersonVitalEvent(
+        personId: String,
+        tag: String,
+        label: String,
+        dateRaw: String,
+        year: Int?,
+        month: Int?,
+        day: Int?,
+        place: String,
+    ) {
+        val existing = db.rawQuery(
+            "SELECT id, description FROM events WHERE person_id = ? AND tag = ? ORDER BY id ASC LIMIT 1",
+            arrayOf(personId, tag),
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) to c.getString(1) else null }
+
+        if (existing != null) {
+            if (dateRaw.isBlank() && place.isBlank() && existing.second.isBlank()) {
+                db.delete("events", "id = ?", arrayOf(existing.first.toString()))
+            } else {
+                db.update(
+                    "events",
+                    ContentValues().apply {
+                        put("date_raw", dateRaw.trim())
+                        putNullableInt("year", year)
+                        putNullableInt("month", month)
+                        putNullableInt("day", day)
+                        put("place", place.trim())
+                    },
+                    "id = ?",
+                    arrayOf(existing.first.toString()),
+                )
+            }
+        } else if (dateRaw.isNotBlank() || place.isNotBlank()) {
+            db.insert("events", null, ContentValues().apply {
+                put("person_id", personId)
+                putNull("family_id")
+                put("tag", tag)
+                put("label", label)
+                put("date_raw", dateRaw.trim())
+                putNullableInt("year", year)
+                putNullableInt("month", month)
+                putNullableInt("day", day)
+                put("place", place.trim())
+                put("description", "")
+            })
+        }
     }
 
     fun addNote(ownerId: String, text: String) {
@@ -1796,13 +1892,138 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("place", event.place)
             put("description", event.description)
         })
+        val pid = event.personId
+        if (pid != null && event.tag in setOf("BIRT", "DEAT", "BURI")) {
+            syncVitalEventToPersonColumns(pid, event, overwriteExisting = false)
+        }
         markGenealogyDirty()
+    }
+
+    fun updateEvent(event: GenealogyEvent) {
+        val values = ContentValues().apply {
+            put("tag", event.tag)
+            put("label", event.label)
+            put("date_raw", event.dateRaw.trim())
+            putNullableInt("year", event.year)
+            putNullableInt("month", event.month)
+            putNullableInt("day", event.day)
+            put("place", event.place.trim())
+            put("description", event.description.trim())
+        }
+        if (event.id > 0L) {
+            db.update("events", values, "id = ?", arrayOf(event.id.toString()))
+        } else if (event.personId != null) {
+            values.put("person_id", event.personId)
+            values.put("family_id", event.familyId)
+            db.insert("events", null, values)
+        }
+        val pid = event.personId
+        if (pid != null && event.tag in setOf("BIRT", "DEAT", "BURI")) {
+            syncVitalEventToPersonColumns(pid, event, overwriteExisting = true)
+        }
+        markGenealogyDirty()
+    }
+
+    private fun syncVitalEventToPersonColumns(personId: String, event: GenealogyEvent, overwriteExisting: Boolean) {
+        val person = getPerson(personId) ?: return
+        val values = ContentValues().apply { put("updated_at", System.currentTimeMillis()) }
+        var changed = false
+        when (event.tag) {
+            "BIRT" -> {
+                if (overwriteExisting || (person.birthDate.isBlank() && event.dateRaw.isNotBlank())) {
+                    values.put("birth_date", event.dateRaw.trim())
+                    values.putNullableInt("birth_year", event.year)
+                    values.putNullableInt("birth_month", event.month)
+                    values.putNullableInt("birth_day", event.day)
+                    changed = true
+                }
+                if (overwriteExisting || (person.birthPlace.isBlank() && event.place.isNotBlank())) {
+                    values.put("birth_place", event.place.trim())
+                    changed = true
+                }
+            }
+            "DEAT" -> {
+                if (overwriteExisting || (person.deathDate.isBlank() && event.dateRaw.isNotBlank())) {
+                    values.put("death_date", event.dateRaw.trim())
+                    values.putNullableInt("death_year", event.year)
+                    values.putNullableInt("death_month", event.month)
+                    values.putNullableInt("death_day", event.day)
+                    changed = true
+                }
+                if (overwriteExisting || (person.deathPlace.isBlank() && event.place.isNotBlank())) {
+                    values.put("death_place", event.place.trim())
+                    changed = true
+                }
+            }
+            "BURI" -> {
+                if (overwriteExisting || (person.burialDate.isBlank() && event.dateRaw.isNotBlank())) {
+                    values.put("burial_date", event.dateRaw.trim())
+                    changed = true
+                }
+                if (overwriteExisting || (person.burialPlace.isBlank() && event.place.isNotBlank())) {
+                    values.put("burial_place", event.place.trim())
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            db.update("people", values, "id = ?", arrayOf(personId))
+            refreshFtsRow(personId)
+        }
     }
 
     fun deleteEvent(eventId: Long) {
         if (eventId <= 0L) return
         db.delete("events", "id = ?", arrayOf(eventId.toString()))
         markGenealogyDirty()
+    }
+
+    /**
+     * Suggests standardized locations already recorded in the user's tree (towns, counties, churches, cemeteries),
+     * ranked by prefix match and usage frequency.
+     */
+    fun suggestPlaces(query: String, limit: Int = 10): List<String> {
+        val clean = query.trim()
+        val out = mutableListOf<String>()
+        if (clean.isEmpty()) {
+            val sql = """
+                SELECT place, COUNT(*) AS cnt FROM (
+                    SELECT birth_place AS place FROM people WHERE birth_place != ''
+                    UNION ALL SELECT death_place FROM people WHERE death_place != ''
+                    UNION ALL SELECT burial_place FROM people WHERE burial_place != ''
+                    UNION ALL SELECT marriage_place FROM families WHERE marriage_place != ''
+                    UNION ALL SELECT place FROM events WHERE place != ''
+                )
+                GROUP BY place
+                ORDER BY cnt DESC
+                LIMIT ?
+            """.trimIndent()
+            db.rawQuery(sql, arrayOf(limit.toString())).use { c ->
+                while (c.moveToNext()) out.add(c.getString(0))
+            }
+            return out
+        }
+        val likeContains = "%$clean%"
+        val likePrefix = "$clean%"
+        val sql = """
+            SELECT place, COUNT(*) AS cnt FROM (
+                SELECT birth_place AS place FROM people WHERE birth_place LIKE ?
+                UNION ALL SELECT death_place FROM people WHERE death_place LIKE ?
+                UNION ALL SELECT burial_place FROM people WHERE burial_place LIKE ?
+                UNION ALL SELECT marriage_place FROM families WHERE marriage_place LIKE ?
+                UNION ALL SELECT place FROM events WHERE place LIKE ?
+            )
+            GROUP BY place
+            ORDER BY CASE WHEN place LIKE ? THEN 0 ELSE 1 END ASC, cnt DESC, LENGTH(place) ASC
+            LIMIT ?
+        """.trimIndent()
+        db.rawQuery(
+            sql,
+            arrayOf(likeContains, likeContains, likeContains, likeContains, likeContains, likePrefix, limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.getString(0))
+        }
+        return out
     }
 
     fun updateFamilyMarriage(familyId: String, marriageDate: String, marriagePlace: String) {

@@ -374,4 +374,55 @@ class GenealogyCodecAndGraphTest {
         assertTrue(GenealogyAiResearchEngine.formatAiNetworkError(java.net.SocketTimeoutException("timeout")).contains("retries"))
         assertTrue(GenealogyAiResearchEngine.formatAiNetworkError(java.net.UnknownHostException("host")).contains("internet"))
     }
+
+    @Test fun formatsAndParsesStructuredDates() {
+        assertEquals("14 JUN 1918", formatStructuredGedcomDate(GedcomDateQualifier.EXACT, 1918, 6, 14))
+        assertEquals("ABT 1825", formatStructuredGedcomDate(GedcomDateQualifier.ABOUT, 1825, null, null))
+        assertEquals("BEF MAY 1900", formatStructuredGedcomDate(GedcomDateQualifier.BEFORE, 1900, 5, null))
+        assertEquals("AFT 28 FEB 1900", formatStructuredGedcomDate(GedcomDateQualifier.AFTER, 1900, 2, 31))
+        assertEquals("29 FEB 2000", formatStructuredGedcomDate(GedcomDateQualifier.EXACT, 2000, 2, 29))
+
+        val parsed = parseStructuredGedcomDate("BEF 14 JUN 1918")
+        assertEquals(GedcomDateQualifier.BEFORE, parsed.qualifier)
+        assertEquals(1918, parsed.year)
+        assertEquals(6, parsed.month)
+        assertEquals(14, parsed.day)
+
+        val approx = parseStructuredGedcomDate("ABT 1852")
+        assertEquals(GedcomDateQualifier.ABOUT, approx.qualifier)
+        assertEquals(1852, approx.year)
+        assertNull(approx.month)
+        assertNull(approx.day)
+    }
+
+    @Test fun parsesStandardizedPlaceSearchResults() {
+        val nominatimJson = """
+            [
+              {
+                "name": "Tell City",
+                "class": "boundary",
+                "address": {"city": "Tell City", "county": "Perry County", "state": "Indiana", "country": "United States"}
+              },
+              {
+                "name": "First Baptist Church",
+                "class": "amenity",
+                "address": {"town": "Tell City", "county": "Perry County", "state": "Indiana", "country": "United States"}
+              }
+            ]
+        """.trimIndent()
+        val nom = GenealogyExternalArchives.parseNominatimPlaceResults(nominatimJson)
+        assertEquals(
+            listOf(
+                "Tell City, Perry County, Indiana, United States",
+                "First Baptist Church, Tell City, Perry County, Indiana, United States",
+            ),
+            nom,
+        )
+
+        val openMeteoJson = """
+            {"results":[{"name":"Greenfield","admin2":"Hancock County","admin1":"Indiana","country":"United States"}]}
+        """.trimIndent()
+        val om = GenealogyExternalArchives.parseOpenMeteoPlaceResults(openMeteoJson)
+        assertEquals(listOf("Greenfield, Hancock County, Indiana, United States"), om)
+    }
 }

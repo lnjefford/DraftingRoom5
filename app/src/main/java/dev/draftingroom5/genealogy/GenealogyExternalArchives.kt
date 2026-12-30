@@ -515,6 +515,99 @@ internal object GenealogyExternalArchives {
         )
     }
 
+    /**
+     * Searches standardized places online (cities, counties, states, countries, churches, cemeteries)
+     * via OpenStreetMap Nominatim with Open-Meteo Geocoding fallback.
+     */
+    suspend fun searchPlacesOnline(query: String, limit: Int = 8): List<String> = withContext(Dispatchers.IO) {
+        val clean = query.trim()
+        if (clean.length < 2) return@withContext emptyList()
+        val nominatim = runCatching {
+            val url = "https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&accept-language=en&limit=$limit&q=${enc(clean)}"
+            parseNominatimPlaceResults(httpGetText(url, 256_000))
+        }.getOrDefault(emptyList())
+        if (nominatim.isNotEmpty()) return@withContext nominatim.take(limit)
+
+        val cityToken = clean.substringBefore(',').trim()
+        val regionFilter = clean.substringAfter(',', "").trim()
+        if (cityToken.length < 2) return@withContext emptyList()
+        runCatching {
+            val url = "https://geocoding-api.open-meteo.com/v1/search?name=${enc(cityToken)}&count=12&language=en&format=json"
+            val parsed = parseOpenMeteoPlaceResults(httpGetText(url, 256_000))
+            if (regionFilter.isNotBlank()) {
+                val filtered = parsed.filter { it.contains(regionFilter, ignoreCase = true) }
+                if (filtered.isNotEmpty()) filtered.take(limit) else parsed.take(limit)
+            } else {
+                parsed.take(limit)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun parseNominatimPlaceResults(jsonText: String): List<String> {
+        val arr = runCatching { JSONArray(jsonText) }.getOrNull() ?: return emptyList()
+        val results = LinkedHashSet<String>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val addr = item.optJSONObject("address")
+            val formatted = if (addr != null) {
+                val poiName = item.optString("name").trim()
+                val locality = addr.optString("city").ifBlank {
+                    addr.optString("town").ifBlank {
+                        addr.optString("village").ifBlank {
+                            addr.optString("hamlet").ifBlank { addr.optString("municipality") }
+                        }
+                    }
+                }.trim()
+                val county = addr.optString("county").trim()
+                val state = addr.optString("state").ifBlank { addr.optString("region") }.trim()
+                val country = addr.optString("country").trim()
+
+                val parts = mutableListOf<String>()
+                fun addUnique(seg: String) {
+                    val s = seg.trim()
+                    if (s.isNotBlank() && parts.none { it.equals(s, ignoreCase = true) }) {
+                        parts.add(s)
+                    }
+                }
+                val itemClass = item.optString("class")
+                val includePoi = poiName.isNotBlank() &&
+                    (itemClass in setOf("amenity", "landuse", "building", "historic", "tourism", "leisure") || locality.isBlank())
+                if (includePoi) addUnique(poiName)
+                addUnique(locality)
+                addUnique(county)
+                addUnique(state)
+                addUnique(country)
+                parts.joinToString(", ")
+            } else {
+                item.optString("display_name").trim()
+            }
+            if (formatted.isNotBlank()) results.add(formatted)
+        }
+        return results.toList()
+    }
+
+    internal fun parseOpenMeteoPlaceResults(jsonText: String): List<String> {
+        val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return emptyList()
+        val arr = root.optJSONArray("results") ?: return emptyList()
+        val results = LinkedHashSet<String>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val parts = mutableListOf<String>()
+            fun addUnique(seg: String) {
+                val s = seg.trim()
+                if (s.isNotBlank() && parts.none { it.equals(s, ignoreCase = true) }) {
+                    parts.add(s)
+                }
+            }
+            addUnique(item.optString("name"))
+            addUnique(item.optString("admin2"))
+            addUnique(item.optString("admin1"))
+            addUnique(item.optString("country"))
+            if (parts.isNotEmpty()) results.add(parts.joinToString(", "))
+        }
+        return results.toList()
+    }
+
     private fun enc(value: String): String = URLEncoder.encode(value.trim(), "UTF-8")
 
     private fun httpGetText(address: String, limit: Int): String = httpGetBytes(address, limit).toString(Charsets.UTF_8)
