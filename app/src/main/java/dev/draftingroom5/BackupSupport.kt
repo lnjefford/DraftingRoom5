@@ -119,6 +119,13 @@ internal class AutomaticBackupManager(context: Context) {
             snapshots.write(snapshot)
             val genealogyDb = dev.draftingroom5.genealogy.GenealogyDatabase.get(appContext)
             genealogyDb.backupToArchiveIfNeeded(genealogyBackupFile, nowMillis, force = forceGenealogy)
+            runCatching {
+                genealogyDb.syncToExternalBackupTargetsIfNeeded(
+                    cachedGdzArchive = genealogyBackupFile,
+                    nowMillis = nowMillis,
+                    force = forceGenealogy,
+                )
+            }
             val homePersonId = genealogyDb.getMeta("home_person_id")
             statusPreferences.edit()
                 .putLong("last-success", nowMillis)

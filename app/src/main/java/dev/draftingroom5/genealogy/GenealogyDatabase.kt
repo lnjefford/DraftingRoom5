@@ -5,6 +5,8 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.net.Uri
+import android.provider.DocumentsContract
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
@@ -330,6 +332,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
         val families = countTable("families")
         val notes = countTable("notes")
         val media = countTable("media")
+        val sources = countTable("sources")
         var pendingTotal = 0
         var pendingEvidence = 0
         var pendingDuplicate = 0
@@ -361,6 +364,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             familyCount = families,
             noteCount = notes,
             mediaCount = media,
+            sourceCount = sources,
             pendingProposalCount = pendingTotal,
             pendingEvidenceCount = pendingEvidence,
             pendingDuplicateCount = pendingDuplicate,
@@ -370,8 +374,14 @@ internal class GenealogyDatabase private constructor(context: Context) {
             researchedCount = researched,
             homePersonId = getMeta("home_person_id"),
             photosFolderUri = getMeta("photos_folder_uri"),
+            backupFolderUri = getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() },
+            backupFolderLabel = getMeta("backup_folder_label")?.takeIf { it.isNotBlank() },
+            backupFileUri = getMeta("backup_file_uri")?.takeIf { it.isNotBlank() },
+            backupFileLabel = getMeta("backup_file_label")?.takeIf { it.isNotBlank() },
             lastImportFile = getMeta("last_import_file"),
             lastBackupAtMillis = getMeta("last_backup_at")?.toLongOrNull(),
+            lastExternalBackupAtMillis = getMeta("last_external_backup_at")?.toLongOrNull(),
+            lastExternalBackupError = getMeta("last_external_backup_error")?.takeIf { it.isNotBlank() },
             agentEnabled = getMeta("agent_enabled")?.toBooleanStrictOrNull() ?: true,
             lastAgentRunAtMillis = getMeta("last_agent_run_at")?.toLongOrNull(),
         )
@@ -419,7 +429,10 @@ internal class GenealogyDatabase private constructor(context: Context) {
             VALUES (?,?,?,?,?,?,?,?)
         """.trimIndent())
         val sourceStmt = database.compileStatement(
-            "INSERT OR REPLACE INTO sources (id, title, author, publication, url) VALUES (?,?,?,?,?)",
+            "INSERT OR REPLACE INTO sources (id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        )
+        val personSourceStmt = database.compileStatement(
+            "INSERT OR IGNORE INTO person_sources (person_id, source_id, detail) VALUES (?,?,?)",
         )
 
         var firstPersonId: String? = null
@@ -443,6 +456,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             val summary = GedcomCodec.importAuto(
                 inputStream = inputStream,
                 extractedMediaDir = capturedMediaDir,
+                extractedSourcesDir = capturedSourcesDir,
                 sink = object : GedcomRecordSink {
                     override fun onPerson(
                         person: GenealogyPerson,
@@ -506,6 +520,13 @@ internal class GenealogyDatabase private constructor(context: Context) {
                             eventStmt.bindString(11, ev.attribution)
                             eventStmt.bindString(12, ev.sourceId)
                             eventStmt.executeInsert()
+                            if (ev.sourceId.isNotBlank()) {
+                                personSourceStmt.clearBindings()
+                                personSourceStmt.bindString(1, person.id)
+                                personSourceStmt.bindString(2, ev.sourceId)
+                                personSourceStmt.bindString(3, ev.attribution)
+                                personSourceStmt.executeInsert()
+                            }
                         }
                         notes.forEach { note ->
                             noteStmt.clearBindings()
@@ -514,6 +535,13 @@ internal class GenealogyDatabase private constructor(context: Context) {
                             noteStmt.bindString(3, note.attribution)
                             noteStmt.bindString(4, note.sourceId)
                             noteStmt.executeInsert()
+                            if (note.sourceId.isNotBlank()) {
+                                personSourceStmt.clearBindings()
+                                personSourceStmt.bindString(1, person.id)
+                                personSourceStmt.bindString(2, note.sourceId)
+                                personSourceStmt.bindString(3, note.attribution)
+                                personSourceStmt.executeInsert()
+                            }
                         }
                         media.forEach { m ->
                             val localFile = m.fileName.takeIf { it.isNotBlank() }?.let { fn ->
@@ -531,6 +559,16 @@ internal class GenealogyDatabase private constructor(context: Context) {
                             mediaStmt.executeInsert()
                         }
                         maybeCommitBatch()
+                    }
+
+                    override fun onPersonSourceLinks(personId: String, links: List<Pair<String, String>>) {
+                        links.forEach { (sourceId, detail) ->
+                            personSourceStmt.clearBindings()
+                            personSourceStmt.bindString(1, personId)
+                            personSourceStmt.bindString(2, sourceId)
+                            personSourceStmt.bindString(3, detail)
+                            personSourceStmt.executeInsert()
+                        }
                     }
 
                     override fun onFamily(
@@ -588,12 +626,23 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     }
 
                     override fun onSource(source: GenealogySourceRecord) {
+                        val archiveName = extractFileName(source.localArchivePath)
+                        val resolvedArchive = archiveName.takeIf { it.isNotBlank() }?.let { fn ->
+                            File(capturedSourcesDir, fn).takeIf { it.isFile }?.absolutePath.orEmpty()
+                        }.orEmpty()
+                        val resolvedMime = source.mimeType.ifBlank {
+                            if (resolvedArchive.isNotBlank()) GedcomCodec.guessMimeTypeForFileName(resolvedArchive) else ""
+                        }
                         sourceStmt.clearBindings()
                         sourceStmt.bindString(1, source.id)
                         sourceStmt.bindString(2, source.title)
                         sourceStmt.bindString(3, source.author)
                         sourceStmt.bindString(4, source.publication)
                         sourceStmt.bindString(5, source.url)
+                        sourceStmt.bindString(6, resolvedArchive)
+                        sourceStmt.bindString(7, resolvedMime)
+                        sourceStmt.bindString(8, source.excerpt)
+                        sourceStmt.bindLong(9, if (resolvedArchive.isNotBlank()) System.currentTimeMillis() else source.capturedAtMillis)
                         sourceStmt.executeInsert()
                     }
                 },
@@ -625,6 +674,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             noteStmt.close()
             mediaStmt.close()
             sourceStmt.close()
+            personSourceStmt.close()
         }
     }
 
@@ -3269,9 +3319,78 @@ internal class GenealogyDatabase private constructor(context: Context) {
 
     // --- Streaming GEDCOM 7.0 (.ged & .gdz) Export ---
 
-    fun exportGedcom7(outputStream: OutputStream, asGdzArchive: Boolean) {
+    private fun indexExternalPhotosFolder(): Map<String, Uri> {
+        val rawUri = getMeta("photos_folder_uri")?.takeIf { it.isNotBlank() } ?: return emptyMap()
+        return runCatching {
+            val treeUri = Uri.parse(rawUri)
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
+            val out = LinkedHashMap<String, Uri>()
+            appContext.contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                ),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0) ?: continue
+                    val name = c.getString(1)?.trim().orEmpty()
+                    val mime = c.getString(2).orEmpty()
+                    if (name.isNotBlank() && mime != DocumentsContract.Document.MIME_TYPE_DIR) {
+                        out[name.lowercase(Locale.ROOT)] = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    }
+                }
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun collectReferencedMediaFileNames(): Set<String> {
+        val names = LinkedHashSet<String>()
+        db.rawQuery("SELECT DISTINCT file_name FROM media WHERE file_name != ''", null).use { c ->
+            while (c.moveToNext()) {
+                val n = extractFileName(c.getString(0))
+                if (n.isNotBlank()) names.add(n)
+            }
+        }
+        db.rawQuery("SELECT DISTINCT primary_photo_file FROM people WHERE primary_photo_file != ''", null).use { c ->
+            while (c.moveToNext()) {
+                val n = extractFileName(c.getString(0))
+                if (n.isNotBlank()) names.add(n)
+            }
+        }
+        return names
+    }
+
+    fun exportGedcom7(
+        outputStream: OutputStream,
+        asGdzArchive: Boolean,
+        includeExternalPhotos: Boolean = true,
+    ) {
         val capturedMediaFiles = capturedMediaDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val capturedMediaNamesLower = capturedMediaFiles.mapTo(HashSet()) { it.name.lowercase(Locale.ROOT) }
         val capturedSourceFiles = capturedSourcesDir.listFiles()?.filter { it.isFile }.orEmpty()
+
+        val externalPhotoIndex = if (asGdzArchive && includeExternalPhotos) indexExternalPhotosFolder() else emptyMap()
+        val externalPhotoEntries = mutableListOf<Pair<String, () -> InputStream?>>()
+        val bundledExternalNamesLower = HashSet<String>()
+        if (externalPhotoIndex.isNotEmpty()) {
+            collectReferencedMediaFileNames().forEach { fn ->
+                val lower = fn.lowercase(Locale.ROOT)
+                if (lower !in capturedMediaNamesLower) {
+                    val uri = externalPhotoIndex[lower]
+                    if (uri != null && bundledExternalNamesLower.add(lower)) {
+                        externalPhotoEntries.add(fn to { appContext.contentResolver.openInputStream(uri) })
+                    }
+                }
+            }
+        }
+
         val writeBody: (OutputStream) -> Unit = { out ->
             GedcomCodec.writeGedcom7(
                 outputStream = out,
@@ -3330,9 +3449,16 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     }
                 },
                 mediaArchivePathMapper = { m ->
-                    if (asGdzArchive && m.localCachedPath.isNotBlank() && File(m.localCachedPath).isFile) {
-                        "media/${File(m.localCachedPath).name}"
-                    } else m.filePath.ifBlank { m.fileName }
+                    val fn = m.fileName.ifBlank { extractFileName(m.filePath) }
+                    when {
+                        asGdzArchive && m.localCachedPath.isNotBlank() && File(m.localCachedPath).isFile ->
+                            "media/${File(m.localCachedPath).name}"
+                        asGdzArchive && fn.isNotBlank() && fn.lowercase(Locale.ROOT) in bundledExternalNamesLower ->
+                            "media/$fn"
+                        asGdzArchive && fn.isNotBlank() && fn.lowercase(Locale.ROOT) in capturedMediaNamesLower ->
+                            "media/$fn"
+                        else -> m.filePath.ifBlank { fn }
+                    }
                 },
                 personSourceIdsProvider = { pid ->
                     val sids = mutableListOf<String>()
@@ -3349,7 +3475,13 @@ internal class GenealogyDatabase private constructor(context: Context) {
             )
         }
         if (asGdzArchive) {
-            GedcomCodec.writeGdzArchive(outputStream, capturedMediaFiles, capturedSourceFiles, writeBody)
+            GedcomCodec.writeGdzArchive(
+                outputStream = outputStream,
+                capturedMediaFiles = capturedMediaFiles,
+                capturedSourceFiles = capturedSourceFiles,
+                extraMediaEntries = externalPhotoEntries,
+                writeGedcomBody = writeBody,
+            )
         } else {
             writeBody(outputStream)
         }
@@ -3368,7 +3500,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
         val tempFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
         try {
             tempFile.outputStream().buffered().use { out ->
-                exportGedcom7(out, asGdzArchive = true)
+                exportGedcom7(out, asGdzArchive = true, includeExternalPhotos = true)
             }
             if (!tempFile.renameTo(targetFile)) {
                 tempFile.copyTo(targetFile, overwrite = true)
@@ -3380,6 +3512,208 @@ internal class GenealogyDatabase private constructor(context: Context) {
         } catch (t: Throwable) {
             tempFile.delete()
             throw t
+        }
+    }
+
+    /**
+     * Automatically syncs the complete GEDCOM 7.0 archive (tree, all photos including linked Photos folder,
+     * and all downloaded supporting evidence/documents) to any user-linked Google Drive file and/or
+     * Shared Backup Folder.
+     */
+    fun syncToExternalBackupTargetsIfNeeded(
+        cachedGdzArchive: File? = null,
+        nowMillis: Long = System.currentTimeMillis(),
+        force: Boolean = false,
+    ): Boolean {
+        if (!hasData()) return false
+        val fileUriStr = getMeta("backup_file_uri")?.takeIf { it.isNotBlank() }
+        val folderUriStr = getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() }
+        if (fileUriStr == null && folderUriStr == null) return false
+
+        val dirtyAt = getMeta("genealogy_dirty_at")?.toLongOrNull() ?: 0L
+        val lastExt = getMeta("last_external_backup_at")?.toLongOrNull() ?: 0L
+        if (!force && lastExt > 0L && dirtyAt <= lastExt) return false
+
+        val tempArchive = if (cachedGdzArchive != null && cachedGdzArchive.isFile && cachedGdzArchive.length() > 0L && !force) {
+            null
+        } else {
+            File(baseDir, "external-sync.gdz.tmp").also { tmp ->
+                tmp.outputStream().buffered().use { out ->
+                    exportGedcom7(out, asGdzArchive = true, includeExternalPhotos = true)
+                }
+            }
+        }
+        val sourceArchive = tempArchive ?: cachedGdzArchive!!
+        val errors = mutableListOf<String>()
+        var syncedAny = false
+        try {
+            if (fileUriStr != null) {
+                runCatching {
+                    val uri = Uri.parse(fileUriStr)
+                    appContext.contentResolver.openOutputStream(uri, "wt")?.buffered()?.use { out ->
+                        sourceArchive.inputStream().buffered().use { it.copyTo(out) }
+                    } ?: error("Could not open linked backup file for writing.")
+                    syncedAny = true
+                }.onFailure { err ->
+                    errors.add("Drive file: ${err.message ?: "Access denied — re-link file in Settings"}")
+                }
+            }
+            if (folderUriStr != null) {
+                runCatching {
+                    syncCompleteTreeToSafFolder(Uri.parse(folderUriStr), sourceArchive)
+                    syncedAny = true
+                }.onFailure { err ->
+                    errors.add("Backup folder: ${err.message ?: "Access denied — re-link folder in Settings"}")
+                }
+            }
+            if (syncedAny && errors.isEmpty()) {
+                setMeta("last_external_backup_at", nowMillis.toString())
+                setMeta("last_external_backup_error", "")
+            } else if (errors.isNotEmpty()) {
+                if (syncedAny) setMeta("last_external_backup_at", nowMillis.toString())
+                setMeta("last_external_backup_error", errors.joinToString(" · "))
+            }
+            return syncedAny && errors.isEmpty()
+        } finally {
+            tempArchive?.delete()
+        }
+    }
+
+    fun backupToExternalTargetsNow(): Result<String> = runCatching {
+        check(hasData()) { "Import a family tree first." }
+        val fileUriStr = getMeta("backup_file_uri")?.takeIf { it.isNotBlank() }
+        val folderUriStr = getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() }
+        check(fileUriStr != null || folderUriStr != null) { "Link a Google Drive backup file or folder first." }
+        val now = System.currentTimeMillis()
+        val ok = syncToExternalBackupTargetsIfNeeded(cachedGdzArchive = null, nowMillis = now, force = true)
+        val err = getMeta("last_external_backup_error")?.takeIf { it.isNotBlank() }
+        if (!ok && err != null) error(err)
+        val targets = buildList {
+            if (fileUriStr != null) add(getMeta("backup_file_label")?.ifBlank { "Google Drive .gdz" } ?: "Google Drive .gdz")
+            if (folderUriStr != null) add(getMeta("backup_folder_label")?.ifBlank { "Backup folder" } ?: "Backup folder")
+        }
+        "Synced full tree, photos & supporting documents to ${targets.joinToString(" and ")}."
+    }
+
+    private fun syncCompleteTreeToSafFolder(treeUri: Uri, gdzArchive: File) {
+        val resolver = appContext.contentResolver
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+
+        fun listChildren(parentDocId: String): MutableMap<String, String> {
+            val out = LinkedHashMap<String, String>()
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            resolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                ),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0) ?: continue
+                    val name = c.getString(1)?.trim().orEmpty()
+                    if (name.isNotBlank()) out[name.lowercase(Locale.ROOT)] = docId
+                }
+            }
+            return out
+        }
+
+        fun ensureSubfolder(parentDocId: String, existing: MutableMap<String, String>, folderName: String): String {
+            existing[folderName.lowercase(Locale.ROOT)]?.let { return it }
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+            val createdUri = DocumentsContract.createDocument(
+                resolver,
+                parentUri,
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                folderName,
+            ) ?: error("Could not create subfolder '$folderName'.")
+            val createdId = DocumentsContract.getDocumentId(createdUri)
+            existing[folderName.lowercase(Locale.ROOT)] = createdId
+            return createdId
+        }
+
+        fun writeOrReplaceFile(
+            parentDocId: String,
+            existing: MutableMap<String, String>,
+            displayName: String,
+            mimeType: String,
+            writer: (OutputStream) -> Unit,
+        ) {
+            val docId = existing[displayName.lowercase(Locale.ROOT)]
+            val targetUri = if (docId != null) {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            } else {
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                val created = DocumentsContract.createDocument(resolver, parentUri, mimeType, displayName)
+                    ?: error("Could not create '$displayName' in backup folder.")
+                existing[displayName.lowercase(Locale.ROOT)] = DocumentsContract.getDocumentId(created)
+                created
+            }
+            resolver.openOutputStream(targetUri, "wt")?.buffered()?.use(writer)
+                ?: error("Could not write '$displayName'.")
+        }
+
+        val rootChildren = listChildren(rootDocId)
+
+        // 1. Write the complete self-contained .gdz archive (1-tap import on any phone with tree + photos + sources)
+        writeOrReplaceFile(
+            parentDocId = rootDocId,
+            existing = rootChildren,
+            displayName = "DraftingRoom5-Genealogy-Backup.gdz",
+            mimeType = "application/zip",
+        ) { out ->
+            gdzArchive.inputStream().buffered().use { it.copyTo(out) }
+        }
+
+        // 2. Write a plain GEDCOM 7.0 .ged alongside it for desktop genealogy tools
+        writeOrReplaceFile(
+            parentDocId = rootDocId,
+            existing = rootChildren,
+            displayName = "gedcom.ged",
+            mimeType = "text/plain",
+        ) { out ->
+            exportGedcom7(out, asGdzArchive = false, includeExternalPhotos = false)
+        }
+
+        // 3. Incrementally sync downloaded supporting documents into Sources/ for direct Drive browsing
+        val sourceFiles = capturedSourcesDir.listFiles()?.filter { it.isFile }.orEmpty()
+        if (sourceFiles.isNotEmpty()) {
+            val sourcesDocId = ensureSubfolder(rootDocId, rootChildren, "Sources")
+            val existingSources = listChildren(sourcesDocId)
+            sourceFiles.forEach { file ->
+                if (file.name.lowercase(Locale.ROOT) !in existingSources) {
+                    writeOrReplaceFile(
+                        parentDocId = sourcesDocId,
+                        existing = existingSources,
+                        displayName = file.name,
+                        mimeType = GedcomCodec.guessMimeTypeForFileName(file.name),
+                    ) { out ->
+                        file.inputStream().buffered().use { it.copyTo(out) }
+                    }
+                }
+            }
+        }
+
+        // 4. Incrementally sync captured/evidence media into Media/ for direct Drive browsing
+        val mediaFiles = capturedMediaDir.listFiles()?.filter { it.isFile }.orEmpty()
+        if (mediaFiles.isNotEmpty()) {
+            val mediaDocId = ensureSubfolder(rootDocId, rootChildren, "Media")
+            val existingMedia = listChildren(mediaDocId)
+            mediaFiles.forEach { file ->
+                if (file.name.lowercase(Locale.ROOT) !in existingMedia) {
+                    writeOrReplaceFile(
+                        parentDocId = mediaDocId,
+                        existing = existingMedia,
+                        displayName = file.name,
+                        mimeType = GedcomCodec.guessMimeTypeForFileName(file.name),
+                    ) { out ->
+                        file.inputStream().buffered().use { it.copyTo(out) }
+                    }
+                }
+            }
         }
     }
 

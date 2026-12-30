@@ -706,4 +706,117 @@ class GenealogyCodecAndGraphTest {
         assertEquals(1, warnings?.length())
         assertEquals("PARENT", warnings?.optJSONObject(0)?.optString("relationship"))
     }
+
+    @Test
+    fun `gdz archive round-trips supporting source documents, person-source links, and external photos`() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("gdz-roundtrip-test").toFile()
+        try {
+            val exportMediaDir = java.io.File(tempRoot, "export_media").apply { mkdirs() }
+            val exportSourcesDir = java.io.File(tempRoot, "export_sources").apply { mkdirs() }
+            val importMediaDir = java.io.File(tempRoot, "import_media").apply { mkdirs() }
+            val importSourcesDir = java.io.File(tempRoot, "import_sources").apply { mkdirs() }
+
+            val capturedPhoto = java.io.File(exportMediaDir, "nellie_grave.jpg").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val archivedDoc = java.io.File(exportSourcesDir, "findagrave_nellie.html").apply {
+                writeText("<html><body>Nellie D Barnard — Eden Cemetery, d. 3 Feb 1896</body></html>")
+            }
+
+            val person = GenealogyPerson(
+                id = "@I1@",
+                fullName = "Nellie D Barnard",
+                givenName = "Nellie D",
+                surname = "Barnard",
+                sex = "F",
+                deathDate = "3 FEB 1896",
+                primaryPhotoFileName = "external_portrait.png",
+            )
+            val media = listOf(
+                GenealogyMedia(
+                    ownerId = "@I1@",
+                    filePath = "media/nellie_grave.jpg",
+                    fileName = "nellie_grave.jpg",
+                    title = "Grave photo",
+                    isPrimary = false,
+                    localCachedPath = capturedPhoto.absolutePath,
+                    sourceUrl = "https://findagrave.com/img/1",
+                ),
+                GenealogyMedia(
+                    ownerId = "@I1@",
+                    filePath = "media/external_portrait.png",
+                    fileName = "external_portrait.png",
+                    title = "Family portrait",
+                    isPrimary = true,
+                ),
+            )
+            val source = GenealogySourceRecord(
+                id = "@S10@",
+                title = "Find A Grave — Eden Cemetery",
+                author = "Find A Grave",
+                publication = "findagrave.com",
+                url = "https://findagrave.com/memorial/123",
+                localArchivePath = archivedDoc.absolutePath,
+                mimeType = "text/html",
+                excerpt = "Buried in Eden Cemetery on 3 Feb 1896.",
+            )
+
+            val gdzBytes = ByteArrayOutputStream()
+            GedcomCodec.writeGdzArchive(
+                outputStream = gdzBytes,
+                capturedMediaFiles = listOf(capturedPhoto),
+                capturedSourceFiles = listOf(archivedDoc),
+                extraMediaEntries = listOf("external_portrait.png" to { ByteArrayInputStream(byteArrayOf(9, 8, 7, 6)) }),
+                writeGedcomBody = { out ->
+                    GedcomCodec.writeGedcom7(
+                        outputStream = out,
+                        forEachPerson = { emit -> emit(person, emptyList(), emptyList(), media, emptyList(), emptyList()) },
+                        forEachFamily = { _ -> },
+                        forEachSource = { emit -> emit(source) },
+                        mediaArchivePathMapper = { m -> "media/${m.fileName}" },
+                        personSourceIdsProvider = { pid -> if (pid == "@I1@") listOf("@S10@") else emptyList() },
+                        sourceArchivePathMapper = { s -> if (s.id == "@S10@") "sources/${archivedDoc.name}" else "" },
+                    )
+                },
+            )
+
+            var importedMedia = emptyList<GenealogyMedia>()
+            var importedLinks = emptyList<Pair<String, String>>()
+            val importedSources = mutableListOf<GenealogySourceRecord>()
+            val summary = GedcomCodec.importAuto(
+                inputStream = ByteArrayInputStream(gdzBytes.toByteArray()),
+                extractedMediaDir = importMediaDir,
+                extractedSourcesDir = importSourcesDir,
+                sink = object : GedcomRecordSink {
+                    override fun onPerson(person: GenealogyPerson, events: List<GenealogyEvent>, notes: List<GenealogyNote>, media: List<GenealogyMedia>) {
+                        importedMedia = media
+                    }
+                    override fun onFamily(family: GenealogyFamily, events: List<GenealogyEvent>, notes: List<GenealogyNote>) = Unit
+                    override fun onSource(source: GenealogySourceRecord) {
+                        importedSources.add(source)
+                    }
+                    override fun onPersonSourceLinks(personId: String, links: List<Pair<String, String>>) {
+                        if (personId == "@I1@") importedLinks = links
+                    }
+                },
+            )
+
+            assertEquals(2, summary.extractedMediaFiles)
+            assertEquals(1, summary.extractedSourceFiles)
+            assertTrue(java.io.File(importMediaDir, "nellie_grave.jpg").isFile)
+            assertTrue(java.io.File(importMediaDir, "external_portrait.png").isFile)
+            val restoredDoc = java.io.File(importSourcesDir, "findagrave_nellie.html")
+            assertTrue(restoredDoc.isFile)
+            assertTrue(restoredDoc.readText().contains("Eden Cemetery"))
+
+            assertEquals(1, importedLinks.size)
+            assertEquals("@S10@", importedLinks.first().first)
+            assertEquals(1, importedSources.size)
+            assertEquals("sources/findagrave_nellie.html", importedSources.first().localArchivePath)
+            assertEquals("text/html", importedSources.first().mimeType)
+            assertEquals("Buried in Eden Cemetery on 3 Feb 1896.", importedSources.first().excerpt)
+            assertEquals("https://findagrave.com/img/1", importedMedia.first { it.fileName == "nellie_grave.jpg" }.sourceUrl)
+            assertTrue(importedMedia.first { it.fileName == "external_portrait.png" }.isPrimary)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

@@ -20,6 +20,7 @@ internal interface GedcomRecordSink {
     fun onPerson(person: GenealogyPerson, events: List<GenealogyEvent>, notes: List<GenealogyNote>, media: List<GenealogyMedia>)
     fun onFamily(family: GenealogyFamily, events: List<GenealogyEvent>, notes: List<GenealogyNote>)
     fun onSource(source: GenealogySourceRecord)
+    fun onPersonSourceLinks(personId: String, links: List<Pair<String, String>>) = Unit
 }
 
 internal data class GedcomImportSummary(
@@ -30,6 +31,7 @@ internal data class GedcomImportSummary(
     val noteCount: Int,
     val mediaCount: Int,
     val extractedMediaFiles: Int = 0,
+    val extractedSourceFiles: Int = 0,
 )
 
 /**
@@ -41,6 +43,7 @@ internal object GedcomCodec {
     fun importAuto(
         inputStream: InputStream,
         extractedMediaDir: File? = null,
+        extractedSourcesDir: File? = null,
         sink: GedcomRecordSink,
         onProgress: (people: Int, families: Int) -> Unit = { _, _ -> },
     ): GedcomImportSummary {
@@ -51,7 +54,7 @@ internal object GedcomCodec {
         buffered.reset()
         val isZip = read >= 2 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
         return if (isZip) {
-            importGdz(buffered, extractedMediaDir, sink, onProgress)
+            importGdz(buffered, extractedMediaDir, extractedSourcesDir, sink, onProgress)
         } else {
             importGedcomStream(buffered, sink, onProgress)
         }
@@ -60,27 +63,39 @@ internal object GedcomCodec {
     private fun importGdz(
         inputStream: InputStream,
         extractedMediaDir: File?,
+        extractedSourcesDir: File?,
         sink: GedcomRecordSink,
         onProgress: (Int, Int) -> Unit,
     ): GedcomImportSummary {
-        var extractedCount = 0
+        var extractedMediaCount = 0
+        var extractedSourceCount = 0
         var tempGedFile: File? = null
         try {
             val zis = ZipInputStream(inputStream)
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory) {
-                    val safeName = extractFileName(entry.name)
-                    if (safeName.equals("gedcom.ged", ignoreCase = true) || safeName.endsWith(".ged", ignoreCase = true)) {
+                    val normalizedEntry = entry.name.replace('\\', '/').trimStart('/')
+                    val safeName = extractFileName(normalizedEntry)
+                    val isSourceEntry = normalizedEntry.startsWith("sources/", ignoreCase = true)
+                    val isMediaEntry = normalizedEntry.startsWith("media/", ignoreCase = true)
+                    if (safeName.equals("gedcom.ged", ignoreCase = true) || (!isSourceEntry && safeName.endsWith(".ged", ignoreCase = true))) {
                         val tmp = File.createTempFile("import-", ".ged")
                         tmp.outputStream().use { out -> zis.copyTo(out) }
                         tempGedFile = tmp
-                    } else if (extractedMediaDir != null && safeName.isNotBlank() && isLikelyImage(safeName)) {
+                    } else if (isSourceEntry && extractedSourcesDir != null && safeName.isNotBlank()) {
+                        extractedSourcesDir.mkdirs()
+                        val target = File(extractedSourcesDir, safeName)
+                        if (target.canonicalPath.startsWith(extractedSourcesDir.canonicalPath)) {
+                            target.outputStream().use { out -> zis.copyTo(out) }
+                            extractedSourceCount++
+                        }
+                    } else if (extractedMediaDir != null && safeName.isNotBlank() && (isMediaEntry || isLikelyImage(safeName))) {
                         extractedMediaDir.mkdirs()
                         val target = File(extractedMediaDir, safeName)
                         if (target.canonicalPath.startsWith(extractedMediaDir.canonicalPath)) {
                             target.outputStream().use { out -> zis.copyTo(out) }
-                            extractedCount++
+                            extractedMediaCount++
                         }
                     }
                 }
@@ -91,7 +106,10 @@ internal object GedcomCodec {
             val summary = gedFile.inputStream().use { stream ->
                 importGedcomStream(stream, sink, onProgress)
             }
-            return summary.copy(extractedMediaFiles = extractedCount)
+            return summary.copy(
+                extractedMediaFiles = extractedMediaCount,
+                extractedSourceFiles = extractedSourceCount,
+            )
         } finally {
             tempGedFile?.delete()
         }
@@ -100,6 +118,19 @@ internal object GedcomCodec {
     private fun isLikelyImage(name: String): Boolean {
         val lower = name.lowercase(Locale.ROOT)
         return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
+    }
+
+    internal fun guessMimeTypeForFileName(name: String): String {
+        val lower = name.lowercase(Locale.ROOT)
+        return when {
+            lower.endsWith(".html") || lower.endsWith(".htm") -> "text/html"
+            lower.endsWith(".pdf") -> "application/pdf"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".json") -> "application/json"
+            else -> "text/plain"
+        }
     }
 
     fun importGedcomStream(
@@ -135,8 +166,9 @@ internal object GedcomCodec {
                     }
                 }
                 "INDI" -> {
-                    val (person, evts, nts, meds) = buildPerson(recordId, lines)
+                    val (person, evts, nts, meds, sourceLinks) = buildPerson(recordId, lines)
                     sink.onPerson(person, evts, nts, meds)
+                    if (sourceLinks.isNotEmpty()) sink.onPersonSourceLinks(person.id, sourceLinks)
                     people++
                     notes += nts.size
                     media += meds.size
@@ -261,6 +293,7 @@ internal object GedcomCodec {
         val events: List<GenealogyEvent>,
         val notes: List<GenealogyNote>,
         val media: List<GenealogyMedia>,
+        val sourceLinks: List<Pair<String, String>>,
     )
 
     private fun buildPerson(id: String, lines: List<GedLine>): PersonBundle {
@@ -278,6 +311,7 @@ internal object GedcomCodec {
         val events = mutableListOf<GenealogyEvent>()
         val notes = mutableListOf<GenealogyNote>()
         val media = mutableListOf<GenealogyMedia>()
+        val sourceLinks = mutableListOf<Pair<String, String>>()
 
         var i = 0
         while (i < lines.size) {
@@ -317,10 +351,26 @@ internal object GedcomCodec {
                     }
                     i = next
                 }
+                "SOUR" -> {
+                    val rawSid = line.value.trim()
+                    var detail = ""
+                    var j = i + 1
+                    while (j < lines.size && lines[j].level > 1) {
+                        if (lines[j].level == 2 && lines[j].tag == "PAGE" && detail.isEmpty()) {
+                            detail = lines[j].value.trim()
+                        }
+                        j++
+                    }
+                    if (rawSid.startsWith("@") && rawSid.endsWith("@") && rawSid.length >= 3) {
+                        sourceLinks.add(rawSid to detail)
+                    }
+                    i = j
+                }
                 "OBJE" -> {
                     var filePath = ""
                     var title = ""
                     var noteText = ""
+                    var sourceUrl = ""
                     var isPrimary = false
                     var j = i + 1
                     while (j < lines.size && lines[j].level > 1) {
@@ -328,6 +378,7 @@ internal object GedcomCodec {
                             when (lines[j].tag) {
                                 "FILE" -> filePath = lines[j].value.trim()
                                 "TITL" -> title = lines[j].value.trim()
+                                "WWW" -> sourceUrl = lines[j].value.trim()
                                 "_PRIM" -> isPrimary = lines[j].value.trim().equals("Y", ignoreCase = true)
                                 "NOTE" -> {
                                     val (txt, afterNote) = collectText(lines, j, 2)
@@ -348,6 +399,7 @@ internal object GedcomCodec {
                                 title = title,
                                 note = noteText,
                                 isPrimary = isPrimary,
+                                sourceUrl = sourceUrl,
                             ),
                         )
                     }
@@ -445,7 +497,7 @@ internal object GedcomCodec {
             primaryPhotoLocalPath = primaryMedia?.localCachedPath.orEmpty(),
             updatedAtMillis = System.currentTimeMillis(),
         )
-        return PersonBundle(person, events, notes, media)
+        return PersonBundle(person, events, notes, media, sourceLinks)
     }
 
     private data class FamilyBundle(
@@ -551,6 +603,8 @@ internal object GedcomCodec {
         var author = ""
         var pub = ""
         var url = ""
+        var excerpt = ""
+        var archiveFile = ""
         var i = 0
         while (i < lines.size) {
             val line = lines[i]
@@ -560,11 +614,38 @@ internal object GedcomCodec {
                     "AUTH" -> { val (txt, next) = collectText(lines, i, 1); author = txt; i = next; continue }
                     "PUBL" -> { val (txt, next) = collectText(lines, i, 1); pub = txt; i = next; continue }
                     "WWW" -> url = line.value.trim()
+                    "NOTE" -> {
+                        val (txt, next) = collectText(lines, i, 1)
+                        if (excerpt.isEmpty()) excerpt = txt
+                        i = next
+                        continue
+                    }
+                    "OBJE" -> {
+                        var j = i + 1
+                        while (j < lines.size && lines[j].level > 1) {
+                            if (lines[j].level == 2 && lines[j].tag == "FILE" && archiveFile.isEmpty()) {
+                                archiveFile = lines[j].value.trim()
+                            }
+                            j++
+                        }
+                        i = j
+                        continue
+                    }
                 }
             }
             i++
         }
-        return GenealogySourceRecord(id, title.ifBlank { id }, author, pub, url)
+        val mime = if (archiveFile.isNotBlank()) guessMimeTypeForFileName(archiveFile) else ""
+        return GenealogySourceRecord(
+            id = id,
+            title = title.ifBlank { id },
+            author = author,
+            publication = pub,
+            url = url,
+            localArchivePath = archiveFile,
+            mimeType = mime,
+            excerpt = excerpt,
+        )
     }
 
     internal fun eventLabelForTag(tag: String): String = when (tag.uppercase(Locale.ROOT)) {
@@ -664,6 +745,8 @@ internal object GedcomCodec {
                     writer.write("1 OBJE\n")
                     if (path.isNotBlank()) writer.write("2 FILE ${escapeGedcom7(path)}\n")
                     if (m.title.isNotBlank()) writer.write("2 TITL ${escapeGedcom7(m.title)}\n")
+                    if (m.isPrimary) writer.write("2 _PRIM Y\n")
+                    if (m.sourceUrl.isNotBlank()) writer.write("2 WWW ${escapeGedcom7(m.sourceUrl)}\n")
                     if (m.note.isNotBlank()) writeMultilineTag(writer, 2, "NOTE", m.note)
                 }
             }
@@ -715,12 +798,14 @@ internal object GedcomCodec {
     }
 
     /**
-     * Writes a self-contained GEDCOM 7.0 .gdz ZIP archive containing gedcom.ged + any locally captured media and source archives.
+     * Writes a self-contained GEDCOM 7.0 .gdz ZIP archive containing gedcom.ged + all captured media,
+     * linked external photos, and archived supporting source documents.
      */
     fun writeGdzArchive(
         outputStream: OutputStream,
         capturedMediaFiles: List<File>,
         capturedSourceFiles: List<File> = emptyList(),
+        extraMediaEntries: List<Pair<String, () -> InputStream?>> = emptyList(),
         writeGedcomBody: (OutputStream) -> Unit,
     ) {
         ZipOutputStream(outputStream).use { zos ->
@@ -730,16 +815,29 @@ internal object GedcomCodec {
 
             val seenMedia = HashSet<String>()
             capturedMediaFiles.forEach { file ->
-                if (file.isFile && seenMedia.add(file.name)) {
+                if (file.isFile && seenMedia.add(file.name.lowercase(Locale.ROOT))) {
                     zos.putNextEntry(ZipEntry("media/${file.name}"))
                     file.inputStream().use { it.copyTo(zos) }
                     zos.closeEntry()
                 }
             }
 
+            extraMediaEntries.forEach { (fileName, opener) ->
+                val cleanName = extractFileName(fileName)
+                if (cleanName.isNotBlank() && seenMedia.add(cleanName.lowercase(Locale.ROOT))) {
+                    runCatching {
+                        opener()?.use { input ->
+                            zos.putNextEntry(ZipEntry("media/$cleanName"))
+                            input.copyTo(zos)
+                            zos.closeEntry()
+                        }
+                    }
+                }
+            }
+
             val seenSources = HashSet<String>()
             capturedSourceFiles.forEach { file ->
-                if (file.isFile && seenSources.add(file.name)) {
+                if (file.isFile && seenSources.add(file.name.lowercase(Locale.ROOT))) {
                     zos.putNextEntry(ZipEntry("sources/${file.name}"))
                     file.inputStream().use { it.copyTo(zos) }
                     zos.closeEntry()
