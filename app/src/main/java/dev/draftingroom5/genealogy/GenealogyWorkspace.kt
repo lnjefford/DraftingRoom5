@@ -604,9 +604,14 @@ internal fun GenealogyWorkspaceScreen(
                         HorizontalDivider(color = GenBorder.copy(alpha = 0.7f))
                     }
 
-                    // Live Import / Research Status Banner
+                    // Live Import / Research Status Banner (on Review tab, AI status lives inside the single AI Agent card)
+                    val showingReviewTab = searchQuery.isBlank() && selectedTab == GenealogyTab.REVIEW && statsLoaded && stats.personCount > 0 && !importBusy
                     val activeResearch = GenealogyResearchCoordinator.isAnyActive
-                    val activeBannerText = importProgressText ?: bannerMessage ?: GenealogyResearchCoordinator.liveStatusMessage
+                    val activeBannerText = importProgressText
+                        ?: bannerMessage
+                        ?: if (showingReviewTab) null else GenealogyResearchCoordinator.liveStatusMessage
+                    val showBannerSpinner = importBusy || (activeResearch && !showingReviewTab)
+                    val showBannerStop = activeResearch && !importBusy && !showingReviewTab
                     if (importBusy || activeBannerText != null) {
                         Row(
                             modifier = Modifier
@@ -619,7 +624,7 @@ internal fun GenealogyWorkspaceScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (importBusy || activeResearch) {
+                            if (showBannerSpinner) {
                                 CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = GenGold)
                             }
                             Text(
@@ -628,7 +633,7 @@ internal fun GenealogyWorkspaceScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.weight(1f),
                             )
-                            if (activeResearch && !importBusy) {
+                            if (showBannerStop) {
                                 TextButton(
                                     onClick = {
                                         bannerMessage = null
@@ -642,7 +647,7 @@ internal fun GenealogyWorkspaceScreen(
                                 IconButton(
                                     onClick = {
                                         bannerMessage = null
-                                        GenealogyResearchCoordinator.dismissStatus()
+                                        if (!showingReviewTab) GenealogyResearchCoordinator.dismissStatus()
                                     },
                                     modifier = Modifier.size(24.dp),
                                 ) {
@@ -720,6 +725,8 @@ internal fun GenealogyWorkspaceScreen(
                                 hasGeminiKey = hasGeminiKey,
                                 agentBusy = agentBusy || GenealogyResearchCoordinator.activeBatchRunning,
                                 investigatingProposalId = GenealogyResearchCoordinator.activeProposalId,
+                                liveStatusMessage = GenealogyResearchCoordinator.liveStatusMessage,
+                                onDismissStatus = { GenealogyResearchCoordinator.dismissStatus() },
                                 filter = reviewFilter,
                                 proposals = proposals,
                                 onFilterChange = { reviewFilter = it },
@@ -1383,6 +1390,8 @@ private fun GenealogyReviewTab(
     hasGeminiKey: Boolean,
     agentBusy: Boolean,
     investigatingProposalId: String?,
+    liveStatusMessage: String?,
+    onDismissStatus: () -> Unit,
     filter: ProposalKind?,
     proposals: List<GenealogyProposal>,
     onFilterChange: (ProposalKind?) -> Unit,
@@ -1403,59 +1412,91 @@ private fun GenealogyReviewTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // AI Research Agent Status Strip
-        Row(
+        // Unified AI Research Agent Card
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(16.dp))
-                .background(GenSurface)
+                .background(if (anyActive) GenSurfaceRaised else GenSurface)
                 .border(1.dp, if (anyActive) GenGold.copy(alpha = 0.7f) else GenBorder.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
                 .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Box(Modifier.size(9.dp).clip(CircleShape).background(if (anyActive) GenGold else if (stats.agentEnabled) GenMint else GenMuted))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = when {
-                        anyActive -> "AI Agent · Running in background"
-                        stats.agentEnabled -> "AI Agent · Background (auto)"
-                        else -> "AI Agent · Paused"
-                    },
-                    color = GenIvory,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = if (anyActive) {
-                        "Safe to lock screen or switch apps"
-                    } else {
-                        "${stats.researchedCount} ancestors checked · ${if (hasGeminiKey) "Gemini + Web Search ready" else "Add Gemini key in Settings"}"
-                    },
-                    color = GenMuted,
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.clickable(enabled = !hasGeminiKey && !anyActive, onClick = onOpenSettings),
-                )
-            }
-            if (anyActive) {
-                OutlinedButton(
-                    onClick = onStopResearch,
-                    shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = GenCoral)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Stop", color = GenCoral, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (anyActive) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = GenGold)
+                } else {
+                    Box(Modifier.size(9.dp).clip(CircleShape).background(if (stats.agentEnabled) GenMint else GenMuted))
                 }
-            } else {
-                OutlinedButton(
-                    onClick = onRunNow,
-                    shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = when {
+                            anyActive -> "AI Agent · Running in background"
+                            stats.agentEnabled -> "AI Agent · Background (auto)"
+                            else -> "AI Agent · Paused"
+                        },
+                        color = GenIvory,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (anyActive) {
+                            liveStatusMessage?.takeIf { it.isNotBlank() } ?: "Safe to lock screen or switch apps"
+                        } else {
+                            "${stats.researchedCount} ancestors checked · ${if (hasGeminiKey) "Gemini + Web Search ready" else "Add Gemini key in Settings"}"
+                        },
+                        color = if (anyActive) GenIvory.copy(alpha = 0.85f) else GenMuted,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.clickable(enabled = !hasGeminiKey && !anyActive, onClick = onOpenSettings),
+                    )
+                    if (anyActive && !liveStatusMessage.isNullOrBlank()) {
+                        Text(
+                            text = "Safe to lock screen or switch apps",
+                            color = GenMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                if (anyActive) {
+                    OutlinedButton(
+                        onClick = onStopResearch,
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text("Stop", color = GenCoral, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onRunNow,
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Run now", color = GenGold, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+            if (!anyActive && !liveStatusMessage.isNullOrBlank()) {
+                HorizontalDivider(color = GenBorder.copy(alpha = 0.55f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Run now", color = GenGold, style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        text = liveStatusMessage,
+                        color = GenIvory.copy(alpha = 0.9f),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = onDismissStatus, modifier = Modifier.size(22.dp)) {
+                        Icon(Icons.Default.Clear, contentDescription = "Dismiss status", tint = GenMuted, modifier = Modifier.size(15.dp))
+                    }
                 }
             }
         }

@@ -97,7 +97,10 @@ internal object GenealogyAiResearchEngine {
     private val PREFERRED_MODELS = listOf(
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
         "gemini-flash-latest",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-lite-latest",
     )
 
     @Volatile
@@ -108,6 +111,9 @@ internal object GenealogyAiResearchEngine {
 
     @Volatile
     private var searchGroundingSupported: Boolean? = null
+
+    private val unavailableModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val thinkingConfigUnsupported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     suspend fun researchPerson(
         context: Context,
@@ -641,20 +647,27 @@ internal object GenealogyAiResearchEngine {
         useSearchGrounding: Boolean,
         forceFreshSocket: Boolean = false,
         remainingBudgetMs: Long = 75_000L,
+        includeThinkingBudget: Boolean = true,
     ): String {
+        val genConfig = JSONObject().apply {
+            if (!useSearchGrounding) {
+                put("responseMimeType", "application/json")
+            }
+            put("maxOutputTokens", 4096)
+            if (includeThinkingBudget && modelId !in thinkingConfigUnsupported) {
+                put("thinkingConfig", JSONObject().put("thinkingBudget", 1024))
+            }
+        }
         val body = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().apply {
                 put("parts", JSONArray().put(JSONObject().put("text", prompt)))
             }))
             if (useSearchGrounding) {
                 put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
-            } else {
-                put("generationConfig", JSONObject().apply {
-                    put("responseMimeType", "application/json")
-                })
             }
+            put("generationConfig", genConfig)
         }
-        val targetReadMs = if (useSearchGrounding) 45_000L else 35_000L
+        val targetReadMs = if (useSearchGrounding) 55_000L else 30_000L
         val effectiveReadMs = minOf(targetReadMs, remainingBudgetMs).coerceIn(8_000L, targetReadMs).toInt()
         val effectiveConnectMs = minOf(15_000L, remainingBudgetMs).coerceIn(5_000L, 15_000L).toInt()
         val endpoint = "$GEMINI_MODELS_BASE/$modelId:generateContent"
@@ -694,7 +707,9 @@ internal object GenealogyAiResearchEngine {
     ): String {
         val backoffsMs = longArrayOf(1_000L, 2_000L)
         var lastErr: Throwable? = null
-        for (attempt in 0 until maxAttempts) {
+        var useThinkingBudget = modelId !in thinkingConfigUnsupported
+        var attempt = 0
+        while (attempt < maxAttempts) {
             if (Thread.currentThread().isInterrupted) throw InterruptedException("Research canceled")
             val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
             if (remainingMs < 6_000L) {
@@ -708,9 +723,23 @@ internal object GenealogyAiResearchEngine {
                     useSearchGrounding = useSearchGrounding,
                     forceFreshSocket = attempt > 0,
                     remainingBudgetMs = remainingMs,
+                    includeThinkingBudget = useThinkingBudget,
                 )
             } catch (err: Throwable) {
+                // If a model does not support thinkingConfig, drop it immediately and retry once without counting against attempts
+                if (err is GeminiHttpException && err.code == 400 && useThinkingBudget &&
+                    err.message.orEmpty().contains("thinking", ignoreCase = true)
+                ) {
+                    thinkingConfigUnsupported.add(modelId)
+                    useThinkingBudget = false
+                    continue
+                }
                 lastErr = err
+                // Never waste the remaining budget retrying a full SocketTimeoutException on a grounded web search call;
+                // let callGeminiWithFallback switch immediately to the fast ungrounded fallback instead.
+                if (useSearchGrounding && err is java.net.SocketTimeoutException) {
+                    throw err
+                }
                 val shouldRetry = isRetryableGeminiFailure(err) ||
                     (err is GeminiHttpException && err.code == 429 && !useSearchGrounding && attempt == 0)
                 val remAfterMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
@@ -722,6 +751,7 @@ internal object GenealogyAiResearchEngine {
                     Thread.currentThread().interrupt()
                     throw ie
                 }
+                attempt++
             }
         }
         throw (lastErr ?: IllegalStateException("Gemini request failed."))
@@ -785,17 +815,28 @@ internal object GenealogyAiResearchEngine {
             cachedKeyHash = keyHash
             cachedWorkingModel = null
             searchGroundingSupported = null
+            unavailableModels.clear()
+            thinkingConfigUnsupported.clear()
         }
 
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(totalBudgetMs)
-        val candidates = (listOfNotNull(cachedWorkingModel) + PREFERRED_MODELS).distinct()
+        val candidates = (listOfNotNull(cachedWorkingModel) + PREFERRED_MODELS)
+            .distinct()
+            .filter { it !in unavailableModels }
         var lastError: Throwable? = null
         var groundedTimedOut = false
+        var groundedTimedOutModel: String? = null
 
-        fun hasBudget(): Boolean = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()) >= 8_000L
+        fun hasBudget(customDeadlineNs: Long = deadlineNs): Boolean =
+            TimeUnit.NANOSECONDS.toMillis(customDeadlineNs - System.nanoTime()) >= 8_000L
 
-        fun tryModel(modelId: String, allowGrounded: Boolean, attempts: Int): String? {
-            if (!hasBudget()) return null
+        fun tryModel(
+            modelId: String,
+            allowGrounded: Boolean,
+            attempts: Int,
+            customDeadlineNs: Long = deadlineNs,
+        ): String? {
+            if (!hasBudget(customDeadlineNs)) return null
             val useGrounding = allowGrounded && allowSearchGrounding && (searchGroundingSupported != false)
             return try {
                 callGeminiModelWithRetry(
@@ -804,7 +845,7 @@ internal object GenealogyAiResearchEngine {
                     prompt = prompt,
                     useSearchGrounding = useGrounding,
                     maxAttempts = attempts,
-                    deadlineNs = deadlineNs,
+                    deadlineNs = customDeadlineNs,
                 ).also {
                     cachedWorkingModel = modelId
                     if (useGrounding) searchGroundingSupported = true
@@ -812,9 +853,13 @@ internal object GenealogyAiResearchEngine {
             } catch (e: GeminiHttpException) {
                 lastError = e
                 when {
-                    e.code == 404 -> null // Model unavailable for this key; try next model
+                    e.code == 404 -> {
+                        unavailableModels.add(modelId)
+                        if (cachedWorkingModel == modelId) cachedWorkingModel = null
+                        null
+                    }
                     useGrounding && (e.code == 429 || e.code == 400 || e.code == 403) -> {
-                        if (!hasBudget()) return null
+                        if (!hasBudget(customDeadlineNs)) return null
                         try {
                             callGeminiModelWithRetry(
                                 apiKey = apiKey,
@@ -822,7 +867,7 @@ internal object GenealogyAiResearchEngine {
                                 prompt = prompt,
                                 useSearchGrounding = false,
                                 maxAttempts = 1,
-                                deadlineNs = deadlineNs,
+                                deadlineNs = customDeadlineNs,
                             ).also {
                                 cachedWorkingModel = modelId
                                 searchGroundingSupported = false
@@ -841,19 +886,29 @@ internal object GenealogyAiResearchEngine {
                 }
             } catch (ioErr: java.io.IOException) {
                 lastError = ioErr
-                if (useGrounding) groundedTimedOut = true
+                if (useGrounding) {
+                    groundedTimedOut = true
+                    if (groundedTimedOutModel == null) groundedTimedOutModel = modelId
+                }
                 null // Try next fallback model (or ungrounded fallback below)
             }
         }
 
-        candidates.forEachIndexed { idx, modelId ->
-            if (!hasBudget()) return@forEachIndexed
+        for ((idx, modelId) in candidates.withIndex()) {
+            if (!hasBudget()) break
             tryModel(modelId, allowGrounded = true, attempts = if (idx == 0) 2 else 1)?.let { return it }
+            // Once a real (non-404) model timed out on grounded search, stop burning more time on slow grounded retries
+            // and jump straight to the fast ungrounded fallback below.
+            if (groundedTimedOut) break
         }
 
-        // If grounded web search timed out, retry once ungrounded within remaining budget so the user still gets an answer
-        if (groundedTimedOut && allowSearchGrounding && hasBudget()) {
-            tryModel(candidates.first(), allowGrounded = false, attempts = 1)?.let { return it }
+        // Dedicated 25s ungrounded fallback budget when grounded web search timed out so the user still gets a fast answer
+        if (groundedTimedOut && allowSearchGrounding) {
+            val fallbackModel = groundedTimedOutModel ?: cachedWorkingModel ?: candidates.firstOrNull { it !in unavailableModels }
+            if (fallbackModel != null) {
+                val fallbackDeadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(25)
+                tryModel(fallbackModel, allowGrounded = false, attempts = 1, customDeadlineNs = fallbackDeadlineNs)?.let { return it }
+            }
         }
 
         // All preferred models unavailable — dynamically discover an available Flash model for this key
