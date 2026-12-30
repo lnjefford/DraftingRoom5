@@ -1,23 +1,43 @@
 package dev.draftingroom5.genealogy
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import dev.draftingroom5.MainActivity
+import dev.draftingroom5.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 
 internal data class AiValidationProposal(
     val headline: String,
@@ -303,11 +323,13 @@ internal object GenealogyAiResearchEngine {
         var sourceMime = "text/plain"
         var sourceExcerpt = v.reasoning
         if (resolvedUrl.startsWith("http")) {
-            val archived = GenealogyExternalArchives.downloadAndArchiveResource(
-                resourceUrl = resolvedUrl,
-                destDir = db.capturedSourcesDir,
-                fileStem = "dup_${detailA.person.id.trim('@')}_${System.currentTimeMillis()}",
-            )
+            val archived = withTimeoutOrNull(12_000L) {
+                GenealogyExternalArchives.downloadAndArchiveResource(
+                    resourceUrl = resolvedUrl,
+                    destDir = db.capturedSourcesDir,
+                    fileStem = "dup_${detailA.person.id.trim('@')}_${System.currentTimeMillis()}",
+                )
+            }
             if (archived != null) {
                 resolvedUrl = archived.finalUrl
                 sourceTitle = v.sourceName.ifBlank { archived.title }
@@ -347,9 +369,14 @@ internal object GenealogyAiResearchEngine {
         )
     }
 
-    suspend fun runBatch(context: Context, maxPeople: Int = 5): ResearchRunReport = withContext(Dispatchers.IO) {
+    suspend fun runBatch(
+        context: Context,
+        maxPeople: Int = 5,
+        onProgress: ((String) -> Unit)? = null,
+    ): ResearchRunReport = withContext(Dispatchers.IO) {
         val db = GenealogyDatabase.get(context)
         if (db.stats().personCount == 0) return@withContext ResearchRunReport(0, 0, 0, false)
+        onProgress?.invoke("Scanning tree for conflicts & typos…")
         val localAdded = runCatching { db.runLocalAudit(maxProposalsToAdd = 25) }.getOrDefault(0)
         val hasKey = GenealogyAiKeyStore(context).hasKey()
 
@@ -363,8 +390,10 @@ internal object GenealogyAiResearchEngine {
         if (hasKey) {
             val pendingConflicts = db.getPendingProposals(kind = ProposalKind.CONFLICT, limit = 15)
                 .filter { it.sourceName == "Local Tree Audit" }
-                .take(3)
-            for (conflict in pendingConflicts) {
+                .take(2)
+            for ((idx, conflict) in pendingConflicts.withIndex()) {
+                coroutineContext.ensureActive()
+                onProgress?.invoke("Investigating conflict ${idx + 1}/${pendingConflicts.size}: ${conflict.personName}…")
                 val r = runCatching { investigateConflict(context, db, conflict) }.getOrNull()
                 if (r != null) {
                     peopleChecked += r.peopleChecked
@@ -378,7 +407,9 @@ internal object GenealogyAiResearchEngine {
             val pendingDups = db.getPendingProposals(kind = ProposalKind.DUPLICATE, limit = 10)
                 .filter { it.sourceName == "Local Tree Audit" }
                 .take(2)
-            for (dup in pendingDups) {
+            for ((idx, dup) in pendingDups.withIndex()) {
+                coroutineContext.ensureActive()
+                onProgress?.invoke("Verifying duplicate ${idx + 1}/${pendingDups.size}: ${dup.personName}…")
                 val r = runCatching { investigateDuplicate(context, db, dup) }.getOrNull()
                 if (r != null) {
                     peopleChecked += r.peopleChecked
@@ -391,7 +422,9 @@ internal object GenealogyAiResearchEngine {
         // 3. Research next priority ancestors for missing records, photos, and typos
         val ancestorBudget = (maxPeople - conflictsResolved).coerceAtLeast(2)
         val targets = db.nextResearchTargets(limit = ancestorBudget)
-        for (person in targets) {
+        for ((idx, person) in targets.withIndex()) {
+            coroutineContext.ensureActive()
+            onProgress?.invoke("Researching ancestor ${idx + 1}/${targets.size}: ${person.fullName}…")
             val report = runCatching { researchPerson(context, db, person.id) }.getOrNull()
             if (report != null) {
                 peopleChecked += report.peopleChecked
@@ -596,6 +629,7 @@ internal object GenealogyAiResearchEngine {
         prompt: String,
         useSearchGrounding: Boolean,
         forceFreshSocket: Boolean = false,
+        remainingBudgetMs: Long = 75_000L,
     ): String {
         val body = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().apply {
@@ -609,10 +643,13 @@ internal object GenealogyAiResearchEngine {
                 })
             }
         }
+        val targetReadMs = if (useSearchGrounding) 45_000L else 35_000L
+        val effectiveReadMs = minOf(targetReadMs, remainingBudgetMs).coerceIn(8_000L, targetReadMs).toInt()
+        val effectiveConnectMs = minOf(15_000L, remainingBudgetMs).coerceIn(5_000L, 15_000L).toInt()
         val endpoint = "$GEMINI_MODELS_BASE/$modelId:generateContent"
         val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 25_000
-            readTimeout = if (useSearchGrounding) 90_000 else 60_000
+            connectTimeout = effectiveConnectMs
+            readTimeout = effectiveReadMs
             requestMethod = "POST"
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
@@ -641,11 +678,17 @@ internal object GenealogyAiResearchEngine {
         modelId: String,
         prompt: String,
         useSearchGrounding: Boolean,
-        maxAttempts: Int = 3,
+        maxAttempts: Int = 2,
+        deadlineNs: Long = System.nanoTime() + TimeUnit.SECONDS.toNanos(75),
     ): String {
-        val backoffsMs = longArrayOf(1_200L, 2_800L, 5_000L)
+        val backoffsMs = longArrayOf(1_000L, 2_000L)
         var lastErr: Throwable? = null
         for (attempt in 0 until maxAttempts) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException("Research canceled")
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+            if (remainingMs < 6_000L) {
+                throw (lastErr ?: java.net.SocketTimeoutException("Gemini request timed out"))
+            }
             try {
                 return callGeminiModel(
                     apiKey = apiKey,
@@ -653,14 +696,21 @@ internal object GenealogyAiResearchEngine {
                     prompt = prompt,
                     useSearchGrounding = useSearchGrounding,
                     forceFreshSocket = attempt > 0,
+                    remainingBudgetMs = remainingMs,
                 )
             } catch (err: Throwable) {
                 lastErr = err
                 val shouldRetry = isRetryableGeminiFailure(err) ||
                     (err is GeminiHttpException && err.code == 429 && !useSearchGrounding && attempt == 0)
-                if (!shouldRetry || attempt >= maxAttempts - 1) throw err
-                val delayMs = backoffsMs.getOrElse(attempt) { 3_000L }
-                runCatching { Thread.sleep(delayMs) }
+                val remAfterMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (!shouldRetry || attempt >= maxAttempts - 1 || remAfterMs < 10_000L) throw err
+                val delayMs = backoffsMs.getOrElse(attempt) { 1_500L }
+                try {
+                    Thread.sleep(delayMs)
+                } catch (ie: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw ie
+                }
             }
         }
         throw (lastErr ?: IllegalStateException("Gemini request failed."))
@@ -694,8 +744,8 @@ internal object GenealogyAiResearchEngine {
         repeat(2) { attempt ->
             val json = runCatching {
                 val connection = (URL(GEMINI_MODELS_BASE).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 20_000
-                    readTimeout = 25_000
+                    connectTimeout = 10_000
+                    readTimeout = 12_000
                     requestMethod = "GET"
                     setRequestProperty("x-goog-api-key", apiKey)
                     if (attempt > 0) setRequestProperty("Connection", "close")
@@ -708,7 +758,7 @@ internal object GenealogyAiResearchEngine {
                 }
             }.getOrNull()
             if (!json.isNullOrBlank()) return pickBestGeminiModel(json)
-            if (attempt == 0) runCatching { Thread.sleep(1_000L) }
+            if (attempt == 0) runCatching { Thread.sleep(600L) }
         }
         return null
     }
@@ -717,6 +767,7 @@ internal object GenealogyAiResearchEngine {
         apiKey: String,
         prompt: String,
         allowSearchGrounding: Boolean = true,
+        totalBudgetMs: Long = 75_000L,
     ): String {
         val keyHash = apiKey.hashCode()
         if (cachedKeyHash != keyHash) {
@@ -725,14 +776,25 @@ internal object GenealogyAiResearchEngine {
             searchGroundingSupported = null
         }
 
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(totalBudgetMs)
         val candidates = (listOfNotNull(cachedWorkingModel) + PREFERRED_MODELS).distinct()
         var lastError: Throwable? = null
         var groundedTimedOut = false
 
-        fun tryModel(modelId: String, allowGrounded: Boolean): String? {
+        fun hasBudget(): Boolean = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()) >= 8_000L
+
+        fun tryModel(modelId: String, allowGrounded: Boolean, attempts: Int): String? {
+            if (!hasBudget()) return null
             val useGrounding = allowGrounded && allowSearchGrounding && (searchGroundingSupported != false)
             return try {
-                callGeminiModelWithRetry(apiKey, modelId, prompt, useSearchGrounding = useGrounding).also {
+                callGeminiModelWithRetry(
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    prompt = prompt,
+                    useSearchGrounding = useGrounding,
+                    maxAttempts = attempts,
+                    deadlineNs = deadlineNs,
+                ).also {
                     cachedWorkingModel = modelId
                     if (useGrounding) searchGroundingSupported = true
                 }
@@ -741,9 +803,16 @@ internal object GenealogyAiResearchEngine {
                 when {
                     e.code == 404 -> null // Model unavailable for this key; try next model
                     useGrounding && (e.code == 429 || e.code == 400 || e.code == 403) -> {
-                        // Free-tier Gemini 3.x keys return 429 on google_search grounding while ungrounded works cleanly.
+                        if (!hasBudget()) return null
                         try {
-                            callGeminiModelWithRetry(apiKey, modelId, prompt, useSearchGrounding = false).also {
+                            callGeminiModelWithRetry(
+                                apiKey = apiKey,
+                                modelId = modelId,
+                                prompt = prompt,
+                                useSearchGrounding = false,
+                                maxAttempts = 1,
+                                deadlineNs = deadlineNs,
+                            ).also {
                                 cachedWorkingModel = modelId
                                 searchGroundingSupported = false
                             }
@@ -766,23 +835,24 @@ internal object GenealogyAiResearchEngine {
             }
         }
 
-        for (modelId in candidates) {
-            tryModel(modelId, allowGrounded = true)?.let { return it }
+        candidates.forEachIndexed { idx, modelId ->
+            if (!hasBudget()) return@forEachIndexed
+            tryModel(modelId, allowGrounded = true, attempts = if (idx == 0) 2 else 1)?.let { return it }
         }
 
-        // If grounded web search timed out across preferred models, retry once ungrounded so the user still gets an answer
-        if (groundedTimedOut && allowSearchGrounding) {
-            for (modelId in candidates.take(2)) {
-                tryModel(modelId, allowGrounded = false)?.let { return it }
-            }
+        // If grounded web search timed out, retry once ungrounded within remaining budget so the user still gets an answer
+        if (groundedTimedOut && allowSearchGrounding && hasBudget()) {
+            tryModel(candidates.first(), allowGrounded = false, attempts = 1)?.let { return it }
         }
 
         // All preferred models unavailable — dynamically discover an available Flash model for this key
-        val discovered = runCatching { discoverAvailableModel(apiKey) }.getOrNull()
-        if (discovered != null && discovered !in candidates) {
-            tryModel(discovered, allowGrounded = !groundedTimedOut)?.let { return it }
+        if (hasBudget()) {
+            val discovered = runCatching { discoverAvailableModel(apiKey) }.getOrNull()
+            if (discovered != null && discovered !in candidates && hasBudget()) {
+                tryModel(discovered, allowGrounded = !groundedTimedOut, attempts = 1)?.let { return it }
+            }
         }
-        val err = lastError ?: IllegalStateException("No compatible Gemini model found for this API key.")
+        val err = lastError ?: java.net.SocketTimeoutException("Gemini request timed out")
         throw IllegalStateException(formatAiNetworkError(err), err)
     }
 
@@ -994,11 +1064,14 @@ internal object GenealogyAiResearchEngine {
         val archivedByOriginalUrl = LinkedHashMap<String, GenealogyExternalArchives.ArchivedWebResource>()
         val seenFinalUrls = HashSet<String>()
         urlsToFetch.take(3).forEachIndexed { idx, rawUrl ->
-            val archived = GenealogyExternalArchives.downloadAndArchiveResource(
-                resourceUrl = rawUrl,
-                destDir = db.capturedSourcesDir,
-                fileStem = "${centerPerson.id.trim('@')}_${System.currentTimeMillis()}_$idx",
-            )
+            coroutineContext.ensureActive()
+            val archived = withTimeoutOrNull(12_000L) {
+                GenealogyExternalArchives.downloadAndArchiveResource(
+                    resourceUrl = rawUrl,
+                    destDir = db.capturedSourcesDir,
+                    fileStem = "${centerPerson.id.trim('@')}_${System.currentTimeMillis()}_$idx",
+                )
+            }
             if (archived != null && seenFinalUrls.add(archived.finalUrl)) {
                 archivedByOriginalUrl[rawUrl] = archived
             }
@@ -1034,33 +1107,36 @@ internal object GenealogyAiResearchEngine {
             .filter { it.extractedText.length >= 160 }
             .take(2)
 
-        for (archived in mineable) {
-            val miningPrompt = buildSourceMiningPrompt(archived, familyNetwork)
-            val mined = runCatching {
-                val raw = callGeminiWithFallback(apiKey, miningPrompt, allowSearchGrounding = false)
-                parseSourceMiningResponse(raw, archived, networkById)
-            }.getOrNull() ?: continue
+        withTimeoutOrNull(45_000L) {
+            for (archived in mineable) {
+                coroutineContext.ensureActive()
+                val miningPrompt = buildSourceMiningPrompt(archived, familyNetwork)
+                val mined = runCatching {
+                    val raw = callGeminiWithFallback(apiKey, miningPrompt, allowSearchGrounding = false, totalBudgetMs = 35_000L)
+                    parseSourceMiningResponse(raw, archived, networkById)
+                }.getOrNull() ?: continue
 
-            // Attach all confirmed mentioned relatives onto any primary proposals referencing this archived source
-            if (mined.mentionedExistingIds.isNotEmpty()) {
-                val idsJson = JSONArray().apply { mined.mentionedExistingIds.forEach { put(it) } }
-                for (i in updatedPrimary.indices) {
-                    val existing = updatedPrimary[i]
-                    if (existing.sourceUrl == archived.finalUrl) {
-                        val copy = JSONObject(existing.proposedChanges.toString())
-                        copy.put("linkedPersonIds", idsJson)
-                        updatedPrimary[i] = existing.copy(proposedChanges = copy)
+                // Attach all confirmed mentioned relatives onto any primary proposals referencing this archived source
+                if (mined.mentionedExistingIds.isNotEmpty()) {
+                    val idsJson = JSONArray().apply { mined.mentionedExistingIds.forEach { put(it) } }
+                    for (i in updatedPrimary.indices) {
+                        val existing = updatedPrimary[i]
+                        if (existing.sourceUrl == archived.finalUrl) {
+                            val copy = JSONObject(existing.proposedChanges.toString())
+                            copy.put("linkedPersonIds", idsJson)
+                            updatedPrimary[i] = existing.copy(proposedChanges = copy)
+                        }
                     }
                 }
-            }
 
-            // Add every extracted cross-family update, photo assignment, and newly discovered relative proposal
-            for (extra in mined.proposals) {
-                val duplicate = updatedPrimary.any {
-                    (it.targetPersonId ?: centerPerson.id) == (extra.targetPersonId ?: centerPerson.id) &&
-                        it.headline.equals(extra.headline, ignoreCase = true)
+                // Add every extracted cross-family update, photo assignment, and newly discovered relative proposal
+                for (extra in mined.proposals) {
+                    val duplicate = updatedPrimary.any {
+                        (it.targetPersonId ?: centerPerson.id) == (extra.targetPersonId ?: centerPerson.id) &&
+                            it.headline.equals(extra.headline, ignoreCase = true)
+                    }
+                    if (!duplicate) updatedPrimary.add(extra)
                 }
-                if (!duplicate) updatedPrimary.add(extra)
             }
         }
         return updatedPrimary
@@ -1574,51 +1650,371 @@ internal object GenealogyAiResearchEngine {
     }
 }
 
+internal object GenealogyResearchCoordinator {
+    var activeBatchRunning by mutableStateOf(false)
+        private set
+    var activeProposalId by mutableStateOf<String?>(null)
+        private set
+    var activePersonId by mutableStateOf<String?>(null)
+        private set
+    var liveStatusMessage by mutableStateOf<String?>(null)
+        private set
+    var completedVersion by mutableIntStateOf(0)
+        private set
+
+    val isAnyActive: Boolean
+        get() = activeBatchRunning || activeProposalId != null || activePersonId != null
+
+    fun dismissStatus() {
+        if (!isAnyActive) {
+            liveStatusMessage = null
+        }
+    }
+
+    fun enqueueBatch(context: Context, maxPeople: Int = 5) {
+        if (isAnyActive) return
+        val appContext = context.applicationContext
+        activeBatchRunning = true
+        activeProposalId = null
+        activePersonId = null
+        liveStatusMessage = "AI Agent running in background (safe to lock screen)…"
+        GenealogyResearchWorker.enqueueUserWork(
+            context = appContext,
+            mode = GenealogyResearchWorker.MODE_BATCH,
+            label = "AI research batch",
+            maxPeople = maxPeople,
+        )
+    }
+
+    fun enqueueInvestigation(context: Context, proposal: GenealogyProposal) {
+        if (isAnyActive) return
+        val appContext = context.applicationContext
+        activeBatchRunning = false
+        activeProposalId = proposal.id
+        activePersonId = null
+        liveStatusMessage = "AI searching archives & web records for ${proposal.personName}…"
+        GenealogyResearchWorker.enqueueUserWork(
+            context = appContext,
+            mode = GenealogyResearchWorker.MODE_INVESTIGATE,
+            proposalId = proposal.id,
+            personId = proposal.personId,
+            label = proposal.personName,
+        )
+    }
+
+    fun enqueuePersonResearch(context: Context, personId: String, personName: String) {
+        if (isAnyActive) return
+        val appContext = context.applicationContext
+        activeBatchRunning = false
+        activeProposalId = null
+        activePersonId = personId
+        liveStatusMessage = "AI searching archives & web records for $personName…"
+        GenealogyResearchWorker.enqueueUserWork(
+            context = appContext,
+            mode = GenealogyResearchWorker.MODE_PERSON,
+            personId = personId,
+            label = personName,
+        )
+    }
+
+    fun cancelActive(context: Context) {
+        WorkManager.getInstance(context.applicationContext)
+            .cancelUniqueWork(GenealogyResearchWorker.USER_ACTIVE_WORK)
+        activeBatchRunning = false
+        activeProposalId = null
+        activePersonId = null
+        liveStatusMessage = "AI research stopped."
+        completedVersion++
+    }
+
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private fun runOnMain(block: () -> Unit) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    internal fun onProgress(message: String) {
+        runOnMain { liveStatusMessage = message }
+    }
+
+    internal fun onWorkStarted(mode: String, proposalId: String?, personId: String?, label: String) {
+        runOnMain {
+            when (mode) {
+                GenealogyResearchWorker.MODE_BATCH -> {
+                    activeBatchRunning = true
+                    activeProposalId = null
+                    activePersonId = null
+                    if (liveStatusMessage.isNullOrBlank()) {
+                        liveStatusMessage = "AI Agent running in background (safe to lock screen)…"
+                    }
+                }
+                GenealogyResearchWorker.MODE_INVESTIGATE -> {
+                    activeBatchRunning = false
+                    activeProposalId = proposalId
+                    activePersonId = null
+                    liveStatusMessage = "AI searching archives & web records for $label…"
+                }
+                GenealogyResearchWorker.MODE_PERSON -> {
+                    activeBatchRunning = false
+                    activeProposalId = null
+                    activePersonId = personId
+                    liveStatusMessage = "AI searching archives & web records for $label…"
+                }
+            }
+        }
+    }
+
+    internal fun onWorkFinished(finalMessage: String?) {
+        runOnMain {
+            activeBatchRunning = false
+            activeProposalId = null
+            activePersonId = null
+            if (!finalMessage.isNullOrBlank()) {
+                liveStatusMessage = finalMessage
+            }
+            completedVersion++
+        }
+    }
+
+    /** Reconciles UI state with WorkManager when returning from background or unlocking the phone. */
+    suspend fun syncWithWorkManager(context: Context) {
+        val appContext = context.applicationContext
+        val infos = withContext(Dispatchers.IO) {
+            runCatching {
+                WorkManager.getInstance(appContext)
+                    .getWorkInfosForUniqueWork(GenealogyResearchWorker.USER_ACTIVE_WORK)
+                    .get()
+            }.getOrDefault(emptyList())
+        }
+        val active = infos.any {
+            it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED
+        }
+        if (!active && isAnyActive) {
+            val savedStatus = withContext(Dispatchers.IO) {
+                runCatching { GenealogyDatabase.get(appContext).getMeta("agent_last_status") }.getOrNull()
+            }
+            runOnMain {
+                activeBatchRunning = false
+                activeProposalId = null
+                activePersonId = null
+                if (!savedStatus.isNullOrBlank()) {
+                    liveStatusMessage = savedStatus
+                }
+                completedVersion++
+            }
+        }
+    }
+}
+
 internal class GenealogyResearchWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val label = inputData.getString(KEY_LABEL).orEmpty().ifBlank { "Family tree research" }
+        return createForegroundInfo("Genealogy AI Research", "Researching $label…")
+    }
+
     override suspend fun doWork(): Result {
+        val mode = inputData.getString(KEY_MODE) ?: MODE_PERIODIC
+        val isUserInitiated = inputData.getBoolean(KEY_USER_INITIATED, false)
+        val proposalId = inputData.getString(KEY_PROPOSAL_ID)
+        val personId = inputData.getString(KEY_PERSON_ID)
+        val label = inputData.getString(KEY_LABEL).orEmpty().ifBlank { "family tree" }
+        val maxPeople = inputData.getInt(KEY_MAX_PEOPLE, 5).coerceIn(1, 10)
+
         val db = GenealogyDatabase.get(applicationContext)
-        if (!db.stats().agentEnabled || db.stats().personCount == 0) return Result.success()
-        return runCatching {
-            GenealogyAiResearchEngine.runBatch(applicationContext, maxPeople = 5)
-            Result.success()
-        }.getOrElse { Result.retry() }
+        if (mode == MODE_PERIODIC && (!db.stats().agentEnabled || db.stats().personCount == 0)) {
+            return Result.success()
+        }
+        if (db.stats().personCount == 0) {
+            if (isUserInitiated) GenealogyResearchCoordinator.onWorkFinished("Import a family tree first.")
+            return Result.success()
+        }
+
+        if (isUserInitiated) {
+            GenealogyResearchCoordinator.onWorkStarted(mode, proposalId, personId, label)
+            // Keep network & CPU alive when the user locks their phone or switches apps.
+            runCatching {
+                setForeground(createForegroundInfo("Genealogy AI Research", "Researching $label…"))
+            }
+        }
+
+        var finalMessage: String? = null
+        return try {
+            when (mode) {
+                MODE_INVESTIGATE -> {
+                    val proposal = proposalId?.let { db.getProposal(it) }
+                    if (proposal == null) {
+                        finalMessage = "Item is no longer pending."
+                    } else {
+                        val report = when (proposal.kind) {
+                            ProposalKind.CONFLICT -> GenealogyAiResearchEngine.investigateConflict(applicationContext, db, proposal)
+                            ProposalKind.DUPLICATE -> GenealogyAiResearchEngine.investigateDuplicate(applicationContext, db, proposal)
+                            ProposalKind.EVIDENCE -> GenealogyAiResearchEngine.researchPerson(applicationContext, db, proposal.personId)
+                        }
+                        finalMessage = report.error ?: report.summary ?: "AI check finished."
+                    }
+                    Result.success()
+                }
+                MODE_PERSON -> {
+                    if (personId.isNullOrBlank()) {
+                        finalMessage = "Person not found."
+                    } else {
+                        val report = GenealogyAiResearchEngine.researchPerson(applicationContext, db, personId)
+                        finalMessage = when {
+                            report.error != null -> report.error
+                            report.proposalsAdded > 0 -> {
+                                val word = if (report.proposalsAdded == 1) "proposal" else "proposals"
+                                "Found ${report.proposalsAdded} new $word — open Review to approve."
+                            }
+                            else -> "Archives checked (${if (report.usedGemini) "Gemini" else "local match"}) — no new proposals."
+                        }
+                    }
+                    Result.success()
+                }
+                else -> {
+                    val report = GenealogyAiResearchEngine.runBatch(
+                        context = applicationContext,
+                        maxPeople = maxPeople,
+                        onProgress = if (isUserInitiated) { msg ->
+                            GenealogyResearchCoordinator.onProgress(msg)
+                            runCatching { setForegroundAsync(createForegroundInfo("Genealogy AI Research", msg)) }
+                        } else null,
+                    )
+                    val parts = buildList {
+                        add("Checked ${report.peopleChecked}")
+                        if (report.conflictsResolved > 0) {
+                            val word = if (report.conflictsResolved == 1) "conflict" else "conflicts"
+                            add("${report.conflictsResolved} $word resolved with evidence")
+                        }
+                        if (report.duplicatesVerified > 0) {
+                            val word = if (report.duplicatesVerified == 1) "duplicate" else "duplicates"
+                            add("${report.duplicatesVerified} $word AI-verified")
+                        }
+                        val fixWord = if (report.proposalsAdded == 1) "fix" else "fixes"
+                        add("${report.proposalsAdded} evidence $fixWord ready")
+                    }
+                    finalMessage = parts.joinToString(" · ")
+                    Result.success()
+                }
+            }
+        } catch (ce: CancellationException) {
+            if (isUserInitiated) finalMessage = "AI research stopped."
+            throw ce
+        } catch (err: Throwable) {
+            finalMessage = "AI research error: ${GenealogyAiResearchEngine.formatAiNetworkError(err)}"
+            if (mode == MODE_PERIODIC) Result.retry() else Result.failure()
+        } finally {
+            finalMessage?.let { msg ->
+                runCatching { db.setMeta("agent_last_status", msg) }
+            }
+            if (isUserInitiated) {
+                GenealogyResearchCoordinator.onWorkFinished(finalMessage)
+            } else {
+                GenealogyResearchCoordinator.onWorkFinished(null)
+            }
+        }
+    }
+
+    private fun createForegroundInfo(title: String, detail: String): ForegroundInfo {
+        val manager = applicationContext.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Genealogy AI research", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Shows progress while genealogy AI research runs in the background."
+            },
+        )
+        val openIntent = PendingIntent.getActivity(
+            applicationContext,
+            NOTIFICATION_ID,
+            Intent(applicationContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification = Notification.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(detail)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(0, 0, true)
+            .build()
+        return ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
     }
 
     companion object {
         private const val PERIODIC_WORK = "genealogy-ai-research-periodic"
-        private const val ONE_OFF_WORK = "genealogy-ai-research-now"
+        internal const val USER_ACTIVE_WORK = "genealogy-ai-research-active"
+        private const val CHANNEL_ID = "genealogy_ai_research"
+        private const val NOTIFICATION_ID = 4107
 
-        fun schedulePeriodic(context: Context, enabled: Boolean) {
-            val wm = WorkManager.getInstance(context)
+        internal const val MODE_PERIODIC = "periodic"
+        internal const val MODE_BATCH = "batch"
+        internal const val MODE_INVESTIGATE = "investigate"
+        internal const val MODE_PERSON = "person"
+
+        private const val KEY_MODE = "mode"
+        private const val KEY_USER_INITIATED = "user_initiated"
+        private const val KEY_PROPOSAL_ID = "proposal_id"
+        private const val KEY_PERSON_ID = "person_id"
+        private const val KEY_LABEL = "label"
+        private const val KEY_MAX_PEOPLE = "max_people"
+
+        fun schedulePeriodic(context: Context, enabled: Boolean, replaceExisting: Boolean = true) {
+            val wm = WorkManager.getInstance(context.applicationContext)
             if (!enabled) {
                 wm.cancelUniqueWork(PERIODIC_WORK)
                 return
             }
             val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.UNMETERED)
-                .setRequiresCharging(true)
+                .setRequiredNetworkType(NetworkType.CONNECTED)
                 .setRequiresBatteryNotLow(true)
                 .build()
-            val request = PeriodicWorkRequestBuilder<GenealogyResearchWorker>(12, TimeUnit.HOURS)
+            val request = PeriodicWorkRequestBuilder<GenealogyResearchWorker>(4, TimeUnit.HOURS)
                 .setConstraints(constraints)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 20, TimeUnit.MINUTES)
                 .build()
-            wm.enqueueUniquePeriodicWork(PERIODIC_WORK, ExistingPeriodicWorkPolicy.UPDATE, request)
+            val policy = if (replaceExisting) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP
+            wm.enqueueUniquePeriodicWork(PERIODIC_WORK, policy, request)
         }
 
-        fun runNow(context: Context) {
+        internal fun enqueueUserWork(
+            context: Context,
+            mode: String,
+            proposalId: String? = null,
+            personId: String? = null,
+            label: String = "",
+            maxPeople: Int = 5,
+        ) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
+            val data = workDataOf(
+                KEY_MODE to mode,
+                KEY_USER_INITIATED to true,
+                KEY_PROPOSAL_ID to proposalId,
+                KEY_PERSON_ID to personId,
+                KEY_LABEL to label,
+                KEY_MAX_PEOPLE to maxPeople,
+            )
             val request = OneTimeWorkRequestBuilder<GenealogyResearchWorker>()
                 .setConstraints(constraints)
+                .setInputData(data)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
-            WorkManager.getInstance(context)
-                .enqueueUniqueWork(ONE_OFF_WORK, ExistingWorkPolicy.REPLACE, request)
+            WorkManager.getInstance(context.applicationContext)
+                .enqueueUniqueWork(USER_ACTIVE_WORK, ExistingWorkPolicy.REPLACE, request)
+        }
+
+        fun runNow(context: Context) {
+            enqueueUserWork(context, mode = MODE_BATCH, label = "AI research batch")
         }
     }
 }

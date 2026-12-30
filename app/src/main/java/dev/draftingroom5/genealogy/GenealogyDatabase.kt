@@ -1384,10 +1384,13 @@ internal class GenealogyDatabase private constructor(context: Context) {
         )
     }
 
-    fun approveProposal(proposalId: String): Boolean {
-        val proposal = db.rawQuery("SELECT * FROM proposals WHERE id = ?", arrayOf(proposalId)).use { c ->
+    fun getProposal(proposalId: String): GenealogyProposal? =
+        db.rawQuery("SELECT * FROM proposals WHERE id = ?", arrayOf(proposalId)).use { c ->
             if (c.moveToFirst()) c.toProposal() else null
-        } ?: return false
+        }
+
+    fun approveProposal(proposalId: String): Boolean {
+        val proposal = getProposal(proposalId) ?: return false
 
         when (proposal.kind) {
             ProposalKind.DUPLICATE -> {

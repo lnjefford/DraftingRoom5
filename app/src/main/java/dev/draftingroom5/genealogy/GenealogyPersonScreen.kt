@@ -110,7 +110,6 @@ internal fun GenealogyPersonScreen(
     var isHome by remember { mutableStateOf(false) }
     var selectedTab by rememberSaveable { mutableStateOf(PersonTab.TIMELINE) }
 
-    var aiBusy by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showEditDialog by remember { mutableStateOf(false) }
     var showAddNoteDialog by remember { mutableStateOf(false) }
@@ -123,7 +122,11 @@ internal fun GenealogyPersonScreen(
     var addRelativeRequest by remember { mutableStateOf<Pair<RelativeAddKind, String?>?>(null) }
     var viewingSource by remember { mutableStateOf<GenealogySourceRecord?>(null) }
 
-    LaunchedEffect(personId, reloadKey) {
+    LaunchedEffect(Unit) {
+        GenealogyResearchCoordinator.syncWithWorkManager(context)
+    }
+
+    LaunchedEffect(personId, reloadKey, GenealogyResearchCoordinator.completedVersion) {
         data class LoadedPerson(
             val detail: GenealogyPersonDetail?,
             val rel: RelationshipResult?,
@@ -431,41 +434,39 @@ internal fun GenealogyPersonScreen(
                 )
 
                 // Quick AI Research & Status Row
+                val researchActiveForPerson = GenealogyResearchCoordinator.activePersonId == p.id
+                val anyResearchActive = GenealogyResearchCoordinator.isAnyActive
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Button(
-                        enabled = !aiBusy,
-                        onClick = {
-                            aiBusy = true
-                            statusMessage = "Searching open archives & validating with AI…"
-                            scope.launch {
-                                val report = GenealogyAiResearchEngine.researchPerson(context, db, p.id)
-                                aiBusy = false
-                                statusMessage = when {
-                                    report.error != null -> report.error
-                                    report.proposalsAdded > 0 -> {
-                                        val word = if (report.proposalsAdded == 1) "proposal" else "proposals"
-                                        "Found ${report.proposalsAdded} new $word — open Review to approve."
-                                    }
-                                    else -> "Archives checked (${if (report.usedGemini) "Gemini" else "local match"}) — no new proposals."
-                                }
-                                reloadKey++
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    ) {
-                        if (aiBusy) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = GenBackground)
-                        } else {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                    if (researchActiveForPerson) {
+                        OutlinedButton(
+                            onClick = { GenealogyResearchCoordinator.cancelActive(context) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = GenGold)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Researching… Tap to stop", color = GenCoral, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (aiBusy) "Researching…" else "AI Research", fontWeight = FontWeight.Bold, maxLines = 1)
+                    } else {
+                        Button(
+                            enabled = !anyResearchActive,
+                            onClick = {
+                                statusMessage = null
+                                GenealogyResearchCoordinator.enqueuePersonResearch(context, p.id, p.fullName)
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (anyResearchActive) "Agent busy…" else "AI Research", fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
                     }
                     if (!isHome) {
                         OutlinedButton(
@@ -486,7 +487,8 @@ internal fun GenealogyPersonScreen(
                     }
                 }
 
-                statusMessage?.let { msg ->
+                val displayStatus = statusMessage ?: GenealogyResearchCoordinator.liveStatusMessage
+                displayStatus?.let { msg ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

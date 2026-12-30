@@ -69,6 +69,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -78,6 +79,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -196,11 +200,24 @@ internal fun GenealogyWorkspaceScreen(
     var importBusy by remember { mutableStateOf(false) }
     var importProgressText by remember { mutableStateOf<String?>(null) }
     var agentBusy by remember { mutableStateOf(false) }
-    var investigatingProposalId by remember { mutableStateOf<String?>(null) }
     val aiAnswer = GenealogyWorkspaceSession.aiAnswer
     val aiAnswerBusy = GenealogyWorkspaceSession.aiAnswerBusy
     var bannerMessage by remember { mutableStateOf<String?>(null) }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch {
+                    GenealogyResearchCoordinator.syncWithWorkManager(context)
+                    reloadKey++
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -289,7 +306,21 @@ internal fun GenealogyWorkspaceScreen(
         }
     }
 
-    LaunchedEffect(reloadKey, treeRootId, reviewFilter) {
+    LaunchedEffect(Unit) {
+        GenealogyResearchCoordinator.syncWithWorkManager(context)
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val s = db.stats()
+                if (s.personCount > 0 && s.agentEnabled) {
+                    val migrated = db.getMeta("periodic_policy_v2") == "1"
+                    GenealogyResearchWorker.schedulePeriodic(context, enabled = true, replaceExisting = !migrated)
+                    if (!migrated) db.setMeta("periodic_policy_v2", "1")
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(reloadKey, treeRootId, reviewFilter, GenealogyResearchCoordinator.completedVersion) {
         data class CoreWorkspace(
             val stats: GenealogyStats,
             val pedigree: PedigreeNode?,
@@ -573,8 +604,10 @@ internal fun GenealogyWorkspaceScreen(
                         HorizontalDivider(color = GenBorder.copy(alpha = 0.7f))
                     }
 
-                    // Live Import / Status Banner
-                    if (importBusy || bannerMessage != null) {
+                    // Live Import / Research Status Banner
+                    val activeResearch = GenealogyResearchCoordinator.isAnyActive
+                    val activeBannerText = importProgressText ?: bannerMessage ?: GenealogyResearchCoordinator.liveStatusMessage
+                    if (importBusy || activeBannerText != null) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -586,15 +619,33 @@ internal fun GenealogyWorkspaceScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (importBusy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = GenGold)
+                            if (importBusy || activeResearch) {
+                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = GenGold)
+                            }
                             Text(
-                                text = importProgressText ?: bannerMessage.orEmpty(),
+                                text = activeBannerText.orEmpty(),
                                 color = GenIvory,
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.weight(1f),
                             )
-                            if (!importBusy) {
-                                IconButton(onClick = { bannerMessage = null }, modifier = Modifier.size(24.dp)) {
+                            if (activeResearch && !importBusy) {
+                                TextButton(
+                                    onClick = {
+                                        bannerMessage = null
+                                        GenealogyResearchCoordinator.cancelActive(context)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text("Stop", color = GenCoral, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                }
+                            } else if (!importBusy) {
+                                IconButton(
+                                    onClick = {
+                                        bannerMessage = null
+                                        GenealogyResearchCoordinator.dismissStatus()
+                                    },
+                                    modifier = Modifier.size(24.dp),
+                                ) {
                                     Icon(Icons.Default.Clear, contentDescription = "Dismiss", tint = GenMuted, modifier = Modifier.size(16.dp))
                                 }
                             }
@@ -667,49 +718,22 @@ internal fun GenealogyWorkspaceScreen(
                             GenealogyTab.REVIEW -> GenealogyReviewTab(
                                 stats = stats,
                                 hasGeminiKey = hasGeminiKey,
-                                agentBusy = agentBusy,
-                                investigatingProposalId = investigatingProposalId,
+                                agentBusy = agentBusy || GenealogyResearchCoordinator.activeBatchRunning,
+                                investigatingProposalId = GenealogyResearchCoordinator.activeProposalId,
                                 filter = reviewFilter,
                                 proposals = proposals,
                                 onFilterChange = { reviewFilter = it },
                                 onRunNow = {
-                                    agentBusy = true
-                                    bannerMessage = "AI Agent researching conflicts, duplicates & priority ancestors…"
-                                    scope.launch {
-                                        val report = GenealogyAiResearchEngine.runBatch(context, maxPeople = 5)
-                                        agentBusy = false
-                                        val parts = buildList {
-                                            add("Checked ${report.peopleChecked}")
-                                            if (report.conflictsResolved > 0) {
-                                                val word = if (report.conflictsResolved == 1) "conflict" else "conflicts"
-                                                add("${report.conflictsResolved} $word resolved with evidence")
-                                            }
-                                            if (report.duplicatesVerified > 0) {
-                                                val word = if (report.duplicatesVerified == 1) "duplicate" else "duplicates"
-                                                add("${report.duplicatesVerified} $word AI-verified")
-                                            }
-                                            val fixWord = if (report.proposalsAdded == 1) "fix" else "fixes"
-                                            add("${report.proposalsAdded} evidence $fixWord ready")
-                                        }
-                                        bannerMessage = parts.joinToString(" · ")
-                                        reloadKey++
-                                    }
+                                    bannerMessage = null
+                                    GenealogyResearchCoordinator.enqueueBatch(context, maxPeople = 5)
+                                },
+                                onStopResearch = {
+                                    bannerMessage = null
+                                    GenealogyResearchCoordinator.cancelActive(context)
                                 },
                                 onInvestigate = { proposal ->
-                                    if (investigatingProposalId == null) {
-                                        investigatingProposalId = proposal.id
-                                        bannerMessage = "AI searching archives & web records for ${proposal.personName}…"
-                                        scope.launch {
-                                            val report = when (proposal.kind) {
-                                                ProposalKind.CONFLICT -> GenealogyAiResearchEngine.investigateConflict(context, db, proposal)
-                                                ProposalKind.DUPLICATE -> GenealogyAiResearchEngine.investigateDuplicate(context, db, proposal)
-                                                ProposalKind.EVIDENCE -> GenealogyAiResearchEngine.researchPerson(context, db, proposal.personId)
-                                            }
-                                            investigatingProposalId = null
-                                            bannerMessage = report.error ?: report.summary ?: "AI check finished."
-                                            reloadKey++
-                                        }
-                                    }
+                                    bannerMessage = null
+                                    GenealogyResearchCoordinator.enqueueInvestigation(context, proposal)
                                 },
                                 onApprove = { proposal ->
                                     scope.launch {
@@ -1363,6 +1387,7 @@ private fun GenealogyReviewTab(
     proposals: List<GenealogyProposal>,
     onFilterChange: (ProposalKind?) -> Unit,
     onRunNow: () -> Unit,
+    onStopResearch: () -> Unit,
     onInvestigate: (GenealogyProposal) -> Unit,
     onApprove: (GenealogyProposal) -> Unit,
     onReject: (GenealogyProposal) -> Unit,
@@ -1370,6 +1395,7 @@ private fun GenealogyReviewTab(
     onOpenSettings: () -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
+    val anyActive = agentBusy || investigatingProposalId != null
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1383,39 +1409,54 @@ private fun GenealogyReviewTab(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(16.dp))
                 .background(GenSurface)
-                .border(1.dp, GenBorder.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
+                .border(1.dp, if (anyActive) GenGold.copy(alpha = 0.7f) else GenBorder.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
                 .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Box(Modifier.size(9.dp).clip(CircleShape).background(if (stats.agentEnabled) GenMint else GenMuted))
+            Box(Modifier.size(9.dp).clip(CircleShape).background(if (anyActive) GenGold else if (stats.agentEnabled) GenMint else GenMuted))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = if (stats.agentEnabled) "AI Agent · Wi-Fi & charging" else "AI Agent · Paused",
+                    text = when {
+                        anyActive -> "AI Agent · Running in background"
+                        stats.agentEnabled -> "AI Agent · Background (auto)"
+                        else -> "AI Agent · Paused"
+                    },
                     color = GenIvory,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "${stats.researchedCount} ancestors checked · ${if (hasGeminiKey) "Gemini + Web Search ready" else "Add Gemini key in Settings"}",
+                    text = if (anyActive) {
+                        "Safe to lock screen or switch apps"
+                    } else {
+                        "${stats.researchedCount} ancestors checked · ${if (hasGeminiKey) "Gemini + Web Search ready" else "Add Gemini key in Settings"}"
+                    },
                     color = GenMuted,
                     style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.clickable(enabled = !hasGeminiKey, onClick = onOpenSettings),
+                    modifier = Modifier.clickable(enabled = !hasGeminiKey && !anyActive, onClick = onOpenSettings),
                 )
             }
-            OutlinedButton(
-                enabled = !agentBusy,
-                onClick = onRunNow,
-                shape = RoundedCornerShape(999.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                if (agentBusy) {
-                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = GenGold)
-                } else {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+            if (anyActive) {
+                OutlinedButton(
+                    onClick = onStopResearch,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = GenCoral)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Stop", color = GenCoral, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
                 }
-                Spacer(Modifier.width(4.dp))
-                Text(if (agentBusy) "Running" else "Run now", color = GenGold, style = MaterialTheme.typography.labelSmall)
+            } else {
+                OutlinedButton(
+                    onClick = onRunNow,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Run now", color = GenGold, style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
 
@@ -1455,7 +1496,7 @@ private fun GenealogyReviewTab(
                 ProposalCard(
                     proposal = proposal,
                     isInvestigating = investigatingProposalId == proposal.id,
-                    anyInvestigating = investigatingProposalId != null,
+                    anyInvestigating = anyActive,
                     onInvestigate = { onInvestigate(proposal) },
                     onApprove = { onApprove(proposal) },
                     onReject = { onReject(proposal) },
@@ -2185,7 +2226,7 @@ private fun GenealogySettingsContent(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Ongoing background AI agent", color = GenIvory, style = MaterialTheme.typography.titleSmall)
-                Text("Automatically searches open archives on Wi-Fi while charging and queues proposals for your approval.", color = GenMuted, style = MaterialTheme.typography.bodySmall)
+                Text("Automatically runs in the background every few hours when connected (and continues even if your screen locks).", color = GenMuted, style = MaterialTheme.typography.bodySmall)
             }
             Switch(checked = stats.agentEnabled, onCheckedChange = onToggleAgent)
         }

@@ -6,6 +6,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -43,12 +44,12 @@ internal object GenealogyExternalArchives {
         if (person.fullName.isBlank() || person.fullName == "Unknown") return@withContext emptyList()
         supervisorScope {
             val jobs = listOf(
-                async { runCatching { searchWikiTree(person) }.getOrDefault(emptyList()) },
-                async { runCatching { searchChroniclingAmerica(person) }.getOrDefault(emptyList()) },
-                async { runCatching { searchWikipedia(person) }.getOrDefault(emptyList()) },
-                async { runCatching { searchInternetArchive(person) }.getOrDefault(emptyList()) },
+                async { withTimeoutOrNull(10_000L) { runCatching { searchWikiTree(person) }.getOrDefault(emptyList()) }.orEmpty() },
+                async { withTimeoutOrNull(10_000L) { runCatching { searchChroniclingAmerica(person) }.getOrDefault(emptyList()) }.orEmpty() },
+                async { withTimeoutOrNull(10_000L) { runCatching { searchWikipedia(person) }.getOrDefault(emptyList()) }.orEmpty() },
+                async { withTimeoutOrNull(10_000L) { runCatching { searchInternetArchive(person) }.getOrDefault(emptyList()) }.orEmpty() },
             )
-            jobs.awaitAll().flatten().take(12)
+            withTimeoutOrNull(12_000L) { jobs.awaitAll().flatten().take(12) }.orEmpty()
         }
     }
 
@@ -439,8 +440,8 @@ internal object GenealogyExternalArchives {
                 var currentUrl = startUrl
                 repeat(6) {
                     val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 18_000
-                        readTimeout = 25_000
+                        connectTimeout = 10_000
+                        readTimeout = 14_000
                         requestMethod = "GET"
                         instanceFollowRedirects = false
                         setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
@@ -469,7 +470,7 @@ internal object GenealogyExternalArchives {
                 error("Too many redirects")
             } catch (err: java.io.IOException) {
                 lastErr = err
-                if (attempt == 0) runCatching { Thread.sleep(900L) }
+                if (attempt == 0) runCatching { Thread.sleep(500L) }
             }
         }
         throw (lastErr ?: IllegalStateException("Resource fetch failed"))
@@ -616,8 +617,8 @@ internal object GenealogyExternalArchives {
         var lastErr: Throwable? = null
         repeat(2) { attempt ->
             val connection = (URL(address).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 20_000
+                connectTimeout = 8_000
+                readTimeout = 10_000
                 requestMethod = "GET"
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", "DraftingRoom5-Genealogy/1.0")
@@ -633,7 +634,7 @@ internal object GenealogyExternalArchives {
                 }
             } catch (err: java.io.IOException) {
                 lastErr = err
-                if (attempt == 0) runCatching { Thread.sleep(800L) }
+                if (attempt == 0) runCatching { Thread.sleep(400L) }
             } finally {
                 connection.disconnect()
             }
