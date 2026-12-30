@@ -118,6 +118,7 @@ internal fun GenealogyPersonScreen(
     var showAddEventDialog by remember { mutableStateOf(false) }
     var editingMarriageEvent by remember { mutableStateOf<GenealogyEvent?>(null) }
     var addRelativeRequest by remember { mutableStateOf<Pair<RelativeAddKind, String?>?>(null) }
+    var viewingSource by remember { mutableStateOf<GenealogySourceRecord?>(null) }
 
     LaunchedEffect(personId, reloadKey) {
         data class LoadedPerson(
@@ -262,6 +263,21 @@ internal fun GenealogyPersonScreen(
                 },
             )
         }
+    }
+    viewingSource?.let { src ->
+        ArchivedSourceReaderDialog(
+            source = src,
+            onDismiss = { viewingSource = null },
+            onOpenOriginalUrl = { url -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
+            onUnlink = {
+                scope.launch {
+                    withContext(Dispatchers.IO) { db.unlinkSourceFromPerson(personId, src.id) }
+                    viewingSource = null
+                    statusMessage = "Source unlinked."
+                    reloadKey++
+                }
+            },
+        )
     }
 
     Scaffold(
@@ -444,7 +460,10 @@ internal fun GenealogyPersonScreen(
                 ) {
                     PersonTab.entries.forEach { tab ->
                         val countSuffix = when (tab) {
-                            PersonTab.NOTES -> if (currentDetail.notes.isNotEmpty()) " (${currentDetail.notes.size})" else ""
+                            PersonTab.NOTES -> {
+                                val total = currentDetail.notes.size + currentDetail.sources.size
+                                if (total > 0) " ($total)" else ""
+                            }
                             PersonTab.PHOTOS -> if (currentDetail.media.isNotEmpty()) " (${currentDetail.media.size})" else ""
                             else -> ""
                         }
@@ -497,7 +516,9 @@ internal fun GenealogyPersonScreen(
                         onAddMother = { addRelativeRequest = RelativeAddKind.MOTHER to null },
                     )
                     PersonTab.NOTES -> PersonNotesSection(
+                        sources = currentDetail.sources,
                         notes = currentDetail.notes,
+                        onOpenSource = { src -> viewingSource = src },
                         onAddNote = { showAddNoteDialog = true },
                         onEditNote = { note -> editingNote = note },
                         onDeleteNote = { note -> deletingNote = note },
@@ -895,12 +916,98 @@ private fun FamilyGroupCard(
 
 @Composable
 private fun PersonNotesSection(
+    sources: List<GenealogySourceRecord>,
     notes: List<GenealogyNote>,
+    onOpenSource: (GenealogySourceRecord) -> Unit,
     onAddNote: () -> Unit,
     onEditNote: (GenealogyNote) -> Unit,
     onDeleteNote: (GenealogyNote) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (sources.isNotEmpty()) {
+            val srcWord = if (sources.size == 1) "SOURCE" else "SOURCES"
+            Text(
+                text = "ARCHIVED SOURCES · ${sources.size} $srcWord",
+                color = GenGold,
+                style = MaterialTheme.typography.labelSmall,
+                letterSpacing = 1.2.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            sources.forEach { src ->
+                val hasOffline = remember(src.localArchivePath) {
+                    src.localArchivePath.isNotBlank() && java.io.File(src.localArchivePath).isFile
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(GenSurfaceRaised)
+                        .border(1.dp, GenGold.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .clickable { onOpenSource(src) }
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = src.title.ifBlank { "Verified Source" },
+                            color = GenIvory,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background((if (hasOffline) GenMint else GenGold).copy(alpha = 0.16f))
+                                .border(1.dp, (if (hasOffline) GenMint else GenGold).copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = if (hasOffline) "Offline copy" else "Link",
+                                color = if (hasOffline) GenMint else GenGold,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    if (src.excerpt.isNotBlank()) {
+                        Text(
+                            text = src.excerpt,
+                            color = GenMuted,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (src.url.isNotBlank()) {
+                        Text(
+                            text = src.url,
+                            color = GenGold.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (sources.isNotEmpty()) {
+            Text(
+                text = "RESEARCH NOTES",
+                color = GenGold,
+                style = MaterialTheme.typography.labelSmall,
+                letterSpacing = 1.2.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
         if (notes.isEmpty()) {
             Text("No research notes recorded yet.", color = GenMuted, style = MaterialTheme.typography.bodySmall)
         } else {
@@ -944,6 +1051,64 @@ private fun PersonNotesSection(
             Text("Add research note", color = GenGold)
         }
     }
+}
+
+@Composable
+private fun ArchivedSourceReaderDialog(
+    source: GenealogySourceRecord,
+    onDismiss: () -> Unit,
+    onOpenOriginalUrl: (String) -> Unit,
+    onUnlink: () -> Unit,
+) {
+    val archivedText by produceState<String?>(initialValue = null, source.localArchivePath) {
+        value = withContext(Dispatchers.IO) {
+            val path = source.localArchivePath
+            if (path.isNotBlank()) {
+                val f = java.io.File(path)
+                if (f.isFile && (path.endsWith(".txt", ignoreCase = true) || source.mimeType.startsWith("text/"))) {
+                    runCatching { f.readText(Charsets.UTF_8).take(16_000) }.getOrNull()
+                } else if (f.isFile) {
+                    "Saved offline file: ${f.name} (${f.length() / 1024} KB)"
+                } else null
+            } else null
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(source.title.ifBlank { "Archived Source" }, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (source.url.isNotBlank()) {
+                    Text(source.url, color = GenGold, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val body = archivedText?.takeIf { it.isNotBlank() }
+                    ?: source.excerpt.takeIf { it.isNotBlank() }
+                    ?: "Original link saved for validation."
+                Text(body, style = MaterialTheme.typography.bodySmall, lineHeight = 19.sp)
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (source.url.startsWith("http")) {
+                    TextButton(onClick = { onOpenOriginalUrl(source.url) }) {
+                        Text("Open original")
+                    }
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onUnlink) { Text("Unlink", color = GenCoral) }
+        },
+    )
 }
 
 @Composable

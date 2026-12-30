@@ -27,6 +27,7 @@ internal data class AiValidationProposal(
     val sourceUrl: String,
     val imageUrl: String?,
     val proposedChanges: JSONObject,
+    val targetPersonId: String? = null,
 )
 
 internal data class ResearchRunReport(
@@ -47,6 +48,8 @@ internal data class DuplicateAiVerdict(
     val reasoning: String,
     val sourceName: String,
     val sourceUrl: String,
+    val profileAChanges: JSONObject? = null,
+    val profileBChanges: JSONObject? = null,
 )
 
 internal data class TreeMentionedPerson(
@@ -63,9 +66,10 @@ internal data class TreeQuestionAnswer(
 
 /**
  * Gemini-powered genealogy research & validation engine.
- * Combines open public archives with Gemini 2.5 Flash + live Google Search grounding to
- * validate records, resolve timeline conflicts with supporting facts, verify duplicates,
- * and produce structured human-sign-off proposals.
+ * Combines open public archives with Gemini Flash + live Google Search grounding to
+ * validate records, download & archive source documents locally, mine them for updates
+ * across the entire extended family (including newly discovered relatives & photos),
+ * resolve timeline conflicts, and verify duplicates for human sign-off.
  */
 internal object GenealogyAiResearchEngine {
 
@@ -94,8 +98,13 @@ internal object GenealogyAiResearchEngine {
             ?: return@withContext ResearchRunReport(0, 0, 0, false, "Person not found.")
         val apiKey = GenealogyAiKeyStore(context).load()
         val findings = GenealogyExternalArchives.searchAllOpenArchives(detail.person)
+        var groundingUrls = emptyList<Pair<String, String>>()
         val evaluated = if (apiKey != null) {
-            runCatching { evaluateWithGemini(apiKey, buildGeminiPrompt(detail, findings)) }.getOrElse {
+            runCatching {
+                val (props, citations) = evaluateWithGeminiDetailed(apiKey, buildGeminiPrompt(detail, findings))
+                groundingUrls = citations
+                props
+            }.getOrElse {
                 fallbackEvaluateLocally(detail.person, findings)
             }
         } else {
@@ -111,7 +120,10 @@ internal object GenealogyAiResearchEngine {
                 localTypos["marriagePlace"] = rawPlace to cleanPlace
             }
         }
-        val alreadyProposedKeys = evaluated.flatMap { p -> p.proposedChanges.keys().asSequence().toList() }.toSet()
+        val alreadyProposedKeys = evaluated
+            .filter { it.targetPersonId == null || it.targetPersonId == detail.person.id }
+            .flatMap { p -> p.proposedChanges.keys().asSequence().toList() }
+            .toSet()
         val missingTypos = localTypos.filterKeys { it !in alreadyProposedKeys }
         if (missingTypos.isNotEmpty()) {
             val changesJson = JSONObject().apply {
@@ -133,14 +145,23 @@ internal object GenealogyAiResearchEngine {
             )
         }
 
-        val added = saveEvidenceProposals(db, detail.person, evaluated)
+        // Download & archive verified external resources locally, and mine them across the entire family network
+        val enriched = archiveAndMineSources(
+            db = db,
+            apiKey = apiKey,
+            centerPerson = detail.person,
+            proposals = evaluated,
+            groundingCitations = groundingUrls,
+        )
+
+        val added = saveEvidenceProposals(db, detail.person, enriched)
         db.markResearched(detail.person.id)
         ResearchRunReport(1, 0, added, usedGemini = apiKey != null)
     }
 
     /**
-     * Investigates a local timeline conflict using open archives + Gemini 2.5 Flash with Google Search grounding.
-     * When supporting evidence is found, inserts an actionable Evidence fix proposal and resolves the raw conflict card.
+     * Investigates a local timeline conflict using open archives + Gemini Flash with Google Search grounding.
+     * Downloads verified sources locally, mines related family facts, and inserts actionable Evidence fixes.
      */
     suspend fun investigateConflict(
         context: Context,
@@ -160,15 +181,16 @@ internal object GenealogyAiResearchEngine {
 
         val findings = GenealogyExternalArchives.searchAllOpenArchives(detail.person)
         val prompt = buildConflictInvestigationPrompt(detail, proposal, findings)
-        val result = runCatching { evaluateWithGemini(apiKey, prompt) }
+        val result = runCatching { evaluateWithGeminiDetailed(apiKey, prompt) }
         if (result.isFailure) {
             val msg = result.exceptionOrNull()?.message ?: "Gemini request failed."
             return@withContext ResearchRunReport(1, 0, 0, true, error = "AI investigation failed: $msg")
         }
 
-        val proposals = result.getOrDefault(emptyList())
+        val (proposals, citations) = result.getOrDefault(emptyList<AiValidationProposal>() to emptyList())
         val actionable = proposals.filter { it.confidence >= 65 && it.proposedChanges.length() > 0 }
-        val added = saveEvidenceProposals(db, detail.person, actionable)
+        val enriched = archiveAndMineSources(db, apiKey, detail.person, actionable, citations)
+        val added = saveEvidenceProposals(db, detail.person, enriched)
         db.markResearched(detail.person.id)
 
         if (added > 0) {
@@ -240,24 +262,56 @@ internal object GenealogyAiResearchEngine {
 
         val headline = when (v.verdict.uppercase()) {
             "MERGE" -> v.headline.ifBlank { "AI verified same person — safe to merge" }
-            "DISTINCT" -> v.headline.ifBlank { "AI found distinct people — recommend Dismiss" }
+            "DISTINCT" -> v.headline.ifBlank { "AI found distinct people — keep separate" }
             else -> v.headline.ifBlank { "AI check inconclusive — review details" }
+        }
+        var resolvedUrl = v.sourceUrl
+        var sourceTitle = v.sourceName.ifBlank { "Gemini Verified" }
+        var archivePath = ""
+        var sourceMime = "text/plain"
+        var sourceExcerpt = v.reasoning
+        if (resolvedUrl.startsWith("http")) {
+            val archived = GenealogyExternalArchives.downloadAndArchiveResource(
+                resourceUrl = resolvedUrl,
+                destDir = db.capturedSourcesDir,
+                fileStem = "dup_${detailA.person.id.trim('@')}_${System.currentTimeMillis()}",
+            )
+            if (archived != null) {
+                resolvedUrl = archived.finalUrl
+                sourceTitle = v.sourceName.ifBlank { archived.title }
+                archivePath = archived.localFile.absolutePath
+                sourceMime = archived.mimeType
+                if (archived.extractedText.isNotBlank()) sourceExcerpt = archived.extractedText.take(900)
+            }
+        }
+        val changesJson = JSONObject().apply {
+            put("verdict", v.verdict.uppercase())
+            v.profileAChanges?.takeIf { it.length() > 0 }?.let { put("profileAChanges", it) }
+            v.profileBChanges?.takeIf { it.length() > 0 }?.let { put("profileBChanges", it) }
+            if (resolvedUrl.isNotBlank()) put("resolvedSourceUrl", resolvedUrl)
+            if (archivePath.isNotBlank()) put("sourceArchivePath", archivePath)
+            if (sourceTitle.isNotBlank()) put("sourceTitle", sourceTitle)
+            if (sourceMime.isNotBlank()) put("sourceMimeType", sourceMime)
+            if (sourceExcerpt.isNotBlank()) put("sourceExcerpt", sourceExcerpt)
         }
         db.updateProposalAnalysis(
             proposalId = proposal.id,
             headline = headline,
             reasoning = v.reasoning,
             confidence = v.confidence.coerceIn(20, 99),
-            sourceName = v.sourceName.ifBlank { "Gemini Verified" },
-            sourceUrl = v.sourceUrl,
+            sourceName = sourceTitle,
+            sourceUrl = resolvedUrl,
+            proposedChangesJson = changesJson.toString(),
         )
+        val hasCleanup = (v.profileAChanges?.length() ?: 0) > 0 || (v.profileBChanges?.length() ?: 0) > 0
+        val summarySuffix = if (v.verdict.equals("DISTINCT", ignoreCase = true) && hasCleanup) " — cleanup fixes ready." else "."
         ResearchRunReport(
             peopleChecked = 2,
             localAuditAdded = 0,
             proposalsAdded = 0,
             usedGemini = true,
             duplicatesVerified = 1,
-            summary = "AI verdict for ${detailA.person.fullName}: ${v.verdict.lowercase().replaceFirstChar { it.uppercase() }} (${v.confidence}%).",
+            summary = "AI verdict for ${detailA.person.fullName}: ${v.verdict.lowercase().replaceFirstChar { it.uppercase() }} (${v.confidence}%)$summarySuffix",
         )
     }
 
@@ -332,21 +386,22 @@ internal object GenealogyAiResearchEngine {
         var added = 0
         for ((index, proposal) in evaluated.withIndex()) {
             if (proposal.confidence < 65) continue
+            val target = proposal.targetPersonId?.takeIf { it.isNotBlank() }?.let { db.getPerson(it) } ?: person
             val localImage = proposal.imageUrl?.let { url ->
                 GenealogyExternalArchives.downloadEvidenceImage(
                     imageUrl = url,
                     destDir = db.capturedMediaDir,
-                    fileStem = "${person.id.trim('@')}_${System.currentTimeMillis()}_$index",
+                    fileStem = "${target.id.trim('@')}_${System.currentTimeMillis()}_$index",
                 )?.absolutePath.orEmpty()
             }.orEmpty()
 
-            val id = "ev:${person.id}:${proposal.sourceName.hashCode()}:${proposal.headline.hashCode()}"
+            val id = "ev:${target.id}:${proposal.sourceName.hashCode()}:${proposal.headline.hashCode()}"
             val inserted = db.insertProposalIfNew(
                 GenealogyProposal(
                     id = id,
                     kind = ProposalKind.EVIDENCE,
-                    personId = person.id,
-                    personName = "${person.fullName} (${person.lifespanLabel})",
+                    personId = target.id,
+                    personName = "${target.fullName} (${target.lifespanLabel})",
                     confidence = proposal.confidence.coerceIn(50, 99),
                     sourceName = proposal.sourceName,
                     sourceUrl = proposal.sourceUrl,
@@ -468,7 +523,8 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON: {\"verdict\": \"MERGE\" | \"DISTINCT\" | \"UNCERTAIN\", \"confidence\": 88, \"headline\": \"short verdict title\", \"reasoning\": \"2-3 sentences citing specific matching or contradicting facts (parents, spouses, dates, places, or records)\", \"sourceName\": \"Gemini Verified or archive name\", \"sourceUrl\": \"optional https url\"}.")
+        sb.appendLine("Return ONLY raw valid JSON: {\"verdict\": \"MERGE\" | \"DISTINCT\" | \"UNCERTAIN\", \"confidence\": 88, \"headline\": \"short verdict title\", \"reasoning\": \"2-3 sentences citing specific matching or contradicting facts (parents, spouses, dates, places, or records)\", \"sourceName\": \"Gemini Verified or archive name\", \"sourceUrl\": \"optional https url\", \"profileAChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\"}, \"profileBChanges\": {\"givenName\": \"\", \"surname\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\"}}.")
+        sb.appendLine("If they are DISTINCT people and a date or place was mistakenly conflated onto either Profile A or Profile B (for example, an aunt given her niece's birth date), populate ONLY the corrected verified fields inside profileAChanges and/or profileBChanges so the user can clean them up in one tap. Leave empty objects if no field corrections are verified.")
         return sb.toString()
     }
 
@@ -751,24 +807,349 @@ internal object GenealogyAiResearchEngine {
         return parseGeminiValidationResponse(responseText)
     }
 
+    private fun evaluateWithGeminiDetailed(
+        apiKey: String,
+        prompt: String,
+    ): Pair<List<AiValidationProposal>, List<Pair<String, String>>> {
+        val responseText = callGeminiWithFallback(apiKey, prompt, allowSearchGrounding = true)
+        val root = runCatching { JSONObject(responseText) }.getOrNull()
+        val citations = root?.let(::extractAllGroundingCitations).orEmpty()
+        val proposals = parseGeminiValidationResponse(responseText)
+        return proposals to citations
+    }
+
     private fun evaluateDuplicateWithGemini(apiKey: String, prompt: String): DuplicateAiVerdict? {
         val responseText = callGeminiWithFallback(apiKey, prompt, allowSearchGrounding = true)
         return parseGeminiDuplicateResponse(responseText)
     }
 
-    private fun extractGroundingCitation(root: JSONObject): Pair<String, String>? {
+    private fun extractAllGroundingCitations(root: JSONObject): List<Pair<String, String>> {
         val chunks = root.optJSONArray("candidates")
             ?.optJSONObject(0)
             ?.optJSONObject("groundingMetadata")
             ?.optJSONArray("groundingChunks")
-            ?: return null
+            ?: return emptyList()
+        val out = mutableListOf<Pair<String, String>>()
+        val seen = HashSet<String>()
         for (i in 0 until chunks.length()) {
             val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: continue
             val uri = web.optString("uri").takeIf { it.startsWith("http") } ?: continue
-            val title = web.optString("title").ifBlank { "Web Record" }
-            return title to uri
+            if (seen.add(uri)) {
+                val title = web.optString("title").ifBlank { "Web Record" }
+                out.add(title to uri)
+            }
         }
-        return null
+        return out
+    }
+
+    private fun extractGroundingCitation(root: JSONObject): Pair<String, String>? =
+        extractAllGroundingCitations(root).firstOrNull()
+
+    /**
+     * Downloads and archives verified web sources locally (so links never rot), resolves redirect URLs,
+     * harvests portrait/headstone images, and runs a deep AI extraction pass over each archived document
+     * against the extended family network to link every mentioned relative, capture all new facts/events,
+     * and propose newly discovered family members & connections.
+     */
+    private suspend fun archiveAndMineSources(
+        db: GenealogyDatabase,
+        apiKey: String?,
+        centerPerson: GenealogyPerson,
+        proposals: List<AiValidationProposal>,
+        groundingCitations: List<Pair<String, String>>,
+    ): List<AiValidationProposal> {
+        val urlsToFetch = LinkedHashSet<String>()
+        proposals.forEach { p ->
+            if (p.sourceUrl.startsWith("http") &&
+                !p.sourceName.equals("Record Cleanup", ignoreCase = true) &&
+                !p.sourceName.equals("Local Typo Audit", ignoreCase = true)
+            ) {
+                urlsToFetch.add(p.sourceUrl)
+            }
+        }
+        if (urlsToFetch.size < 3) {
+            groundingCitations.forEach { (_, u) ->
+                if (urlsToFetch.size < 3 && u.startsWith("http")) urlsToFetch.add(u)
+            }
+        }
+        if (urlsToFetch.isEmpty()) return proposals
+
+        val archivedByOriginalUrl = LinkedHashMap<String, GenealogyExternalArchives.ArchivedWebResource>()
+        val seenFinalUrls = HashSet<String>()
+        urlsToFetch.take(3).forEachIndexed { idx, rawUrl ->
+            val archived = GenealogyExternalArchives.downloadAndArchiveResource(
+                resourceUrl = rawUrl,
+                destDir = db.capturedSourcesDir,
+                fileStem = "${centerPerson.id.trim('@')}_${System.currentTimeMillis()}_$idx",
+            )
+            if (archived != null && seenFinalUrls.add(archived.finalUrl)) {
+                archivedByOriginalUrl[rawUrl] = archived
+            }
+        }
+
+        val updatedPrimary = proposals.map { p ->
+            val archived = archivedByOriginalUrl[p.sourceUrl]
+            if (archived != null) {
+                val mergedChanges = JSONObject(p.proposedChanges.toString()).apply {
+                    put("resolvedSourceUrl", archived.finalUrl)
+                    put("sourceArchivePath", archived.localFile.absolutePath)
+                    put("sourceTitle", archived.title)
+                    put("sourceMimeType", archived.mimeType)
+                    if (archived.extractedText.isNotBlank()) {
+                        put("sourceExcerpt", archived.extractedText.take(900))
+                    }
+                }
+                p.copy(
+                    sourceUrl = archived.finalUrl,
+                    sourceName = p.sourceName.ifBlank { archived.title },
+                    proposedChanges = mergedChanges,
+                )
+            } else p
+        }.toMutableList()
+
+        if (apiKey.isNullOrBlank()) return updatedPrimary
+
+        val familyNetwork = db.getExtendedFamilyNetwork(centerPerson.id, maxMembers = 45)
+        if (familyNetwork.isEmpty()) return updatedPrimary
+        val networkById = familyNetwork.associateBy { it.person.id }
+
+        val mineable = archivedByOriginalUrl.values
+            .filter { it.extractedText.length >= 160 }
+            .take(2)
+
+        for (archived in mineable) {
+            val miningPrompt = buildSourceMiningPrompt(archived, familyNetwork)
+            val mined = runCatching {
+                val raw = callGeminiWithFallback(apiKey, miningPrompt, allowSearchGrounding = false)
+                parseSourceMiningResponse(raw, archived, networkById)
+            }.getOrNull() ?: continue
+
+            // Attach all confirmed mentioned relatives onto any primary proposals referencing this archived source
+            if (mined.mentionedExistingIds.isNotEmpty()) {
+                val idsJson = JSONArray().apply { mined.mentionedExistingIds.forEach { put(it) } }
+                for (i in updatedPrimary.indices) {
+                    val existing = updatedPrimary[i]
+                    if (existing.sourceUrl == archived.finalUrl) {
+                        val copy = JSONObject(existing.proposedChanges.toString())
+                        copy.put("linkedPersonIds", idsJson)
+                        updatedPrimary[i] = existing.copy(proposedChanges = copy)
+                    }
+                }
+            }
+
+            // Add every extracted cross-family update, photo assignment, and newly discovered relative proposal
+            for (extra in mined.proposals) {
+                val duplicate = updatedPrimary.any {
+                    (it.targetPersonId ?: centerPerson.id) == (extra.targetPersonId ?: centerPerson.id) &&
+                        it.headline.equals(extra.headline, ignoreCase = true)
+                }
+                if (!duplicate) updatedPrimary.add(extra)
+            }
+        }
+        return updatedPrimary
+    }
+
+    internal data class SourceMiningResult(
+        val mentionedExistingIds: List<String>,
+        val proposals: List<AiValidationProposal>,
+    )
+
+    internal fun buildSourceMiningPrompt(
+        archived: GenealogyExternalArchives.ArchivedWebResource,
+        familyNetwork: List<GenealogyDatabase.FamilyNetworkMember>,
+    ): String {
+        val sb = StringBuilder()
+        sb.appendLine("You are a thorough forensic genealogist mining ONE archived primary source document (such as an obituary, cemetery memorial, census, or biography) to extract ALL verified facts across an entire family.")
+        sb.appendLine("Your job is to NOT miss any valuable detail in this source: cross-match EVERY existing relative mentioned, capture missing dates/places/events/photos for each relative, and propose any NEW missing family members clearly named in the source.")
+        sb.appendLine("NEVER invent or guess facts not explicitly supported by the source text below.")
+        sb.appendLine()
+        sb.appendLine("ARCHIVED SOURCE:")
+        sb.appendLine("- Title: ${archived.title}")
+        sb.appendLine("- URL: ${archived.finalUrl}")
+        if (archived.candidateImageUrls.isNotEmpty()) {
+            sb.appendLine("- Candidate images found on page:")
+            archived.candidateImageUrls.forEachIndexed { idx, img -> sb.appendLine("  ${idx + 1}. $img") }
+        }
+        sb.appendLine("- Document text:")
+        sb.appendLine(archived.extractedText.take(7500))
+        sb.appendLine()
+        sb.appendLine("EXISTING FAMILY TREE MEMBERS NEAR SUBJECT (use exact IDs when matching!):")
+        familyNetwork.forEach { m ->
+            val p = m.person
+            val details = listOf(
+                p.lifespanLabel,
+                p.birthPlace.takeIf { it.isNotBlank() }?.let { "b. $it" },
+                p.deathPlace.takeIf { it.isNotBlank() }?.let { "d. $it" },
+            ).filterNotNull().joinToString(", ")
+            sb.appendLine("- ${p.id} | ${m.relationToCenter} | ${p.fullName} (Sex: ${p.sex}) | $details")
+        }
+        sb.appendLine()
+        sb.appendLine("Return ONLY raw valid JSON matching this schema:")
+        sb.appendLine(
+            """
+            {
+              "mentionedExistingIds": ["@I1@", "@I2@"],
+              "existingPersonUpdates": [
+                {
+                  "personId": "@I2@",
+                  "headline": "short summary of facts added from this source",
+                  "reasoning": "1-2 sentences citing exact facts from the source text",
+                  "confidence": 88,
+                  "imageUrl": "optional https image url from candidate images ONLY if it clearly depicts this specific person or their headstone",
+                  "aka": "",
+                  "birthDate": "", "birthPlace": "",
+                  "deathDate": "", "deathPlace": "",
+                  "burialDate": "", "burialPlace": "",
+                  "marriageDate": "", "marriagePlace": "",
+                  "events": [{"label": "Military Service", "dateRaw": "1943", "place": "", "description": "Served in US Army"}]
+                }
+              ],
+              "newRelatives": [
+                {
+                  "anchorPersonId": "@I2@",
+                  "relationship": "CHILD | SPOUSE | FATHER | MOTHER | SIBLING",
+                  "givenName": "Sarah",
+                  "surname": "Jefford",
+                  "sex": "F",
+                  "birthDate": "", "birthPlace": "",
+                  "deathDate": "", "deathPlace": "",
+                  "marriageDate": "", "marriagePlace": "",
+                  "confidence": 85,
+                  "reasoning": "1-2 sentences quoting how the source names this relative and their link to anchorPersonId"
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        sb.appendLine("Rules:")
+        sb.appendLine("- Include EVERY existing family member ID genuinely confirmed in the source in mentionedExistingIds (e.g., if this is the grandfather's obituary, include the grandfather's ID plus every spouse/child/grandchild/parent/sibling named).")
+        sb.appendLine("- Only emit an existingPersonUpdates entry when the source adds genuinely NEW or CORRECTED information, an event, a portrait/headstone image, OR when this person is the primary subject of the document (so the archived source is linked to them).")
+        sb.appendLine("- Only emit a newRelatives entry when the person is clearly named in the source AND does NOT already appear in EXISTING FAMILY TREE MEMBERS above.")
+        return sb.toString()
+    }
+
+    internal fun parseSourceMiningResponse(
+        responseText: String,
+        archived: GenealogyExternalArchives.ArchivedWebResource,
+        networkById: Map<String, GenealogyDatabase.FamilyNetworkMember>,
+    ): SourceMiningResult? {
+        val root = runCatching { JSONObject(responseText) }.getOrNull() ?: return null
+        val obj = extractCandidateJsonObject(root) ?: return null
+
+        val mentionedIds = LinkedHashSet<String>()
+        obj.optJSONArray("mentionedExistingIds")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i).trim()
+                if (id in networkById) mentionedIds.add(id)
+            }
+        }
+        val mentionedJson = JSONArray().apply { mentionedIds.forEach { put(it) } }
+        val proposals = mutableListOf<AiValidationProposal>()
+
+        fun attachArchiveMeta(changes: JSONObject) {
+            changes.put("resolvedSourceUrl", archived.finalUrl)
+            changes.put("sourceArchivePath", archived.localFile.absolutePath)
+            changes.put("sourceTitle", archived.title)
+            changes.put("sourceMimeType", archived.mimeType)
+            if (archived.extractedText.isNotBlank()) changes.put("sourceExcerpt", archived.extractedText.take(900))
+            if (mentionedIds.isNotEmpty()) changes.put("linkedPersonIds", mentionedJson)
+        }
+
+        // 1. Existing family members updated/linked from this archived source
+        obj.optJSONArray("existingPersonUpdates")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val pid = item.optString("personId").trim()
+                if (pid !in networkById) continue
+                mentionedIds.add(pid)
+                val confidence = item.optInt("confidence", 0)
+                if (confidence < 65) continue
+                val headline = item.optString("headline").trim().ifBlank { "Update from ${archived.title}" }
+                val reasoning = item.optString("reasoning").trim().ifBlank { "Verified from archived source: ${archived.title}" }
+                val changes = JSONObject()
+                listOf(
+                    "aka", "birthDate", "birthPlace", "deathDate", "deathPlace",
+                    "burialDate", "burialPlace", "marriageDate", "marriagePlace",
+                ).forEach { key -> item.optString(key).trim().takeIf { it.isNotBlank() }?.let { changes.put(key, it) } }
+                val eventsArr = item.optJSONArray("events")
+                if (eventsArr != null && eventsArr.length() > 0) {
+                    val cleanEvents = JSONArray()
+                    for (e in 0 until eventsArr.length()) {
+                        val ev = eventsArr.optJSONObject(e) ?: continue
+                        val label = ev.optString("label").trim()
+                        if (label.isNotBlank()) cleanEvents.put(ev)
+                    }
+                    if (cleanEvents.length() > 0) changes.put("events", cleanEvents)
+                }
+                attachArchiveMeta(changes)
+                val imgUrl = item.optString("imageUrl").trim().takeIf { it.startsWith("https://") }
+                proposals.add(
+                    AiValidationProposal(
+                        headline = headline,
+                        reasoning = reasoning,
+                        confidence = confidence.coerceIn(65, 96),
+                        sourceName = archived.title.take(80),
+                        sourceUrl = archived.finalUrl,
+                        imageUrl = imgUrl,
+                        proposedChanges = changes,
+                        targetPersonId = pid,
+                    ),
+                )
+            }
+        }
+
+        // 2. Newly discovered family members & connections named in this archived source
+        obj.optJSONArray("newRelatives")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val anchorId = item.optString("anchorPersonId").trim()
+                val anchorMember = networkById[anchorId] ?: continue
+                val rel = item.optString("relationship").trim().uppercase()
+                if (rel !in setOf("CHILD", "SPOUSE", "FATHER", "MOTHER", "SIBLING", "SON", "DAUGHTER", "HUSBAND", "WIFE", "BROTHER", "SISTER")) continue
+                val given = item.optString("givenName").trim()
+                val surname = item.optString("surname").trim()
+                val fullName = listOf(given, surname).filter { it.isNotBlank() }.joinToString(" ")
+                if (fullName.isBlank()) continue
+                // Skip if someone with the exact same name is already in the extended family cluster
+                val alreadyExists = networkById.values.any { it.person.fullName.equals(fullName, ignoreCase = true) }
+                if (alreadyExists) continue
+                val confidence = item.optInt("confidence", 0)
+                if (confidence < 70) continue
+
+                val relDisplay = rel.lowercase().replaceFirstChar { it.uppercase() }
+                val newRelObj = JSONObject().apply {
+                    put("anchorPersonId", anchorId)
+                    put("anchorPersonName", anchorMember.person.fullName)
+                    put("relationship", rel)
+                    put("givenName", given)
+                    put("surname", surname)
+                    put("sex", item.optString("sex").trim().uppercase().takeIf { it in setOf("M", "F", "U") } ?: "U")
+                    listOf("aka", "birthDate", "birthPlace", "deathDate", "deathPlace", "marriageDate", "marriagePlace").forEach { k ->
+                        item.optString(k).trim().takeIf { it.isNotBlank() }?.let { put(k, it) }
+                    }
+                }
+                val changes = JSONObject().apply {
+                    put("newRelative", newRelObj)
+                }
+                attachArchiveMeta(changes)
+                val reasoning = item.optString("reasoning").trim()
+                    .ifBlank { "Named in ${archived.title} as $relDisplay of ${anchorMember.person.fullName}." }
+                proposals.add(
+                    AiValidationProposal(
+                        headline = "Add $relDisplay: $fullName",
+                        reasoning = reasoning,
+                        confidence = confidence.coerceIn(70, 95),
+                        sourceName = archived.title.take(80),
+                        sourceUrl = archived.finalUrl,
+                        imageUrl = null,
+                        proposedChanges = changes,
+                        targetPersonId = anchorId,
+                    ),
+                )
+            }
+        }
+
+        return SourceMiningResult(mentionedIds.toList(), proposals)
     }
 
     private fun extractCandidateJsonObject(root: JSONObject): JSONObject? {
@@ -841,6 +1222,17 @@ internal object GenealogyAiResearchEngine {
         val reasoning = parsed.optString("reasoning").takeIf { it.isNotBlank() } ?: return null
         val rawUrl = parsed.optString("sourceUrl").takeIf { it.startsWith("http") }
         val rawSource = parsed.optString("sourceName").takeIf { it.isNotBlank() }
+        fun cleanProfilePatch(obj: JSONObject?): JSONObject? {
+            if (obj == null) return null
+            val out = JSONObject()
+            listOf(
+                "givenName", "surname", "aka",
+                "birthDate", "birthPlace", "deathDate", "deathPlace",
+                "burialDate", "burialPlace", "marriageDate", "marriagePlace",
+            ).forEach { k -> obj.optString(k).trim().takeIf { it.isNotBlank() }?.let { out.put(k, it) } }
+            obj.optJSONArray("events")?.takeIf { it.length() > 0 }?.let { out.put("events", it) }
+            return if (out.length() > 0) out else null
+        }
         return DuplicateAiVerdict(
             verdict = verdict,
             confidence = parsed.optInt("confidence", 70),
@@ -848,6 +1240,8 @@ internal object GenealogyAiResearchEngine {
             reasoning = reasoning,
             sourceName = rawSource ?: grounding?.first ?: "Gemini Verified",
             sourceUrl = rawUrl ?: grounding?.second.orEmpty(),
+            profileAChanges = cleanProfilePatch(parsed.optJSONObject("profileAChanges")),
+            profileBChanges = cleanProfilePatch(parsed.optJSONObject("profileBChanges")),
         )
     }
 

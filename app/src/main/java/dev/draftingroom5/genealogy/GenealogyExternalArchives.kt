@@ -232,6 +232,239 @@ internal object GenealogyExternalArchives {
         out
     }
 
+    internal data class ArchivedWebResource(
+        val originalUrl: String,
+        val finalUrl: String,
+        val title: String,
+        val mimeType: String,
+        val localFile: File,
+        val extractedText: String,
+        val candidateImageUrls: List<String>,
+    )
+
+    /**
+     * Downloads a web source (HTML obituary/memorial/article, PDF, or image), follows redirects to
+     * capture the canonical URL, saves a permanent offline copy inside destDir, extracts clean text
+     * for AI family mining, and harvests candidate portrait/headstone image URLs.
+     */
+    suspend fun downloadAndArchiveResource(
+        resourceUrl: String,
+        destDir: File,
+        fileStem: String,
+    ): ArchivedWebResource? = withContext(Dispatchers.IO) {
+        val parsed = runCatching { URL(resourceUrl) }.getOrNull() ?: return@withContext null
+        if (parsed.protocol != "https" && parsed.protocol != "http") return@withContext null
+
+        val fetched = runCatching { httpFetchFollowingRedirects(resourceUrl, maxBytes = 3 * 1024 * 1024) }.getOrNull()
+            ?: return@withContext null
+        val mime = fetched.contentType.substringBefore(';').trim().lowercase(Locale.ROOT)
+        destDir.mkdirs()
+        val safeStem = fileStem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(48)
+        val capturedAtIso = java.time.Instant.now().toString()
+
+        when {
+            mime.startsWith("image/") -> {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(fetched.bytes, 0, fetched.bytes.size, opts)
+                if (opts.outWidth <= 0 || opts.outHeight <= 0) return@withContext null
+                val ext = when {
+                    mime.contains("png") -> "png"
+                    mime.contains("webp") -> "webp"
+                    else -> "jpg"
+                }
+                val out = File(destDir, "$safeStem.$ext")
+                out.writeBytes(fetched.bytes)
+                ArchivedWebResource(
+                    originalUrl = resourceUrl,
+                    finalUrl = fetched.finalUrl,
+                    title = URL(fetched.finalUrl).host.ifBlank { "Archived Image" },
+                    mimeType = mime,
+                    localFile = out,
+                    extractedText = "",
+                    candidateImageUrls = listOf(fetched.finalUrl),
+                )
+            }
+            mime == "application/pdf" || fetched.finalUrl.lowercase(Locale.ROOT).endsWith(".pdf") -> {
+                val out = File(destDir, "$safeStem.pdf")
+                out.writeBytes(fetched.bytes)
+                ArchivedWebResource(
+                    originalUrl = resourceUrl,
+                    finalUrl = fetched.finalUrl,
+                    title = File(URL(fetched.finalUrl).path).name.ifBlank { "Archived PDF Document" },
+                    mimeType = "application/pdf",
+                    localFile = out,
+                    extractedText = "",
+                    candidateImageUrls = emptyList(),
+                )
+            }
+            else -> {
+                val html = fetched.bytes.toString(Charsets.UTF_8)
+                val title = extractHtmlTitle(html).ifBlank {
+                    runCatching { URL(fetched.finalUrl).host }.getOrDefault("Archived Web Record")
+                }
+                val cleanText = extractCleanHtmlText(html)
+                if (cleanText.length < 40) return@withContext null
+                val images = extractCandidateImages(html, fetched.finalUrl)
+                val snapshot = buildString {
+                    appendLine("TITLE: $title")
+                    appendLine("URL: ${fetched.finalUrl}")
+                    if (fetched.finalUrl != resourceUrl) appendLine("REDIRECT_URL: $resourceUrl")
+                    appendLine("CAPTURED_AT: $capturedAtIso")
+                    appendLine("----------------------------------------")
+                    appendLine()
+                    append(cleanText.take(40_000))
+                }
+                val out = File(destDir, "$safeStem.txt")
+                out.writeText(snapshot, Charsets.UTF_8)
+                ArchivedWebResource(
+                    originalUrl = resourceUrl,
+                    finalUrl = fetched.finalUrl,
+                    title = title,
+                    mimeType = "text/plain",
+                    localFile = out,
+                    extractedText = cleanText.take(18_000),
+                    candidateImageUrls = images,
+                )
+            }
+        }
+    }
+
+    /** Writes a permanent offline text record when a remote site blocks direct download (e.g. 403/paywall). */
+    fun writeFallbackSourceArchive(
+        title: String,
+        originalUrl: String,
+        summaryText: String,
+        destDir: File,
+        fileStem: String,
+    ): File {
+        destDir.mkdirs()
+        val safeStem = fileStem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(48)
+        val out = File(destDir, "$safeStem.txt")
+        val content = buildString {
+            appendLine("TITLE: ${title.ifBlank { "Verified Source" }}")
+            if (originalUrl.isNotBlank()) appendLine("URL: $originalUrl")
+            appendLine("CAPTURED_AT: ${java.time.Instant.now()}")
+            appendLine("----------------------------------------")
+            appendLine()
+            append(summaryText.trim())
+        }
+        out.writeText(content, Charsets.UTF_8)
+        return out
+    }
+
+    internal fun extractHtmlTitle(html: String): String {
+        val ogTitle = Regex(
+            """<meta[^>]+(?:property|name)=["'](?:og:title|twitter:title)["'][^>]+content=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE,
+        ).find(html)?.groupValues?.get(1)
+        val titleTag = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(html)?.groupValues?.get(1)
+        return decodeHtmlEntities((ogTitle ?: titleTag).orEmpty()).replace(Regex("\\s+"), " ").trim().take(160)
+    }
+
+    internal fun extractCleanHtmlText(html: String): String {
+        val stripped = html
+            .replace(Regex("""<(script|style|noscript|svg|iframe|nav|footer)[^>]*>.*?</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), " ")
+            .replace(Regex("""<(?:br|p|div|li|tr|h[1-6]|section|article)[^>]*>""", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("""<[^>]+>"""), " ")
+        val decoded = decodeHtmlEntities(stripped)
+        return decoded.lines()
+            .map { it.replace(Regex("[ \\t]+"), " ").trim() }
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
+
+    internal fun extractCandidateImages(html: String, baseUrl: String): List<String> {
+        val found = LinkedHashSet<String>()
+        val base = runCatching { URL(baseUrl) }.getOrNull()
+        fun accept(raw: String) {
+            val cleaned = decodeHtmlEntities(raw.trim())
+            if (cleaned.isBlank() || cleaned.startsWith("data:")) return
+            val resolved = runCatching { if (base != null) URL(base, cleaned).toString() else cleaned }.getOrNull() ?: return
+            if (!resolved.startsWith("https://")) return
+            val lower = resolved.lowercase(Locale.ROOT)
+            if (listOf("logo", "icon", "favicon", "sprite", "avatar-default", "placeholder", "pixel", "tracking", "ad-", "doubleclick", ".svg").any { lower.contains(it) }) {
+                return
+            }
+            found.add(resolved)
+        }
+        val metaRegex = Regex(
+            """<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image|og:image:secure_url)["'][^>]+content=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        metaRegex.findAll(html).forEach { accept(it.groupValues[1]) }
+        val metaRevRegex = Regex(
+            """<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image|twitter:image)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        metaRevRegex.findAll(html).forEach { accept(it.groupValues[1]) }
+        val imgRegex = Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        imgRegex.findAll(html).take(25).forEach { match ->
+            val src = match.groupValues[1]
+            val lower = src.lowercase(Locale.ROOT)
+            if (lower.contains(".jpg") || lower.contains(".jpeg") || lower.contains(".png") || lower.contains(".webp") || lower.contains("photo") || lower.contains("portrait") || lower.contains("obit") || lower.contains("grave")) {
+                accept(src)
+            }
+        }
+        return found.take(4)
+    }
+
+    private fun decodeHtmlEntities(text: String): String = text
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&rsquo;", "’")
+        .replace("&lsquo;", "‘")
+        .replace("&rdquo;", "”")
+        .replace("&ldquo;", "“")
+        .replace(Regex("&#(\\d+);")) { m ->
+            m.groupValues[1].toIntOrNull()?.takeIf { it in 32..65535 }?.toChar()?.toString() ?: " "
+        }
+
+    private data class FetchedPayload(val finalUrl: String, val contentType: String, val bytes: ByteArray)
+
+    private fun httpFetchFollowingRedirects(startUrl: String, maxBytes: Int): FetchedPayload {
+        var currentUrl = startUrl
+        repeat(6) {
+            val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 12_000
+                readTimeout = 18_000
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
+                setRequestProperty("Accept", "text/html,application/xhtml+xml,application/pdf,image/*,*/*;q=0.8")
+            }
+            try {
+                val code = connection.responseCode
+                if (code in 300..399) {
+                    val loc = connection.getHeaderField("Location")?.takeIf { it.isNotBlank() }
+                        ?: error("Redirect without Location")
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    return@repeat
+                }
+                if (code !in 200..299) error("Resource HTTP $code")
+                val ct = connection.contentType.orEmpty()
+                val bytes = connection.inputStream.use { stream ->
+                    val data = stream.readNBytes(maxBytes + 1)
+                    if (data.size > maxBytes) data.copyOf(maxBytes) else data
+                }
+                return FetchedPayload(currentUrl, ct, bytes)
+            } finally {
+                connection.disconnect()
+            }
+        }
+        error("Too many redirects")
+    }
+
     /** Pre-filled 1-tap search URLs for major genealogy databases (FamilySearch, Find A Grave, Ancestry, Newspapers.com). */
     fun externalSearchLinks(person: GenealogyPerson): List<ExternalSearchLink> {
         val given = enc(person.givenName)

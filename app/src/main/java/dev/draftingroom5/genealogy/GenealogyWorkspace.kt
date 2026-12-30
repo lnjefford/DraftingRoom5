@@ -714,7 +714,14 @@ internal fun GenealogyWorkspaceScreen(
                                 onApprove = { proposal ->
                                     scope.launch {
                                         withContext(Dispatchers.IO) { db.approveProposal(proposal.id) }
-                                        bannerMessage = if (proposal.kind == ProposalKind.DUPLICATE) "Profiles merged." else "Evidence applied to ${proposal.personName}."
+                                        val dupVerdict = runCatching { JSONObject(proposal.proposedChangesJson).optString("verdict") }.getOrDefault("")
+                                        val isDistinctDup = proposal.kind == ProposalKind.DUPLICATE &&
+                                            (dupVerdict.equals("DISTINCT", ignoreCase = true) || proposal.headline.contains("distinct", ignoreCase = true))
+                                        bannerMessage = when {
+                                            isDistinctDup -> "Profiles kept separate & cleaned up with archived sources."
+                                            proposal.kind == ProposalKind.DUPLICATE -> "Profiles merged."
+                                            else -> "Evidence applied to ${proposal.personName}."
+                                        }
                                         reloadKey++
                                     }
                                 },
@@ -1547,6 +1554,38 @@ private fun ProposalCard(
         }
 
         if (proposal.kind == ProposalKind.DUPLICATE && !proposal.secondaryPersonName.isNullOrBlank()) {
+            val dupChanges = remember(proposal.proposedChangesJson) {
+                runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
+            }
+            val dupVerdict = remember(dupChanges, proposal.headline) {
+                dupChanges?.optString("verdict")?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+                    ?: if (proposal.headline.contains("distinct", ignoreCase = true)) "DISTINCT" else ""
+            }
+            val dupCleanupLines = remember(dupChanges, proposal.personName, proposal.secondaryPersonName) {
+                fun summarizeChanges(label: String, obj: JSONObject?): String? {
+                    if (obj == null || obj.length() == 0) return null
+                    val parts = buildList {
+                        obj.optString("givenName").takeIf { it.isNotBlank() }?.let { add("Given: $it") }
+                        obj.optString("surname").takeIf { it.isNotBlank() }?.let { add("Surname: $it") }
+                        obj.optString("birthDate").takeIf { it.isNotBlank() }?.let { add("Birth: $it") }
+                        obj.optString("birthPlace").takeIf { it.isNotBlank() }?.let { add("Birthplace: $it") }
+                        obj.optString("deathDate").takeIf { it.isNotBlank() }?.let { add("Death: $it") }
+                        obj.optString("deathPlace").takeIf { it.isNotBlank() }?.let { add("Death place: $it") }
+                        obj.optString("burialDate").takeIf { it.isNotBlank() }?.let { add("Burial: $it") }
+                        obj.optString("burialPlace").takeIf { it.isNotBlank() }?.let { add("Burial place: $it") }
+                        val evCount = obj.optJSONArray("events")?.length() ?: 0
+                        if (evCount > 0) add("$evCount ${if (evCount == 1) "event" else "events"}")
+                    }
+                    return if (parts.isEmpty()) null else "+ $label: ${parts.joinToString(", ")}"
+                }
+                buildList {
+                    summarizeChanges(proposal.personName.substringBefore(" ("), dupChanges?.optJSONObject("profileAChanges"))?.let(::add)
+                    summarizeChanges(proposal.secondaryPersonName.orEmpty().substringBefore(" ("), dupChanges?.optJSONObject("profileBChanges"))?.let(::add)
+                    if (dupChanges?.optString("sourceArchivePath")?.isNotBlank() == true) {
+                        add("+ Offline copy of verified source archived & linked")
+                    }
+                }
+            }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier
@@ -1564,12 +1603,38 @@ private fun ProposalCard(
                 if (isDuplicateAiVerified && proposal.headline.isNotBlank()) {
                     Text(proposal.headline, color = GenGold, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 }
+                if (dupCleanupLines.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(GenMint.copy(alpha = 0.1f))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        dupCleanupLines.forEach { line ->
+                            Text(line, color = GenIvory, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
             }
         } else {
             val changeLines = remember(proposal.proposedChangesJson, proposal.headline) {
                 val obj = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
                 buildList {
                     add("+ ${proposal.headline}")
+                    obj?.optJSONObject("newRelative")?.let { nr ->
+                        val rel = nr.optString("relationship").lowercase(Locale.US).replaceFirstChar { it.uppercase() }
+                        val name = listOf(nr.optString("givenName"), nr.optString("surname")).filter { it.isNotBlank() }.joinToString(" ")
+                        val anchor = nr.optString("anchorPersonName")
+                        val dates = listOf(
+                            nr.optString("birthDate").takeIf { it.isNotBlank() }?.let { "b. $it" },
+                            nr.optString("deathDate").takeIf { it.isNotBlank() }?.let { "d. $it" },
+                        ).filterNotNull().joinToString(", ")
+                        val anchorPart = if (anchor.isNotBlank()) " of $anchor" else ""
+                        val datePart = if (dates.isNotBlank()) " ($dates)" else ""
+                        add("+ New $rel$anchorPart: $name$datePart")
+                    }
                     obj?.optString("givenName")?.takeIf { it.isNotBlank() }?.let { add("+ Given name: $it") }
                     obj?.optString("surname")?.takeIf { it.isNotBlank() }?.let { add("+ Surname: $it") }
                     obj?.optString("aka")?.takeIf { it.isNotBlank() }?.let { add("+ Also known as: $it") }
@@ -1581,9 +1646,27 @@ private fun ProposalCard(
                     obj?.optString("burialPlace")?.takeIf { it.isNotBlank() }?.let { add("+ Burial place: $it") }
                     obj?.optString("marriageDate")?.takeIf { it.isNotBlank() }?.let { add("+ Marriage: $it") }
                     obj?.optString("marriagePlace")?.takeIf { it.isNotBlank() }?.let { add("+ Marriage place: $it") }
+                    obj?.optJSONArray("events")?.let { arr ->
+                        for (i in 0 until arr.length().coerceAtMost(4)) {
+                            val ev = arr.optJSONObject(i) ?: continue
+                            val evSummary = listOf(
+                                ev.optString("label"),
+                                ev.optString("dateRaw"),
+                                ev.optString("place"),
+                            ).filter { it.isNotBlank() }.joinToString(" · ")
+                            if (evSummary.isNotBlank()) add("+ Event: $evSummary")
+                        }
+                    }
                     obj?.optString("cleanedNote")?.takeIf { it.isNotBlank() }?.let {
                         val preview = it.replace('\n', ' ').take(140)
                         add("+ Cleaned note: $preview${if (it.length > 140) "…" else ""}")
+                    }
+                    if (obj?.optString("sourceArchivePath")?.isNotBlank() == true) {
+                        add("+ Offline copy of source downloaded & archived")
+                    }
+                    val linkedCount = obj?.optJSONArray("linkedPersonIds")?.length() ?: 0
+                    if (linkedCount > 1) {
+                        add("+ Links archived source to $linkedCount family members")
                     }
                     if (proposal.capturedImagePath.isNotBlank()) add("+ Captured evidence image saved")
                 }
@@ -1650,6 +1733,15 @@ private fun ProposalCard(
                     }
                 }
                 ProposalKind.DUPLICATE -> {
+                    val dupObj = remember(proposal.proposedChangesJson) {
+                        runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
+                    }
+                    val verdict = dupObj?.optString("verdict")?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+                        ?: if (proposal.headline.contains("distinct", ignoreCase = true)) "DISTINCT" else ""
+                    val hasCleanup = (dupObj?.optJSONObject("profileAChanges")?.length() ?: 0) > 0 ||
+                        (dupObj?.optJSONObject("profileBChanges")?.length() ?: 0) > 0 ||
+                        dupObj?.optString("sourceArchivePath")?.isNotBlank() == true ||
+                        proposal.sourceUrl.startsWith("http")
                     if (!isDuplicateAiVerified) {
                         Button(
                             enabled = !anyInvestigating,
@@ -1677,6 +1769,19 @@ private fun ProposalCard(
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         ) {
                             Text("Merge", color = GenIvory, style = MaterialTheme.typography.labelMedium)
+                        }
+                    } else if (verdict == "DISTINCT") {
+                        Button(
+                            onClick = onApprove,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GenMint, contentColor = GenBackground),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = if (hasCleanup) "Clean Up & Keep Separate" else "Keep Separate",
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
                     } else {
                         Button(

@@ -200,6 +200,10 @@ internal data class GenealogySourceRecord(
     val author: String = "",
     val publication: String = "",
     val url: String = "",
+    val localArchivePath: String = "",
+    val mimeType: String = "",
+    val excerpt: String = "",
+    val capturedAtMillis: Long = 0L,
 )
 
 internal data class GenealogySpouseGroup(
@@ -216,6 +220,7 @@ internal data class GenealogyPersonDetail(
     val parents: List<GenealogyPerson>,
     val spouseGroups: List<GenealogySpouseGroup>,
     val siblings: List<GenealogyPerson>,
+    val sources: List<GenealogySourceRecord> = emptyList(),
 )
 
 internal data class PedigreeNode(

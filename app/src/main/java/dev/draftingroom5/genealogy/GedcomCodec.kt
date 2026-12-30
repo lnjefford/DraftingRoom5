@@ -550,6 +550,8 @@ internal object GedcomCodec {
         forEachFamily: ((GenealogyFamily, List<GenealogyNote>) -> Unit) -> Unit,
         forEachSource: ((GenealogySourceRecord) -> Unit) -> Unit,
         mediaArchivePathMapper: (GenealogyMedia) -> String = { it.filePath.ifBlank { it.fileName } },
+        personSourceIdsProvider: (String) -> List<String> = { emptyList() },
+        sourceArchivePathMapper: (GenealogySourceRecord) -> String = { "" },
     ) {
         val writer = BufferedWriter(OutputStreamWriter(outputStream, Charsets.UTF_8), 64 * 1024)
         val todayGed = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US)
@@ -594,6 +596,9 @@ internal object GedcomCodec {
             famcIds.forEach { famId -> writer.write("1 FAMC $famId\n") }
             famsIds.forEach { famId -> writer.write("1 FAMS $famId\n") }
             notes.forEach { note -> writeMultilineTag(writer, 1, "NOTE", note.text) }
+            personSourceIdsProvider(person.id).forEach { sid ->
+                writer.write("1 SOUR $sid\n")
+            }
             media.forEach { m ->
                 val path = mediaArchivePathMapper(m)
                 if (path.isNotBlank() || m.title.isNotBlank()) {
@@ -625,6 +630,13 @@ internal object GedcomCodec {
             if (src.author.isNotBlank()) writeMultilineTag(writer, 1, "AUTH", src.author)
             if (src.publication.isNotBlank()) writeMultilineTag(writer, 1, "PUBL", src.publication)
             if (src.url.isNotBlank()) writer.write("1 WWW ${escapeGedcom7(src.url)}\n")
+            if (src.excerpt.isNotBlank()) writeMultilineTag(writer, 1, "NOTE", src.excerpt)
+            val archivePath = sourceArchivePathMapper(src)
+            if (archivePath.isNotBlank()) {
+                writer.write("1 OBJE\n")
+                writer.write("2 FILE ${escapeGedcom7(archivePath)}\n")
+                if (src.title.isNotBlank()) writer.write("2 TITL ${escapeGedcom7(src.title)}\n")
+            }
         }
 
         writer.write("0 TRLR\n")
@@ -632,11 +644,12 @@ internal object GedcomCodec {
     }
 
     /**
-     * Writes a self-contained GEDCOM 7.0 .gdz ZIP archive containing gedcom.ged + any locally captured media files.
+     * Writes a self-contained GEDCOM 7.0 .gdz ZIP archive containing gedcom.ged + any locally captured media and source archives.
      */
     fun writeGdzArchive(
         outputStream: OutputStream,
         capturedMediaFiles: List<File>,
+        capturedSourceFiles: List<File> = emptyList(),
         writeGedcomBody: (OutputStream) -> Unit,
     ) {
         ZipOutputStream(outputStream).use { zos ->
@@ -644,10 +657,19 @@ internal object GedcomCodec {
             writeGedcomBody(zos)
             zos.closeEntry()
 
-            val seen = HashSet<String>()
+            val seenMedia = HashSet<String>()
             capturedMediaFiles.forEach { file ->
-                if (file.isFile && seen.add(file.name)) {
+                if (file.isFile && seenMedia.add(file.name)) {
                     zos.putNextEntry(ZipEntry("media/${file.name}"))
+                    file.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+            }
+
+            val seenSources = HashSet<String>()
+            capturedSourceFiles.forEach { file ->
+                if (file.isFile && seenSources.add(file.name)) {
+                    zos.putNextEntry(ZipEntry("sources/${file.name}"))
                     file.inputStream().use { it.copyTo(zos) }
                     zos.closeEntry()
                 }

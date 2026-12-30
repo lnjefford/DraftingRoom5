@@ -302,4 +302,58 @@ class GenealogyCodecAndGraphTest {
         assertEquals("2026-12-30", story.storyDate)
         assertTrue(story.usedGemini)
     }
+
+    @Test fun extractsHtmlResourceAndMinesMultiPersonSource() {
+        val html = """
+            <html><head>
+            <title>Harold Jefford Obituary - Tell City, IN</title>
+            <meta property="og:image" content="https://obits.example.com/photos/harold_portrait.jpg" />
+            <style>body{color:red}</style>
+            </head><body>
+            <article><p>Harold Jefford, 82, of Tell City, Indiana passed away May 10, 2010.</p>
+            <p>He was survived by his grandson Lee Jefford and sister Clara Jefford.</p></article>
+            </body></html>
+        """.trimIndent()
+        assertEquals("Harold Jefford Obituary - Tell City, IN", GenealogyExternalArchives.extractHtmlTitle(html))
+        val text = GenealogyExternalArchives.extractCleanHtmlText(html)
+        assertTrue(text.contains("Harold Jefford, 82"))
+        assertTrue(!text.contains("color:red"))
+        val imgs = GenealogyExternalArchives.extractCandidateImages(html, "https://obits.example.com/harold")
+        assertEquals(listOf("https://obits.example.com/photos/harold_portrait.jpg"), imgs)
+
+        val archived = GenealogyExternalArchives.ArchivedWebResource(
+            originalUrl = "https://vertexaisearch.cloud.google.com/redirect",
+            finalUrl = "https://obits.example.com/harold",
+            title = "Harold Jefford Obituary - Tell City, IN",
+            mimeType = "text/plain",
+            localFile = java.io.File("/tmp/test_src.txt"),
+            extractedText = text,
+            candidateImageUrls = imgs,
+        )
+        val network = mapOf(
+            "@I1@" to GenealogyDatabase.FamilyNetworkMember(
+                GenealogyPerson("@I1@", "Lee Jefford", "Lee", "Jefford", sex = "M"),
+                "Subject",
+            ),
+            "@I2@" to GenealogyDatabase.FamilyNetworkMember(
+                GenealogyPerson("@I2@", "Harold Jefford", "Harold", "Jefford", sex = "M", birthYear = 1928),
+                "Paternal Grandfather",
+            ),
+        )
+        val geminiJson = """
+            {"candidates":[{"content":{"parts":[{"text":"{\"mentionedExistingIds\":[\"@I1@\",\"@I2@\"],\"existingPersonUpdates\":[{\"personId\":\"@I2@\",\"headline\":\"Confirm death date and portrait from obituary\",\"reasoning\":\"Obituary confirms Harold died 10 May 2010 in Tell City, Indiana.\",\"confidence\":92,\"deathDate\":\"10 MAY 2010\",\"deathPlace\":\"Tell City, Indiana\",\"imageUrl\":\"https://obits.example.com/photos/harold_portrait.jpg\"}],\"newRelatives\":[{\"anchorPersonId\":\"@I2@\",\"relationship\":\"SIBLING\",\"givenName\":\"Clara\",\"surname\":\"Jefford\",\"sex\":\"F\",\"confidence\":86,\"reasoning\":\"Obituary lists sister Clara Jefford as survivor.\"}]}"}]}}]}
+        """.trimIndent()
+        val mined = GenealogyAiResearchEngine.parseSourceMiningResponse(geminiJson, archived, network)
+        assertNotNull(mined)
+        assertEquals(listOf("@I1@", "@I2@"), mined!!.mentionedExistingIds)
+        assertEquals(2, mined.proposals.size)
+        val grandpaUpdate = mined.proposals[0]
+        assertEquals("@I2@", grandpaUpdate.targetPersonId)
+        assertEquals("10 MAY 2010", grandpaUpdate.proposedChanges.optString("deathDate"))
+        assertEquals("/tmp/test_src.txt", grandpaUpdate.proposedChanges.optString("sourceArchivePath"))
+        val newSister = mined.proposals[1]
+        assertEquals("@I2@", newSister.targetPersonId)
+        assertEquals("Add Sibling: Clara Jefford", newSister.headline)
+        assertEquals("Clara", newSister.proposedChanges.optJSONObject("newRelative")?.optString("givenName"))
+    }
 }
