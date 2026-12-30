@@ -355,31 +355,30 @@ internal fun GenealogyWorkspaceScreen(
         }
         val label = resolveFolderLabel(uri)
         externalBackupBusy = true
-        bannerMessage = "Syncing full tree, photos & supporting documents to $label…"
+        bannerMessage = "Setting up archive folder $label…"
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 db.setMeta("backup_folder_uri", uri.toString())
                 db.setMeta("backup_folder_label", label)
                 db.setMeta("last_external_backup_error", "")
-                db.backupToExternalTargetsNow()
+                if (!db.hasData()) {
+                    runCatching {
+                        val imported = db.importFromSafFolderIfPresent(uri)
+                        if (imported != null) {
+                            "Loaded %,d people & %,d families from $label.".format(Locale.US, imported.personCount, imported.familyCount)
+                        } else {
+                            "Linked $label. Import a tree to populate your archive."
+                        }
+                    }
+                } else {
+                    db.backupToExternalTargetsNow()
+                }
             }
             externalBackupBusy = false
             bannerMessage = res.fold(
                 onSuccess = { it },
-                onFailure = { "Linked $label, but initial sync failed: ${it.message ?: "Try again."}" },
+                onFailure = { "Linked $label, but sync failed: ${it.message ?: "Try again."}" },
             )
-            reloadKey++
-        }
-    }
-
-    val photosFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        scope.launch {
-            withContext(Dispatchers.IO) { runCatching { db.setMeta("photos_folder_uri", uri.toString()) } }
-            bannerMessage = "Photos folder linked."
             reloadKey++
         }
     }
@@ -561,7 +560,6 @@ internal fun GenealogyWorkspaceScreen(
                             reloadKey++
                         }
                     },
-                    onLinkPhotos = { photosFolderPicker.launch(null) },
                     externalBackupBusy = externalBackupBusy,
                     onLinkBackupFile = { backupFilePicker.launch("DraftingRoom5-Genealogy-Backup.gdz") },
                     onUnlinkBackupFile = {
@@ -2867,7 +2865,6 @@ private fun GenealogySettingsContent(
     onClearGeminiKey: () -> Unit,
     onToggleAgent: (Boolean) -> Unit,
     onRunAuditNow: () -> Unit,
-    onLinkPhotos: () -> Unit,
     onLinkBackupFile: () -> Unit,
     onUnlinkBackupFile: () -> Unit,
     onLinkBackupFolder: () -> Unit,
@@ -2921,27 +2918,23 @@ private fun GenealogySettingsContent(
         }
 
         HorizontalDivider(color = GenBorder)
-        Text("PHOTOS & PERMANENT BACKUPS", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.5.sp)
+        Text("FAMILY ARCHIVE & BACKUPS", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.5.sp)
         val locale = androidx.compose.ui.platform.LocalLocale.current.platformLocale
-        val hasExternalTarget = stats.backupFileUri != null || stats.backupFolderUri != null
-        val backupStatusNote = buildString {
-            if (stats.personCount > 0) {
-                val srcWord = if (stats.sourceCount == 1) "source" else "sources"
-                append("%,d people · %,d families · %,d $srcWord. ".format(locale, stats.personCount, stats.familyCount, stats.sourceCount))
-            }
-            append(
-                if (automaticBackupsEnabled) "Private Android device backups are ON."
-                else "Automatic backups are OFF in the workspace drawer.",
-            )
-            stats.lastBackupAtMillis?.let { ts ->
-                val formatted = Instant.ofEpochMilli(ts).atZone(ZoneId.systemDefault())
-                    .format(DateTimeFormatter.ofPattern("MMM d, h:mm a", locale))
-                append(" Last local backup: $formatted.")
-            }
-        }
-        Text(backupStatusNote, color = GenMuted, style = MaterialTheme.typography.bodySmall)
+        val hasFolder = stats.backupFolderUri != null
+        val hasFile = stats.backupFileUri != null
+        val hasExternalTarget = hasFolder || hasFile
+        var showManualExport by remember { mutableStateOf(false) }
 
-        // Shared Google Drive / Backup Folder auto-sync card
+        if (stats.personCount > 0) {
+            val srcWord = if (stats.sourceCount == 1) "source" else "sources"
+            Text(
+                text = "%,d people · %,d families · %,d $srcWord".format(locale, stats.personCount, stats.familyCount, stats.sourceCount),
+                color = GenMuted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
+        // Unified Archive Folder card
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2952,65 +2945,56 @@ private fun GenealogySettingsContent(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = if (hasExternalTarget) "SHARED AUTO-BACKUP ACTIVE" else "SHARED GOOGLE DRIVE / FOLDER AUTO-BACKUP",
+                text = if (hasExternalTarget) "ARCHIVE FOLDER · AUTO-SYNC ON" else "ARCHIVE FOLDER",
                 color = if (hasExternalTarget) GenMint else GenGold,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.1.sp,
             )
-            Text(
-                text = if (hasExternalTarget) {
-                    buildString {
-                        append("Automatically updates your complete archive (tree, all photos & supporting documents) after every change and daily.")
+            if (hasFolder) {
+                Text(
+                    text = stats.backupFolderLabel ?: "Linked folder",
+                    color = GenIvory,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = buildString {
+                        append("Maintains DraftingRoom5-Genealogy-Backup.gdz, gedcom.ged, Photos/ (upload linked images here), Media/, and Sources/ automatically.")
                         stats.lastExternalBackupAtMillis?.let { ts ->
                             val formatted = Instant.ofEpochMilli(ts).atZone(ZoneId.systemDefault())
                                 .format(DateTimeFormatter.ofPattern("MMM d, h:mm a", locale))
                             append(" Last synced: $formatted.")
                         }
-                    }
-                } else {
-                    "Android device backups are private to your Google account. Link a Google Drive .gdz file or a shared folder so everything (tree, photos, and supporting documents) stays synced for anyone with access."
-                },
-                color = GenMuted,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            if (stats.backupFileUri != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Drive file: ${stats.backupFileLabel ?: "DraftingRoom5-Genealogy-Backup.gdz"}",
-                        color = GenIvory,
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = onUnlinkBackupFile, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                        Text("Unlink", color = GenCoral, style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-            }
-            if (stats.backupFolderUri != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Shared folder: ${stats.backupFolderLabel ?: "Linked folder"} (.gdz, .ged, Sources & Media)",
-                        color = GenIvory,
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = onUnlinkBackupFolder, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                        Text("Unlink", color = GenCoral, style = MaterialTheme.typography.labelSmall)
-                    }
-                }
+                    },
+                    color = GenMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else if (hasFile) {
+                Text(
+                    text = stats.backupFileLabel ?: "DraftingRoom5-Genealogy-Backup.gdz",
+                    color = GenIvory,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = buildString {
+                        append("Auto-syncs complete .gdz archive (tree, photos & supporting documents) after changes and daily.")
+                        stats.lastExternalBackupAtMillis?.let { ts ->
+                            val formatted = Instant.ofEpochMilli(ts).atZone(ZoneId.systemDefault())
+                                .format(DateTimeFormatter.ofPattern("MMM d, h:mm a", locale))
+                            append(" Last synced: $formatted.")
+                        }
+                    },
+                    color = GenMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else {
+                Text(
+                    text = "Link one shared folder and the app automatically maintains your full backup (.gdz + .ged), a Photos/ folder for uploading linked images, plus Media/ and Sources/ for all supporting documents.",
+                    color = GenMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             stats.lastExternalBackupError?.let { err ->
                 Text(err, color = GenCoral, style = MaterialTheme.typography.labelSmall)
@@ -3028,61 +3012,96 @@ private fun GenealogySettingsContent(
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
                     }
                     Spacer(Modifier.width(8.dp))
-                    Text(if (externalBackupBusy) "Syncing backup…" else "Sync backup now", fontWeight = FontWeight.Bold)
+                    Text(if (externalBackupBusy) "Syncing…" else "Sync now", fontWeight = FontWeight.Bold)
                 }
-            }
-            Button(
-                enabled = !externalBackupBusy,
-                onClick = onLinkBackupFile,
-                modifier = Modifier.fillMaxWidth(),
-                colors = if (hasExternalTarget) {
-                    ButtonDefaults.buttonColors(containerColor = GenSurfaceRaised, contentColor = GenIvory)
-                } else {
-                    ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground)
-                },
-            ) {
-                Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (stats.backupFileUri != null) "Change Google Drive auto-backup file" else "Auto-sync .gdz to Google Drive",
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-            OutlinedButton(
-                enabled = !externalBackupBusy,
-                onClick = onLinkBackupFolder,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (stats.backupFolderUri != null) "Change Shared Backup folder" else "Link Shared Backup folder (.gdz + Sources + Media)",
-                    color = GenIvory,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        enabled = !externalBackupBusy,
+                        onClick = if (hasFolder) onLinkBackupFolder else onLinkBackupFile,
+                    ) {
+                        Text(if (hasFolder) "Change folder" else "Change file", color = GenGold, style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(
+                        enabled = !externalBackupBusy,
+                        onClick = {
+                            if (hasFolder) onUnlinkBackupFolder()
+                            if (hasFile) onUnlinkBackupFile()
+                        },
+                    ) {
+                        Text("Unlink", color = GenCoral, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            } else {
+                Button(
+                    enabled = !externalBackupBusy,
+                    onClick = onLinkBackupFolder,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+                ) {
+                    if (externalBackupBusy) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = GenBackground)
+                    } else {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (externalBackupBusy) "Setting up folder…" else "Link Archive folder", fontWeight = FontWeight.Bold)
+                }
+                TextButton(
+                    enabled = !externalBackupBusy,
+                    onClick = onLinkBackupFile,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "Can't pick a Google Drive folder? Auto-sync a single .gdz file instead",
+                        color = GenMuted,
+                        style = MaterialTheme.typography.labelSmall,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
 
-        OutlinedButton(onClick = onLinkPhotos, modifier = Modifier.fillMaxWidth()) {
-            Icon(Icons.Default.FolderOpen, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(if (stats.photosFolderUri != null) "Change Photos folder (linked)" else "Link Photos folder", color = GenIvory)
-        }
         OutlinedButton(onClick = onImportGedcom, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Default.Download, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Import GEDCOM 5.5.1 / 7.0 (.ged or .gdz)", color = GenIvory)
+            Text("Import tree (.ged or .gdz)", color = GenIvory)
         }
-        OutlinedButton(
-            enabled = !externalBackupBusy,
-            onClick = onExportGdz,
-            modifier = Modifier.fillMaxWidth(),
+
+        TextButton(
+            onClick = { showManualExport = !showManualExport },
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
         ) {
-            Icon(Icons.Default.CloudUpload, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Export one-time Backup (.gdz · Tree, Photos & Sources)", color = GenGold, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = if (showManualExport) "Hide manual export options" else "Manual export (.gdz / .ged)",
+                color = GenMuted,
+                style = MaterialTheme.typography.labelMedium,
+            )
         }
-        OutlinedButton(onClick = onExportGed, modifier = Modifier.fillMaxWidth()) {
-            Text("Export plain GEDCOM 7.0 (.ged)", color = GenMuted)
+        if (showManualExport) {
+            OutlinedButton(
+                enabled = !externalBackupBusy,
+                onClick = onExportGdz,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Default.CloudUpload, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Export one-time archive (.gdz)", color = GenGold)
+            }
+            OutlinedButton(onClick = onExportGed, modifier = Modifier.fillMaxWidth()) {
+                Text("Export plain GEDCOM 7.0 (.ged)", color = GenMuted)
+            }
+        }
+        if (!automaticBackupsEnabled) {
+            Text(
+                text = "Note: Turn on Automatic backups in the workspace drawer for automatic background syncing.",
+                color = GenMuted,
+                style = MaterialTheme.typography.labelSmall,
+            )
         }
         Spacer(Modifier.height(24.dp))
     }

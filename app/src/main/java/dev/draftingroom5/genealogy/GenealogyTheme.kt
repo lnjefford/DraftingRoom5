@@ -128,22 +128,40 @@ internal suspend fun loadGenealogyBitmap(
     if (fileName.isNotBlank() && !photosFolderUri.isNullOrBlank()) {
         return@withContext runCatching {
             val treeUri = Uri.parse(photosFolderUri)
-            val docId = DocumentsContract.getTreeDocumentId(treeUri)
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
             val projection = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
             )
-            var matchedDocId: String? = null
-            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
-                while (c.moveToNext()) {
-                    if (c.getString(1).equals(fileName, ignoreCase = true)) {
-                        matchedDocId = c.getString(0)
-                        break
+
+            fun findInFolder(parentDocId: String): Pair<String?, List<String>> {
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                var matched: String? = null
+                val subFolders = mutableListOf<String>()
+                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0) ?: continue
+                        val name = c.getString(1).orEmpty()
+                        val mime = c.getString(2).orEmpty()
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            if (name.equals("Photos", ignoreCase = true) || name.equals("Media", ignoreCase = true)) {
+                                subFolders.add(id)
+                            }
+                        } else if (name.equals(fileName, ignoreCase = true)) {
+                            matched = id
+                            break
+                        }
                     }
                 }
+                return matched to subFolders
             }
-            val targetId = matchedDocId ?: return@runCatching null
+
+            val (rootMatch, photoSubfolders) = findInFolder(rootDocId)
+            val targetId = rootMatch ?: photoSubfolders.firstNotNullOfOrNull { subId ->
+                findInFolder(subId).first
+            } ?: return@runCatching null
+
             val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, targetId)
             context.contentResolver.openInputStream(fileUri)?.use { stream ->
                 val bytes = stream.readBytes()

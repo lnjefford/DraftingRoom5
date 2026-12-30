@@ -373,7 +373,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             uncheckedDuplicateCount = uncheckedDuplicate,
             researchedCount = researched,
             homePersonId = getMeta("home_person_id"),
-            photosFolderUri = getMeta("photos_folder_uri"),
+            photosFolderUri = getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() } ?: getMeta("photos_folder_uri"),
             backupFolderUri = getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() },
             backupFolderLabel = getMeta("backup_folder_label")?.takeIf { it.isNotBlank() },
             backupFileUri = getMeta("backup_file_uri")?.takeIf { it.isNotBlank() },
@@ -3320,34 +3320,44 @@ internal class GenealogyDatabase private constructor(context: Context) {
     // --- Streaming GEDCOM 7.0 (.ged & .gdz) Export ---
 
     private fun indexExternalPhotosFolder(): Map<String, Uri> {
-        val rawUri = getMeta("photos_folder_uri")?.takeIf { it.isNotBlank() } ?: return emptyMap()
-        return runCatching {
-            val treeUri = Uri.parse(rawUri)
-            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
-            val out = LinkedHashMap<String, Uri>()
-            appContext.contentResolver.query(
-                childrenUri,
-                arrayOf(
+        val out = LinkedHashMap<String, Uri>()
+        fun scanTree(rawUri: String) {
+            runCatching {
+                val treeUri = Uri.parse(rawUri)
+                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val projection = arrayOf(
                     DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                     DocumentsContract.Document.COLUMN_MIME_TYPE,
-                ),
-                null,
-                null,
-                null,
-            )?.use { c ->
-                while (c.moveToNext()) {
-                    val docId = c.getString(0) ?: continue
-                    val name = c.getString(1)?.trim().orEmpty()
-                    val mime = c.getString(2).orEmpty()
-                    if (name.isNotBlank() && mime != DocumentsContract.Document.MIME_TYPE_DIR) {
-                        out[name.lowercase(Locale.ROOT)] = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                )
+                fun scanFolder(parentDocId: String, recursePhotoSubfolders: Boolean) {
+                    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                    val subDirs = mutableListOf<String>()
+                    appContext.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                        while (c.moveToNext()) {
+                            val docId = c.getString(0) ?: continue
+                            val name = c.getString(1)?.trim().orEmpty()
+                            val mime = c.getString(2).orEmpty()
+                            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                if (recursePhotoSubfolders && (name.equals("Photos", ignoreCase = true) || name.equals("Media", ignoreCase = true))) {
+                                    subDirs.add(docId)
+                                }
+                            } else if (name.isNotBlank()) {
+                                val key = name.lowercase(Locale.ROOT)
+                                if (key !in out) {
+                                    out[key] = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                }
+                            }
+                        }
                     }
+                    subDirs.forEach { scanFolder(it, recursePhotoSubfolders = false) }
                 }
+                scanFolder(rootDocId, recursePhotoSubfolders = true)
             }
-            out
-        }.getOrDefault(emptyMap())
+        }
+        getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() }?.let(::scanTree)
+        getMeta("photos_folder_uri")?.takeIf { it.isNotBlank() }?.let(::scanTree)
+        return out
     }
 
     private fun collectReferencedMediaFileNames(): Set<String> {
@@ -3678,10 +3688,13 @@ internal class GenealogyDatabase private constructor(context: Context) {
             exportGedcom7(out, asGdzArchive = false, includeExternalPhotos = false)
         }
 
-        // 3. Incrementally sync downloaded supporting documents into Sources/ for direct Drive browsing
+        // 3. Always maintain Photos/ subfolder so the user can upload/drop linked images right into it
+        ensureSubfolder(rootDocId, rootChildren, "Photos")
+
+        // 4. Always maintain Sources/ subfolder and incrementally sync downloaded supporting documents
+        val sourcesDocId = ensureSubfolder(rootDocId, rootChildren, "Sources")
         val sourceFiles = capturedSourcesDir.listFiles()?.filter { it.isFile }.orEmpty()
         if (sourceFiles.isNotEmpty()) {
-            val sourcesDocId = ensureSubfolder(rootDocId, rootChildren, "Sources")
             val existingSources = listChildren(sourcesDocId)
             sourceFiles.forEach { file ->
                 if (file.name.lowercase(Locale.ROOT) !in existingSources) {
@@ -3697,10 +3710,10 @@ internal class GenealogyDatabase private constructor(context: Context) {
             }
         }
 
-        // 4. Incrementally sync captured/evidence media into Media/ for direct Drive browsing
+        // 5. Always maintain Media/ subfolder and incrementally sync captured/evidence photos
+        val mediaDocId = ensureSubfolder(rootDocId, rootChildren, "Media")
         val mediaFiles = capturedMediaDir.listFiles()?.filter { it.isFile }.orEmpty()
         if (mediaFiles.isNotEmpty()) {
-            val mediaDocId = ensureSubfolder(rootDocId, rootChildren, "Media")
             val existingMedia = listChildren(mediaDocId)
             mediaFiles.forEach { file ->
                 if (file.name.lowercase(Locale.ROOT) !in existingMedia) {
@@ -3714,6 +3727,50 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * When linking an already-populated shared Archive folder on an empty device, automatically
+     * imports DraftingRoom5-Genealogy-Backup.gdz (or any .gdz / .ged inside it) so another person
+     * gets the full tree, photos, and supporting documents in one tap.
+     */
+    fun importFromSafFolderIfPresent(
+        treeUri: Uri,
+        onProgress: (people: Int, families: Int) -> Unit = { _, _ -> },
+    ): GedcomImportSummary? {
+        val resolver = appContext.contentResolver
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
+        val files = mutableListOf<Pair<String, String>>()
+        resolver.query(
+            childrenUri,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+            ),
+            null,
+            null,
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0) ?: continue
+                val name = c.getString(1)?.trim().orEmpty()
+                val mime = c.getString(2).orEmpty()
+                if (name.isNotBlank() && mime != DocumentsContract.Document.MIME_TYPE_DIR) {
+                    files.add(name to id)
+                }
+            }
+        }
+        val chosen = files.firstOrNull { it.first.equals("DraftingRoom5-Genealogy-Backup.gdz", ignoreCase = true) }
+            ?: files.firstOrNull { it.first.endsWith(".gdz", ignoreCase = true) }
+            ?: files.firstOrNull { it.first.equals("gedcom.ged", ignoreCase = true) }
+            ?: files.firstOrNull { it.first.endsWith(".ged", ignoreCase = true) }
+            ?: return null
+        val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, chosen.second)
+        return resolver.openInputStream(fileUri)?.use { stream ->
+            importGedcom(stream, sourceFileName = chosen.first, notifyBackup = false, onProgress = onProgress)
         }
     }
 
