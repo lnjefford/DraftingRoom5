@@ -387,6 +387,17 @@ internal fun GenealogyWorkspaceScreen(
         GenealogyResearchCoordinator.syncWithWorkManager(context)
         withContext(Dispatchers.IO) {
             runCatching {
+                val deletedOrphans = db.repairBrokenCapturedSources()
+                if (deletedOrphans.isNotEmpty()) {
+                    val merged = LinkedHashSet<String>().apply {
+                        db.getMeta("pending_deleted_broken_sources")?.split('\n')
+                            ?.map { it.trim().lowercase() }
+                            ?.filter { it.isNotBlank() }
+                            ?.let(::addAll)
+                        addAll(deletedOrphans)
+                    }
+                    db.setMeta("pending_deleted_broken_sources", merged.joinToString("\n"))
+                }
                 val s = db.stats()
                 if (s.personCount > 0 && s.agentEnabled) {
                     val migrated = db.getMeta("periodic_policy_v2") == "1"

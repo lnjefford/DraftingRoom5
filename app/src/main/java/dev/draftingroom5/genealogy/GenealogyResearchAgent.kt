@@ -364,20 +364,36 @@ internal object GenealogyAiResearchEngine {
         var archivePath = existingObj?.optString("sourceArchivePath").orEmpty()
         var sourceMime = existingObj?.optString("sourceMimeType").orEmpty().ifBlank { "text/plain" }
         var sourceExcerpt = existingObj?.optString("sourceExcerpt").orEmpty().ifBlank { v.reasoning }
+        var captureBlockedReason = existingObj?.optString("sourceCaptureBlockedReason").orEmpty()
         if (v.sourceUrl.startsWith("http") && (archivePath.isBlank() || v.sourceUrl != proposal.sourceUrl)) {
             val archived = withTimeoutOrNull(12_000L) {
                 GenealogyExternalArchives.downloadAndArchiveResource(
                     resourceUrl = v.sourceUrl,
-                    destDir = db.capturedSourcesDir,
-                    fileStem = "dup_${detailA.person.id.trim('@')}_${System.currentTimeMillis()}",
+                    destDir = db.stagedSourcesDir,
+                    fileStem = GenealogyExternalArchives.buildSourceFileStem(
+                        personId = detailA.person.id,
+                        sourceName = sourceTitle,
+                        url = v.sourceUrl,
+                        suffix = "dup",
+                    ),
                 )
             }
             if (archived != null) {
                 resolvedUrl = archived.finalUrl
-                sourceTitle = v.sourceName.ifBlank { archived.title }
-                archivePath = archived.localFile.absolutePath
-                sourceMime = archived.mimeType
-                if (archived.extractedText.isNotBlank()) sourceExcerpt = archived.extractedText.take(900)
+                sourceTitle = if (v.sourceName.isNotBlank() && !GenealogyExternalArchives.isGenericSiteTitle(v.sourceName)) {
+                    v.sourceName
+                } else {
+                    GenealogyExternalArchives.deriveFriendlySourceTitle(archived.title, archived.finalUrl)
+                }
+                if (archived.localFile != null) {
+                    archivePath = archived.localFile.absolutePath
+                    sourceMime = archived.mimeType
+                    captureBlockedReason = ""
+                    if (archived.extractedText.isNotBlank()) sourceExcerpt = archived.extractedText.take(900)
+                } else {
+                    archivePath = ""
+                    captureBlockedReason = archived.captureBlockedReason.orEmpty()
+                }
             }
         }
         val changesJson = JSONObject().apply {
@@ -389,6 +405,7 @@ internal object GenealogyAiResearchEngine {
             if (sourceTitle.isNotBlank()) put("sourceTitle", sourceTitle)
             if (sourceMime.isNotBlank()) put("sourceMimeType", sourceMime)
             if (sourceExcerpt.isNotBlank()) put("sourceExcerpt", sourceExcerpt)
+            if (captureBlockedReason.isNotBlank()) put("sourceCaptureBlockedReason", captureBlockedReason)
         }
         db.updateProposalAnalysis(
             proposalId = proposal.id,
@@ -838,7 +855,7 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts, verified or corrected family connections, events structured, or exact typo/formatting fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"events\": [{\"label\": \"Census\", \"tag\": \"CENS\", \"dateRaw\": \"1920\", \"place\": \"Tell City, Perry County, Indiana\", \"description\": \"Clean event-specific details moved from notes or record.\", \"attribution\": \"optional source cited in note\"}], \"eventUpdates\": [{\"eventId\": 42, \"label\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"Details moved into this existing event.\"}], \"connectionFixes\": [{\"action\": \"UNLINK_PARENT\" | \"UNLINK_SPOUSE\" | \"UNLINK_CHILD\" | \"ADD_FATHER\" | \"ADD_MOTHER\" | \"ADD_SPOUSE\" | \"ADD_CHILD\", \"relatedPersonId\": \"@I123@\", \"relatedPersonName\": \"John Cooksey\", \"givenName\": \"\", \"surname\": \"\", \"sex\": \"M\" | \"F\" | \"U\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"reason\": \"why this connection fix is verified\"}], \"connectionWarnings\": [{\"headline\": \"Recorded father John Cooksey (d. 1809) contradicts 1880 Census\", \"reasoning\": \"2 sentences citing why this link appears incorrect\", \"relatedPersonId\": \"@I123@\", \"relatedPersonName\": \"John Cooksey\", \"relationship\": \"PARENT\" | \"SPOUSE\" | \"CHILD\", \"confidence\": 85}], \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"cleaned remaining text of that note (or empty with remove:true if 100% moved to events)\", \"remove\": false}], \"deletedNoteIds\": [124], \"note\": \"\"}]}.")
+        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts, verified or corrected family connections, events structured, or exact typo/formatting fixed\", \"confidence\": 85, \"sourceName\": \"specific record title e.g. Find A Grave Memorial #123456 or FamilySearch Profile 9V4F-NZZ (never just a bare domain)\", \"sourceUrl\": \"...\", \"sourceExcerpt\": \"optional 1-4 sentences transcribing the key names, dates, places, relationships, and record details read from the cited source\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"events\": [{\"label\": \"Census\", \"tag\": \"CENS\", \"dateRaw\": \"1920\", \"place\": \"Tell City, Perry County, Indiana\", \"description\": \"Clean event-specific details moved from notes or record.\", \"attribution\": \"optional source cited in note\"}], \"eventUpdates\": [{\"eventId\": 42, \"label\": \"\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"Details moved into this existing event.\"}], \"connectionFixes\": [{\"action\": \"UNLINK_PARENT\" | \"UNLINK_SPOUSE\" | \"UNLINK_CHILD\" | \"ADD_FATHER\" | \"ADD_MOTHER\" | \"ADD_SPOUSE\" | \"ADD_CHILD\", \"relatedPersonId\": \"@I123@\", \"relatedPersonName\": \"John Cooksey\", \"givenName\": \"\", \"surname\": \"\", \"sex\": \"M\" | \"F\" | \"U\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"reason\": \"why this connection fix is verified\"}], \"connectionWarnings\": [{\"headline\": \"Recorded father John Cooksey (d. 1809) contradicts 1880 Census\", \"reasoning\": \"2 sentences citing why this link appears incorrect\", \"relatedPersonId\": \"@I123@\", \"relatedPersonName\": \"John Cooksey\", \"relationship\": \"PARENT\" | \"SPOUSE\" | \"CHILD\", \"confidence\": 85}], \"cleanedNote\": \"\", \"cleanedNotes\": [{\"noteId\": 123, \"text\": \"cleaned remaining text of that note (or empty with remove:true if 100% moved to events)\", \"remove\": false}], \"deletedNoteIds\": [124], \"note\": \"\"}]}.")
         sb.appendLine("Only populate fields that are new, structured, or corrected. Prefer structured \"events\" and \"eventUpdates\" over dumping facts into general \"note\". Use GEDCOM dates (e.g. '14 JUN 1918', '1920', 'ABT 1852'). Keep paragraphs clean with single spaces and proper line breaks. Leave \"note\" EMPTY for typo/formatting/date/place/event-organization fixes — only put genuine general biographical context that does not fit any discrete event in \"note\", NEVER edit logs. For internal typo, formatting, or note-to-event cleanup without a new web source, leave \"sourceUrl\" empty and set \"sourceName\" to \"Record Cleanup\".")
         return sb.toString()
     }
@@ -878,7 +895,7 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Unlink wrong father John Cooksey (d. 1809) and add William Cooksey\", \"reasoning\": \"2-3 sentences explaining the supporting evidence and resolution\", \"confidence\": 88, \"sourceName\": \"e.g. Find A Grave\", \"sourceUrl\": \"https://...\", \"imageUrl\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": [{\"label\": \"Burial\", \"tag\": \"BURI\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"eventUpdates\": [], \"connectionFixes\": [{\"action\": \"UNLINK_PARENT\" | \"UNLINK_SPOUSE\" | \"UNLINK_CHILD\" | \"ADD_FATHER\" | \"ADD_MOTHER\" | \"ADD_SPOUSE\" | \"ADD_CHILD\", \"relatedPersonId\": \"@I123@\", \"relatedPersonName\": \"\", \"givenName\": \"\", \"surname\": \"\", \"sex\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"reason\": \"\"}], \"cleanedNotes\": [], \"deletedNoteIds\": [], \"resolutions\": [{\"label\": \"Remove birth date\", \"detail\": \"Keep confirmed death and clear unsupported birth date.\", \"birthDate\": \"\", \"clearBirthDate\": true, \"deathDate\": \"\", \"clearDeathDate\": false, \"unlinkParentId\": \"\", \"unlinkParentName\": \"\"}], \"note\": \"\"}]}.")
+        sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Unlink wrong father John Cooksey (d. 1809) and add William Cooksey\", \"reasoning\": \"2-3 sentences explaining the supporting evidence and resolution\", \"confidence\": 88, \"sourceName\": \"specific record title e.g. Find A Grave Memorial #123456\", \"sourceUrl\": \"https://...\", \"sourceExcerpt\": \"optional 1-4 sentences transcribing the key facts from the cited source\", \"imageUrl\": \"\", \"birthDate\": \"\", \"clearBirthDate\": false, \"birthPlace\": \"\", \"deathDate\": \"\", \"clearDeathDate\": false, \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"events\": [{\"label\": \"Burial\", \"tag\": \"BURI\", \"dateRaw\": \"\", \"place\": \"\", \"description\": \"\"}], \"eventUpdates\": [], \"connectionFixes\": [{\"action\": \"UNLINK_PARENT\" | \"UNLINK_SPOUSE\" | \"UNLINK_CHILD\" | \"ADD_FATHER\" | \"ADD_MOTHER\" | \"ADD_SPOUSE\" | \"ADD_CHILD\", \"relatedPersonId\": \"@I123@\", \"relatedPersonName\": \"\", \"givenName\": \"\", \"surname\": \"\", \"sex\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"reason\": \"\"}], \"cleanedNotes\": [], \"deletedNoteIds\": [], \"resolutions\": [{\"label\": \"Remove birth date\", \"detail\": \"Keep confirmed death and clear unsupported birth date.\", \"birthDate\": \"\", \"clearBirthDate\": true, \"deathDate\": \"\", \"clearDeathDate\": false, \"unlinkParentId\": \"\", \"unlinkParentName\": \"\"}], \"note\": \"\"}]}.")
         sb.appendLine("Leave \"note\" empty unless adding genuine general biographical context that does not fit an event. If you could NOT confirm a single definitive fix and the user gave no specific resolution instruction, return a single entry with confidence 40, empty direct change fields, a clear reasoning summary of what was confirmed vs. unverified, and 2-3 pragmatic choices in \"resolutions\".")
         return sb.toString()
     }
@@ -1462,8 +1479,13 @@ internal object GenealogyAiResearchEngine {
             val archived = withTimeoutOrNull(12_000L) {
                 GenealogyExternalArchives.downloadAndArchiveResource(
                     resourceUrl = rawUrl,
-                    destDir = db.capturedSourcesDir,
-                    fileStem = "${centerPerson.id.trim('@')}_${System.currentTimeMillis()}_$idx",
+                    destDir = db.stagedSourcesDir,
+                    fileStem = GenealogyExternalArchives.buildSourceFileStem(
+                        personId = centerPerson.id,
+                        sourceName = proposals.firstOrNull { it.sourceUrl == rawUrl }?.sourceName.orEmpty(),
+                        url = rawUrl,
+                        suffix = "${System.currentTimeMillis() % 100000}_$idx",
+                    ),
                 )
             }
             if (archived != null && seenFinalUrls.add(archived.finalUrl)) {
@@ -1474,18 +1496,27 @@ internal object GenealogyAiResearchEngine {
         val updatedPrimary = proposals.map { p ->
             val archived = archivedByOriginalUrl[p.sourceUrl]
             if (archived != null) {
+                val chosenTitle = if (p.sourceName.isNotBlank() && !GenealogyExternalArchives.isGenericSiteTitle(p.sourceName)) {
+                    p.sourceName
+                } else {
+                    GenealogyExternalArchives.deriveFriendlySourceTitle(archived.title, archived.finalUrl)
+                }
                 val mergedChanges = JSONObject(p.proposedChanges.toString()).apply {
                     put("resolvedSourceUrl", archived.finalUrl)
-                    put("sourceArchivePath", archived.localFile.absolutePath)
-                    put("sourceTitle", archived.title)
+                    put("sourceTitle", chosenTitle)
                     put("sourceMimeType", archived.mimeType)
-                    if (archived.extractedText.isNotBlank()) {
-                        put("sourceExcerpt", archived.extractedText.take(900))
+                    if (archived.localFile != null) {
+                        put("sourceArchivePath", archived.localFile.absolutePath)
+                        if (archived.extractedText.isNotBlank()) {
+                            put("sourceExcerpt", archived.extractedText.take(900))
+                        }
+                    } else if (!archived.captureBlockedReason.isNullOrBlank()) {
+                        put("sourceCaptureBlockedReason", archived.captureBlockedReason)
                     }
                 }
                 p.copy(
                     sourceUrl = archived.finalUrl,
-                    sourceName = p.sourceName.ifBlank { archived.title },
+                    sourceName = chosenTitle,
                     proposedChanges = mergedChanges,
                 )
             } else p
@@ -1498,7 +1529,7 @@ internal object GenealogyAiResearchEngine {
         val networkById = familyNetwork.associateBy { it.person.id }
 
         val mineable = archivedByOriginalUrl.values
-            .filter { it.extractedText.length >= 160 }
+            .filter { it.localFile != null && it.captureBlockedReason == null && it.extractedText.length >= 160 }
             .take(2)
 
         withTimeoutOrNull(45_000L) {
@@ -1677,10 +1708,13 @@ internal object GenealogyAiResearchEngine {
 
         fun attachArchiveMeta(changes: JSONObject) {
             changes.put("resolvedSourceUrl", archived.finalUrl)
-            changes.put("sourceArchivePath", archived.localFile.absolutePath)
+            archived.localFile?.let { changes.put("sourceArchivePath", it.absolutePath) }
             changes.put("sourceTitle", archived.title)
             changes.put("sourceMimeType", archived.mimeType)
             if (archived.extractedText.isNotBlank()) changes.put("sourceExcerpt", archived.extractedText.take(900))
+            if (!archived.captureBlockedReason.isNullOrBlank()) {
+                changes.put("sourceCaptureBlockedReason", archived.captureBlockedReason)
+            }
             if (mentionedIds.isNotEmpty()) changes.put("linkedPersonIds", mentionedJson)
         }
 
@@ -1815,7 +1849,7 @@ internal object GenealogyAiResearchEngine {
                     "givenName", "surname", "aka",
                     "birthDate", "birthPlace", "deathDate", "deathPlace",
                     "burialDate", "burialPlace", "marriageDate", "marriagePlace",
-                    "mediaTitle", "note",
+                    "mediaTitle", "note", "sourceExcerpt",
                 ).forEach { key -> obj.optString(key).takeIf { it.isNotBlank() }?.let { put(key, it) } }
 
                 if (obj.optBoolean("clearBirthDate", false) && !has("birthDate")) {

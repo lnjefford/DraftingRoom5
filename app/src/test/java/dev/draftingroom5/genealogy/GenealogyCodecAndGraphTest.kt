@@ -819,4 +819,103 @@ class GenealogyCodecAndGraphTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun sourceCaptureRejectsUnsupportedBrowserAndLoginWallsAndExtractsJsonLd() {
+        val brokenFamilySearch = """
+            TITLE: FamilySearch.org
+            URL: https://www.familysearch.org/en/tree/person/details/9V4F-NZZ
+            REDIRECT_URL: https://www.familysearch.org/tree/person/details/9V4F-NZZ
+            CAPTURED_AT: 2026-12-30T19:11:00.226110Z
+            ----------------------------------------
+
+            FamilySearch.org
+            Your web browser is not fully supported. Please update to the latest version to enjoy all that FamilySearch has to offer.
+        """.trimIndent()
+
+        assertNotNull(
+            GenealogyExternalArchives.isUnusableWebCapture(
+                title = "FamilySearch.org",
+                extractedText = "FamilySearch.org\nYour web browser is not fully supported. Please update to the latest version to enjoy all that FamilySearch has to offer.",
+                finalUrl = "https://www.familysearch.org/en/tree/person/details/9V4F-NZZ",
+            ),
+        )
+        assertNotNull(GenealogyExternalArchives.inspectArchivedTextFileForBrokenCapture(brokenFamilySearch))
+        assertNotNull(
+            GenealogyExternalArchives.isUnusableWebCapture(
+                title = "Just a moment...",
+                extractedText = "Checking your browser before accessing findagrave.com. Enable JavaScript and cookies to continue.",
+                finalUrl = "https://www.findagrave.com/memorial/12345",
+            ),
+        )
+        assertNotNull(
+            GenealogyExternalArchives.isUnusableWebCapture(
+                title = "Sign In",
+                extractedText = "Sign in to FamilySearch to view tree details.",
+                finalUrl = "https://ident.familysearch.org/auth/login",
+            ),
+        )
+
+        val friendlyFsTitle = GenealogyExternalArchives.deriveFriendlySourceTitle(
+            rawTitle = "FamilySearch.org",
+            url = "https://www.familysearch.org/en/tree/person/details/9V4F-NZZ",
+        )
+        assertEquals("FamilySearch Profile 9V4F-NZZ", friendlyFsTitle)
+        assertEquals(
+            "Find A Grave Memorial #987654 (Nellie Barnard)",
+            GenealogyExternalArchives.deriveFriendlySourceTitle(
+                rawTitle = "Find a Grave",
+                url = "https://www.findagrave.com/memorial/987654/nellie-barnard",
+            ),
+        )
+        assertEquals(
+            "I1909_FamilySearch_9V4F-NZZ",
+            GenealogyExternalArchives.buildSourceFileStem(
+                personId = "@I1909@",
+                sourceName = "FamilySearch.org",
+                url = "https://www.familysearch.org/en/tree/person/details/9V4F-NZZ",
+            ),
+        )
+
+        val htmlWithJsonLd = """
+            <html>
+              <head>
+                <title>Nellie Barnard (1896) - Find a Grave</title>
+                <meta property="og:description" content="Nellie Barnard died 3 Feb 1896 and was buried at Eden Cemetery, Perry County, Indiana." />
+                <script type="application/ld+json">
+                  {
+                    "@type": "Person",
+                    "name": "Nellie Barnard",
+                    "deathDate": "1896-02-03",
+                    "deathPlace": {"name": "Perry County, Indiana"},
+                    "image": "https://images.findagrave.com/photos/nellie.jpg"
+                  }
+                </script>
+              </head>
+              <body><p>Please enable JavaScript to view full comments.</p></body>
+            </html>
+        """.trimIndent()
+        val structured = GenealogyExternalArchives.extractStructuredHtmlMetadata(
+            html = htmlWithJsonLd,
+            baseUrl = "https://www.findagrave.com/memorial/987654/nellie-barnard",
+        )
+        assertTrue(structured.summaryLines.any { it.contains("Nellie Barnard") })
+        assertTrue(structured.summaryLines.any { it.contains("1896-02-03") })
+        assertTrue(structured.summaryLines.any { it.contains("Eden Cemetery") })
+        assertEquals(listOf("https://images.findagrave.com/photos/nellie.jpg"), structured.imageUrls)
+
+        val verifiedFallback = """
+            TITLE: FamilySearch Profile 9V4F-NZZ
+            URL: https://www.familysearch.org/en/tree/person/details/9V4F-NZZ
+            CAPTURE_STATUS: Verified reference (Site requires a newer interactive browser session — open URL in browser for full page)
+            CAPTURED_AT: 2026-12-30T23:40:00Z
+            ----------------------------------------
+
+            Linked People: John Jefford (@I1909@)
+
+            Citation Notes:
+            - Confirmed 1920 US Census household in Perry County, Indiana.
+        """.trimIndent()
+        assertNull(GenealogyExternalArchives.inspectArchivedTextFileForBrokenCapture(verifiedFallback))
+    }
 }

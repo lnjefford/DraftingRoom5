@@ -238,15 +238,18 @@ internal object GenealogyExternalArchives {
         val finalUrl: String,
         val title: String,
         val mimeType: String,
-        val localFile: File,
+        val localFile: File?,
         val extractedText: String,
         val candidateImageUrls: List<String>,
+        val captureBlockedReason: String? = null,
     )
 
     /**
-     * Downloads a web source (HTML obituary/memorial/article, PDF, or image), follows redirects to
-     * capture the canonical URL, saves a permanent offline copy inside destDir, extracts clean text
-     * for AI family mining, and harvests candidate portrait/headstone image URLs.
+     * Downloads a web source (structured public archive API, HTML obituary/memorial/article with
+     * JSON-LD & meta extraction, PDF, or image), follows redirects to capture the canonical URL,
+     * rejects login-walls/browser-unsupported shells/bot blocks instead of saving broken files,
+     * saves a permanent offline copy inside destDir, extracts clean text for AI family mining,
+     * and harvests candidate portrait/headstone image URLs.
      */
     suspend fun downloadAndArchiveResource(
         resourceUrl: String,
@@ -256,12 +259,42 @@ internal object GenealogyExternalArchives {
         val parsed = runCatching { URL(resourceUrl) }.getOrNull() ?: return@withContext null
         if (parsed.protocol != "https" && parsed.protocol != "http") return@withContext null
 
+        val capturedAtIso = java.time.Instant.now().toString()
+        val safeStem = fileStem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(56).ifBlank { "source_${System.currentTimeMillis()}" }
+
+        // 1. Try clean public structured API first if resourceUrl is already a direct WikiTree/Wikipedia/LOC URL
+        tryFetchStructuredPublicApi(resourceUrl, resourceUrl, destDir, safeStem, capturedAtIso)?.let { return@withContext it }
+
         val fetched = runCatching { httpFetchFollowingRedirects(resourceUrl, maxBytes = 3 * 1024 * 1024) }.getOrNull()
             ?: return@withContext null
+
+        // 2. If a grounding redirect resolved to WikiTree/Wikipedia/LOC, use their structured API
+        if (fetched.finalUrl != resourceUrl) {
+            tryFetchStructuredPublicApi(resourceUrl, fetched.finalUrl, destDir, safeStem, capturedAtIso)?.let { return@withContext it }
+        }
+
+        if (fetched.httpStatus !in 200..299) {
+            val friendlyTitle = deriveFriendlySourceTitle("", fetched.finalUrl)
+            val reason = when (fetched.httpStatus) {
+                401, 403 -> "Site requires sign-in or blocked direct download (HTTP ${fetched.httpStatus})"
+                404, 410 -> "Page not found (HTTP ${fetched.httpStatus})"
+                429 -> "Rate limited by site (HTTP 429)"
+                else -> "Site returned HTTP ${fetched.httpStatus}"
+            }
+            return@withContext ArchivedWebResource(
+                originalUrl = resourceUrl,
+                finalUrl = fetched.finalUrl,
+                title = friendlyTitle,
+                mimeType = "text/plain",
+                localFile = null,
+                extractedText = "",
+                candidateImageUrls = emptyList(),
+                captureBlockedReason = reason,
+            )
+        }
+
         val mime = fetched.contentType.substringBefore(';').trim().lowercase(Locale.ROOT)
         destDir.mkdirs()
-        val safeStem = fileStem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(48)
-        val capturedAtIso = java.time.Instant.now().toString()
 
         when {
             mime.startsWith("image/") -> {
@@ -300,20 +333,35 @@ internal object GenealogyExternalArchives {
             }
             else -> {
                 val html = fetched.bytes.toString(Charsets.UTF_8)
-                val title = extractHtmlTitle(html).ifBlank {
-                    runCatching { URL(fetched.finalUrl).host }.getOrDefault("Archived Web Record")
+                val rawTitle = extractHtmlTitle(html)
+                val title = deriveFriendlySourceTitle(rawTitle, fetched.finalUrl)
+                val structured = extractStructuredHtmlMetadata(html, fetched.finalUrl)
+                val bodyText = extractCleanHtmlText(html)
+                val combinedText = combineStructuredAndBodyText(structured, bodyText)
+                val blockedReason = isUnusableWebCapture(rawTitle, combinedText, fetched.finalUrl)
+                if (blockedReason != null) {
+                    return@withContext ArchivedWebResource(
+                        originalUrl = resourceUrl,
+                        finalUrl = fetched.finalUrl,
+                        title = title,
+                        mimeType = "text/plain",
+                        localFile = null,
+                        extractedText = "",
+                        candidateImageUrls = emptyList(),
+                        captureBlockedReason = blockedReason,
+                    )
                 }
-                val cleanText = extractCleanHtmlText(html)
-                if (cleanText.length < 40) return@withContext null
-                val images = extractCandidateImages(html, fetched.finalUrl)
+                val images = (structured.imageUrls + extractCandidateImages(html, fetched.finalUrl)).distinct().take(4)
                 val snapshot = buildString {
                     appendLine("TITLE: $title")
                     appendLine("URL: ${fetched.finalUrl}")
-                    if (fetched.finalUrl != resourceUrl) appendLine("REDIRECT_URL: $resourceUrl")
+                    if (fetched.finalUrl != resourceUrl && !resourceUrl.contains("vertexaisearch.cloud.google.com", ignoreCase = true)) {
+                        appendLine("REDIRECT_URL: $resourceUrl")
+                    }
                     appendLine("CAPTURED_AT: $capturedAtIso")
                     appendLine("----------------------------------------")
                     appendLine()
-                    append(cleanText.take(40_000))
+                    append(combinedText.take(40_000))
                 }
                 val out = File(destDir, "$safeStem.txt")
                 out.writeText(snapshot, Charsets.UTF_8)
@@ -323,27 +371,161 @@ internal object GenealogyExternalArchives {
                     title = title,
                     mimeType = "text/plain",
                     localFile = out,
-                    extractedText = cleanText.take(18_000),
+                    extractedText = combinedText.take(18_000),
                     candidateImageUrls = images,
                 )
             }
         }
     }
 
-    /** Writes a permanent offline text record when a remote site blocks direct download (e.g. 403/paywall). */
+    private fun tryFetchStructuredPublicApi(
+        originalUrl: String,
+        canonicalUrl: String,
+        destDir: File,
+        safeStem: String,
+        capturedAtIso: String,
+    ): ArchivedWebResource? {
+        val parsed = runCatching { URL(canonicalUrl) }.getOrNull() ?: return null
+        val host = parsed.host.lowercase(Locale.ROOT)
+        val path = parsed.path.orEmpty()
+
+        // WikiTree structured profile API
+        if (host.endsWith("wikitree.com") && path.startsWith("/wiki/", ignoreCase = true)) {
+            val wikiId = path.removePrefix("/wiki/").substringBefore('/').substringBefore('#').trim()
+            if (wikiId.isNotBlank() && !wikiId.contains(':')) {
+                val apiUrl = "https://api.wikitree.com/api.php?action=getPerson&format=json&resolveRedirect=1" +
+                    "&key=${enc(wikiId)}&fields=Id,Name,RealName,FirstName,MiddleName,LastNameAtBirth,LastNameCurrent,BirthDate,DeathDate,BirthLocation,DeathLocation,Gender,PhotoData,Bio"
+                val jsonText = runCatching { httpGetText(apiUrl, 512_000) }.getOrNull() ?: return null
+                val parsedPerson = parseWikiTreePersonApi(jsonText, wikiId) ?: return null
+                destDir.mkdirs()
+                val out = File(destDir, "$safeStem.txt")
+                val snapshot = buildString {
+                    appendLine("TITLE: ${parsedPerson.title}")
+                    appendLine("URL: $canonicalUrl")
+                    appendLine("CAPTURED_AT: $capturedAtIso")
+                    appendLine("----------------------------------------")
+                    appendLine()
+                    append(parsedPerson.body.take(40_000))
+                }
+                out.writeText(snapshot, Charsets.UTF_8)
+                return ArchivedWebResource(
+                    originalUrl = originalUrl,
+                    finalUrl = canonicalUrl,
+                    title = parsedPerson.title,
+                    mimeType = "text/plain",
+                    localFile = out,
+                    extractedText = parsedPerson.body.take(18_000),
+                    candidateImageUrls = parsedPerson.imageUrls,
+                )
+            }
+        }
+
+        // Wikipedia plain-text extract API
+        if (host.endsWith(".wikipedia.org") && path.startsWith("/wiki/", ignoreCase = true)) {
+            val pageTitle = path.removePrefix("/wiki/").substringBefore('#').trim()
+            if (pageTitle.isNotBlank() && !pageTitle.contains(':')) {
+                val apiUrl = "https://$host/w/api.php?action=query&prop=extracts|pageimages&explaintext=1&exchars=16000&piprop=original&redirects=1&format=json&titles=$pageTitle"
+                val jsonText = runCatching { httpGetText(apiUrl, 512_000) }.getOrNull() ?: return null
+                val parsedWiki = parseWikipediaExtractApi(jsonText) ?: return null
+                destDir.mkdirs()
+                val out = File(destDir, "$safeStem.txt")
+                val snapshot = buildString {
+                    appendLine("TITLE: ${parsedWiki.title}")
+                    appendLine("URL: $canonicalUrl")
+                    appendLine("CAPTURED_AT: $capturedAtIso")
+                    appendLine("----------------------------------------")
+                    appendLine()
+                    append(parsedWiki.body.take(40_000))
+                }
+                out.writeText(snapshot, Charsets.UTF_8)
+                return ArchivedWebResource(
+                    originalUrl = originalUrl,
+                    finalUrl = canonicalUrl,
+                    title = parsedWiki.title,
+                    mimeType = "text/plain",
+                    localFile = out,
+                    extractedText = parsedWiki.body.take(18_000),
+                    candidateImageUrls = parsedWiki.imageUrls,
+                )
+            }
+        }
+
+        return null
+    }
+
+    private data class StructuredApiRecord(val title: String, val body: String, val imageUrls: List<String>)
+
+    private fun parseWikiTreePersonApi(jsonText: String, fallbackId: String): StructuredApiRecord? {
+        val arr = runCatching { JSONArray(jsonText) }.getOrNull() ?: return null
+        val person = arr.optJSONObject(0)?.optJSONObject("person") ?: return null
+        val realName = person.optString("RealName").ifBlank {
+            listOf(person.optString("FirstName"), person.optString("MiddleName"), person.optString("LastNameAtBirth"))
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+        }.ifBlank { fallbackId }
+        val wikiName = person.optString("Name").ifBlank { fallbackId }
+        val birthDate = person.optString("BirthDate").takeIf { it.isNotBlank() && it != "0000-00-00" }
+        val birthLoc = person.optString("BirthLocation").takeIf { it.isNotBlank() }
+        val deathDate = person.optString("DeathDate").takeIf { it.isNotBlank() && it != "0000-00-00" }
+        val deathLoc = person.optString("DeathLocation").takeIf { it.isNotBlank() }
+        val bio = person.optString("Bio").trim()
+        val photoPath = person.optJSONObject("PhotoData")?.optString("url")?.takeIf { it.isNotBlank() }
+        val imageUrl = photoPath?.let { if (it.startsWith("http")) it else "https://www.wikitree.com$it" }
+        val body = buildString {
+            appendLine("WikiTree Profile: $realName ($wikiName)")
+            birthDate?.let { appendLine("Birth Date: $it") }
+            birthLoc?.let { appendLine("Birth Place: $it") }
+            deathDate?.let { appendLine("Death Date: $it") }
+            deathLoc?.let { appendLine("Death Place: $it") }
+            if (bio.isNotBlank()) {
+                appendLine()
+                append(bio)
+            }
+        }.trim()
+        if (body.length < 40) return null
+        return StructuredApiRecord(
+            title = "WikiTree: $realName ($wikiName)",
+            body = body,
+            imageUrls = listOfNotNull(imageUrl),
+        )
+    }
+
+    private fun parseWikipediaExtractApi(jsonText: String): StructuredApiRecord? {
+        val pages = runCatching { JSONObject(jsonText).optJSONObject("query")?.optJSONObject("pages") }.getOrNull() ?: return null
+        val keys = pages.keys()
+        while (keys.hasNext()) {
+            val page = pages.optJSONObject(keys.next()) ?: continue
+            val extract = page.optString("extract").trim()
+            if (extract.length >= 80) {
+                val title = page.optString("title").trim().ifBlank { "Wikipedia Article" }
+                val img = page.optJSONObject("original")?.optString("source")?.takeIf { it.startsWith("https://") }
+                return StructuredApiRecord(
+                    title = "$title — Wikipedia",
+                    body = extract,
+                    imageUrls = listOfNotNull(img),
+                )
+            }
+        }
+        return null
+    }
+
+    /** Writes a permanent offline text record when a remote site blocks direct download (e.g. login wall/paywall/JS shell). */
     fun writeFallbackSourceArchive(
         title: String,
         originalUrl: String,
         summaryText: String,
         destDir: File,
         fileStem: String,
+        captureStatus: String? = null,
     ): File {
         destDir.mkdirs()
-        val safeStem = fileStem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(48)
+        val safeStem = fileStem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(56).ifBlank { "source_${System.currentTimeMillis()}" }
         val out = File(destDir, "$safeStem.txt")
+        val resolvedTitle = deriveFriendlySourceTitle(title, originalUrl)
         val content = buildString {
-            appendLine("TITLE: ${title.ifBlank { "Verified Source" }}")
+            appendLine("TITLE: $resolvedTitle")
             if (originalUrl.isNotBlank()) appendLine("URL: $originalUrl")
+            if (!captureStatus.isNullOrBlank()) appendLine("CAPTURE_STATUS: $captureStatus")
             appendLine("CAPTURED_AT: ${java.time.Instant.now()}")
             appendLine("----------------------------------------")
             appendLine()
@@ -353,21 +535,405 @@ internal object GenealogyExternalArchives {
         return out
     }
 
+    /** Builds a readable, stable filename stem like I1909_FamilySearch_9V4F-NZZ instead of an opaque timestamp. */
+    internal fun buildSourceFileStem(
+        personId: String,
+        sourceName: String,
+        url: String,
+        suffix: String = "",
+    ): String {
+        val pid = personId.trim('@').replace(Regex("[^A-Za-z0-9_-]"), "").take(12)
+        val parsed = runCatching { URL(url) }.getOrNull()
+        val hostTag = when {
+            parsed == null -> sourceName
+            parsed.host.contains("familysearch", ignoreCase = true) -> {
+                val id = extractFamilySearchId(parsed.path)
+                if (id != null) "FamilySearch_$id" else "FamilySearch"
+            }
+            parsed.host.contains("findagrave", ignoreCase = true) -> {
+                val memId = Regex("""/memorial/(\d+)""").find(parsed.path)?.groupValues?.get(1)
+                if (memId != null) "FindAGrave_$memId" else "FindAGrave"
+            }
+            parsed.host.contains("wikitree", ignoreCase = true) -> {
+                val wikiId = parsed.path.removePrefix("/wiki/").substringBefore('/').trim()
+                if (wikiId.isNotBlank()) "WikiTree_$wikiId" else "WikiTree"
+            }
+            parsed.host.contains("ancestry", ignoreCase = true) -> "Ancestry"
+            parsed.host.contains("newspapers", ignoreCase = true) -> "Newspapers"
+            parsed.host.contains("wikipedia", ignoreCase = true) -> "Wikipedia"
+            else -> parsed.host.removePrefix("www.").substringBefore('.')
+        }
+        val cleanTag = hostTag.replace(Regex("[^A-Za-z0-9_-]+"), "_").trim('_').take(28)
+        val cleanSuffix = suffix.replace(Regex("[^A-Za-z0-9_-]+"), "_").trim('_').take(12)
+        return listOf(pid, cleanTag, cleanSuffix).filter { it.isNotBlank() }.joinToString("_").take(56)
+            .ifBlank { "source_${System.currentTimeMillis()}" }
+    }
+
+    private fun extractFamilySearchId(path: String): String? {
+        Regex("""/person/(?:details|memories|sources)/([A-Z0-9]{4}-[A-Z0-9]{2,4})""", RegexOption.IGNORE_CASE)
+            .find(path)?.groupValues?.get(1)?.let { return it.uppercase(Locale.ROOT) }
+        Regex("""/ark:/61903/\d+:\d+:([A-Z0-9-]+)""", RegexOption.IGNORE_CASE)
+            .find(path)?.groupValues?.get(1)?.let { return it.uppercase(Locale.ROOT) }
+        return null
+    }
+
+    internal fun isGenericSiteTitle(title: String): Boolean {
+        val clean = title.trim().lowercase(Locale.ROOT)
+            .removePrefix("www.")
+            .removeSuffix(".org")
+            .removeSuffix(".com")
+            .removeSuffix(".net")
+            .trim()
+        if (clean.isBlank()) return true
+        return clean in setOf(
+            "familysearch",
+            "ancestry",
+            "find a grave",
+            "findagrave",
+            "newspapers",
+            "myheritage",
+            "geni",
+            "wikitree",
+            "wikipedia",
+            "legacy",
+            "archived web record",
+            "verified source",
+            "web record",
+            "sign in",
+            "log in",
+            "access denied",
+            "just a moment...",
+            "just a moment",
+            "attention required!",
+            "error",
+            "403 forbidden",
+            "404 not found",
+            "page not found",
+        )
+    }
+
+    internal fun deriveFriendlySourceTitle(rawTitle: String, url: String): String {
+        val trimmed = rawTitle.trim()
+        if (trimmed.isNotBlank() && !isGenericSiteTitle(trimmed)) return trimmed.take(160)
+        val parsed = runCatching { URL(url) }.getOrNull()
+        if (parsed != null) {
+            val host = parsed.host.lowercase(Locale.ROOT)
+            val path = parsed.path.orEmpty()
+            when {
+                host.contains("familysearch") -> {
+                    val fsId = extractFamilySearchId(path)
+                    if (fsId != null) {
+                        return if (path.contains("/tree/person/", ignoreCase = true)) {
+                            "FamilySearch Profile $fsId"
+                        } else {
+                            "FamilySearch Record $fsId"
+                        }
+                    }
+                    return "FamilySearch Record"
+                }
+                host.contains("findagrave") -> {
+                    val match = Regex("""/memorial/(\d+)(?:/([^/?#]+))?""", RegexOption.IGNORE_CASE).find(path)
+                    if (match != null) {
+                        val id = match.groupValues[1]
+                        val slug = match.groupValues[2].replace('-', ' ').trim()
+                            .split(' ').filter { it.isNotBlank() }
+                            .joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+                        return if (slug.isNotBlank()) "Find A Grave Memorial #$id ($slug)" else "Find A Grave Memorial #$id"
+                    }
+                    return "Find A Grave Memorial"
+                }
+                host.contains("wikitree") -> {
+                    val wikiId = path.removePrefix("/wiki/").substringBefore('/').trim()
+                    if (wikiId.isNotBlank()) return "WikiTree Profile $wikiId"
+                }
+                host.contains("ancestry") -> return "Ancestry Historical Record"
+                host.contains("newspapers") -> return "Newspapers.com Historical Clipping"
+                host.contains("myheritage") -> return "MyHeritage Record"
+                host.contains("geni.com") -> return "Geni Family Profile"
+            }
+            val cleanHost = parsed.host.removePrefix("www.")
+            if (cleanHost.isNotBlank()) return cleanHost
+        }
+        return trimmed.ifBlank { "Verified Source" }
+    }
+
+    internal data class StructuredHtmlMetadata(
+        val summaryLines: List<String>,
+        val imageUrls: List<String>,
+    )
+
+    internal fun extractStructuredHtmlMetadata(html: String, baseUrl: String): StructuredHtmlMetadata {
+        val lines = LinkedHashSet<String>()
+        val images = LinkedHashSet<String>()
+        val base = runCatching { URL(baseUrl) }.getOrNull()
+
+        fun addImage(raw: String) {
+            val cleaned = decodeHtmlEntities(raw.trim())
+            if (cleaned.isBlank() || cleaned.startsWith("data:")) return
+            val resolved = runCatching { if (base != null) URL(base, cleaned).toString() else cleaned }.getOrNull() ?: return
+            if (!resolved.startsWith("https://")) return
+            val lower = resolved.lowercase(Locale.ROOT)
+            if (listOf("logo", "icon", "favicon", "sprite", "avatar-default", "placeholder", "pixel", "tracking", ".svg").any { lower.contains(it) }) return
+            images.add(resolved)
+        }
+
+        // 1. Parse Schema.org JSON-LD blocks before <script> tags are stripped
+        val jsonLdRegex = Regex(
+            """<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        fun extractNode(obj: JSONObject) {
+            val typeStr = obj.opt("@type")?.toString().orEmpty()
+            val interesting = listOf("Person", "Article", "NewsArticle", "WebPage", "Cemetery", "Obituary", "Place")
+                .any { typeStr.contains(it, ignoreCase = true) }
+            if (interesting || obj.has("birthDate") || obj.has("deathDate") || obj.has("articleBody")) {
+                fun readTextField(value: Any?): String = when (value) {
+                    is String -> decodeHtmlEntities(value).replace(Regex("\\s+"), " ").trim()
+                    is JSONObject -> {
+                        val name = value.optString("name").trim()
+                        val addr = value.opt("address")?.let { a ->
+                            when (a) {
+                                is String -> a.trim()
+                                is JSONObject -> listOf(
+                                    a.optString("streetAddress"),
+                                    a.optString("addressLocality"),
+                                    a.optString("addressRegion"),
+                                    a.optString("addressCountry"),
+                                ).filter { it.isNotBlank() }.joinToString(", ")
+                                else -> ""
+                            }
+                        }.orEmpty()
+                        listOf(name, addr).filter { it.isNotBlank() }.distinct().joinToString(", ")
+                    }
+                    is JSONArray -> (0 until value.length()).mapNotNull { idx ->
+                        readTextField(value.opt(idx)).takeIf { it.isNotBlank() }
+                    }.distinct().joinToString("; ")
+                    else -> ""
+                }
+                readTextField(obj.opt("headline")).ifBlank { readTextField(obj.opt("name")) }
+                    .takeIf { it.isNotBlank() && !isGenericSiteTitle(it) }?.let { lines.add("Record: $it") }
+                readTextField(obj.opt("alternateName")).takeIf { it.isNotBlank() }?.let { lines.add("Also Known As: $it") }
+                readTextField(obj.opt("birthDate")).takeIf { it.isNotBlank() }?.let { lines.add("Birth Date: $it") }
+                readTextField(obj.opt("birthPlace")).takeIf { it.isNotBlank() }?.let { lines.add("Birth Place: $it") }
+                readTextField(obj.opt("deathDate")).takeIf { it.isNotBlank() }?.let { lines.add("Death Date: $it") }
+                readTextField(obj.opt("deathPlace")).takeIf { it.isNotBlank() }?.let { lines.add("Death Place: $it") }
+                readTextField(obj.opt("parent")).takeIf { it.isNotBlank() }?.let { lines.add("Parents: $it") }
+                readTextField(obj.opt("spouse")).takeIf { it.isNotBlank() }?.let { lines.add("Spouse: $it") }
+                readTextField(obj.opt("children")).takeIf { it.isNotBlank() }?.let { lines.add("Children: $it") }
+                readTextField(obj.opt("datePublished")).takeIf { it.isNotBlank() }?.let { lines.add("Published: $it") }
+                readTextField(obj.opt("publisher")).takeIf { it.isNotBlank() }?.let { lines.add("Publisher: $it") }
+                readTextField(obj.opt("description")).takeIf { it.length >= 25 }?.let { lines.add("Summary: $it") }
+                readTextField(obj.opt("articleBody")).takeIf { it.length >= 40 }?.let { lines.add(it) }
+                when (val img = obj.opt("image")) {
+                    is String -> addImage(img)
+                    is JSONObject -> addImage(img.optString("url"))
+                    is JSONArray -> for (k in 0 until img.length()) {
+                        when (val entry = img.opt(k)) {
+                            is String -> addImage(entry)
+                            is JSONObject -> addImage(entry.optString("url"))
+                        }
+                    }
+                }
+            }
+            obj.optJSONArray("@graph")?.let { graph ->
+                for (i in 0 until graph.length()) {
+                    graph.optJSONObject(i)?.let(::extractNode)
+                }
+            }
+            obj.optJSONObject("mainEntity")?.let(::extractNode)
+        }
+        jsonLdRegex.findAll(html).take(8).forEach { match ->
+            val rawJson = match.groupValues[1].trim()
+            if (rawJson.startsWith("{")) {
+                runCatching { extractNode(JSONObject(rawJson)) }
+            } else if (rawJson.startsWith("[")) {
+                runCatching {
+                    val arr = JSONArray(rawJson)
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(::extractNode)
+                }
+            }
+        }
+
+        // 2. Extract meta description / og:description
+        val metaDescRegex1 = Regex(
+            """<meta[^>]+(?:property|name)=["'](?:og:description|twitter:description|description)["'][^>]+content=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        val metaDescRegex2 = Regex(
+            """<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:description|twitter:description|description)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        val descriptions = (metaDescRegex1.findAll(html) + metaDescRegex2.findAll(html))
+            .map { decodeHtmlEntities(it.groupValues[1]).replace(Regex("\\s+"), " ").trim() }
+            .filter { it.length >= 35 }
+            .distinct()
+            .toList()
+        descriptions.forEach { desc ->
+            val lower = desc.lowercase(Locale.ROOT)
+            val isGenericSitePromo = listOf(
+                "discover your family history",
+                "explore the world's largest collection",
+                "free family tree",
+                "search billions of records",
+                "find a grave, database and images",
+            ).any { lower.contains(it) } && desc.length < 180
+            if (!isGenericSitePromo && lines.none { it.contains(desc.take(60), ignoreCase = true) }) {
+                lines.add("Description: $desc")
+            }
+        }
+
+        return StructuredHtmlMetadata(summaryLines = lines.toList(), imageUrls = images.toList())
+    }
+
+    private fun combineStructuredAndBodyText(structured: StructuredHtmlMetadata, bodyText: String): String {
+        val cleanedBodyLines = bodyText.lines().filterNot { line ->
+            val lower = line.lowercase(Locale.ROOT)
+            lower.contains("your web browser is not fully supported") ||
+                lower.contains("please update to the latest version to enjoy") ||
+                lower.contains("javascript is required") ||
+                lower.contains("please enable javascript")
+        }.joinToString("\n").trim()
+
+        val sb = StringBuilder()
+        if (structured.summaryLines.isNotEmpty()) {
+            structured.summaryLines.forEach { sb.appendLine(it) }
+        }
+        if (cleanedBodyLines.isNotBlank()) {
+            val bodyStillUnusable = isUnusableWebCapture("", cleanedBodyLines, "") != null
+            if (!bodyStillUnusable || structured.summaryLines.isEmpty()) {
+                if (sb.isNotEmpty()) sb.appendLine()
+                sb.append(cleanedBodyLines)
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    /**
+     * Detects browser-unsupported notices, JS-only SPA shells, login/paywall walls, bot/Cloudflare blocks,
+     * and HTTP error pages so they are NEVER saved as archived genealogical sources.
+     * Returns a human-readable reason if unusable, or null if the captured text contains real record content.
+     */
+    internal fun isUnusableWebCapture(title: String, extractedText: String, finalUrl: String): String? {
+        val lowerUrl = finalUrl.lowercase(Locale.ROOT)
+        if (listOf("/auth/", "/signin", "/sign-in", "/login", "/log-in", "/account/signin", "/ident/").any { lowerUrl.contains(it) }) {
+            return "Site redirected to sign-in page"
+        }
+        val combined = "$title\n$extractedText".lowercase(Locale.ROOT)
+        val trimmedText = extractedText.trim()
+        val nonTitleText = trimmedText.lines()
+            .filterNot { it.trim().equals(title.trim(), ignoreCase = true) }
+            .joinToString("\n")
+            .trim()
+
+        val hardBrowserBlockers = listOf(
+            "your web browser is not fully supported",
+            "web browser is not supported",
+            "browser is no longer supported",
+            "please update to the latest version to enjoy",
+            "update your browser to view",
+            "unsupported browser",
+            "outdated browser",
+        )
+        if (hardBrowserBlockers.any { combined.contains(it) } && nonTitleText.length < 600) {
+            return "Site requires a newer interactive browser session"
+        }
+
+        val jsShellBlockers = listOf(
+            "you need to enable javascript to run this app",
+            "javascript is required",
+            "javascript must be enabled",
+            "please enable javascript",
+            "requires javascript to work",
+            "turn on javascript",
+            "please enable cookies",
+            "cookies are disabled in your browser",
+        )
+        if (jsShellBlockers.any { combined.contains(it) } && nonTitleText.length < 700) {
+            return "Page requires JavaScript rendering"
+        }
+
+        val botAndErrorBlockers = listOf(
+            "just a moment...",
+            "checking your browser before accessing",
+            "verify you are human",
+            "pardon our interruption",
+            "attention required! | cloudflare",
+            "enable javascript and cookies to continue",
+            "access denied",
+            "request blocked",
+            "403 forbidden",
+            "404 not found",
+            "the page you requested could not be found",
+            "temporarily unavailable",
+            "unusual traffic from your computer",
+        )
+        if (botAndErrorBlockers.any { combined.contains(it) } && nonTitleText.length < 900) {
+            return "Site blocked automated download"
+        }
+
+        val loginWallPhrases = listOf(
+            "sign in to familysearch",
+            "log in to familysearch",
+            "create a free account to view",
+            "sign in to continue",
+            "log in to continue",
+            "subscribe to read this",
+            "start your free trial",
+            "join ancestry to view",
+            "members only",
+        )
+        if (loginWallPhrases.any { combined.contains(it) } && nonTitleText.length < 700) {
+            return "Site requires sign-in to view this record"
+        }
+
+        val wordCount = nonTitleText.split(Regex("\\s+")).count { it.length >= 2 }
+        if (nonTitleText.length < 60 || wordCount < 10) {
+            return "Page returned no readable record text"
+        }
+        return null
+    }
+
+    /** Inspects an existing saved .txt source file and returns a reason string if it is a broken boilerplate capture. */
+    internal fun inspectArchivedTextFileForBrokenCapture(fileText: String): String? {
+        if (fileText.isBlank()) return "Empty archive file"
+        val separatorIdx = fileText.indexOf("----------------------------------------")
+        val header = if (separatorIdx >= 0) fileText.substring(0, separatorIdx) else ""
+        val body = if (separatorIdx >= 0) fileText.substring(separatorIdx + 40).trim() else fileText.trim()
+        // Already a cleanly written verified fallback summary (unless broken text somehow leaked into it)
+        val hasCaptureStatus = header.contains("CAPTURE_STATUS:", ignoreCase = true)
+        val title = header.lines().firstOrNull { it.startsWith("TITLE:", ignoreCase = true) }
+            ?.substringAfter(':')?.trim().orEmpty()
+        val url = header.lines().firstOrNull { it.startsWith("URL:", ignoreCase = true) }
+            ?.substringAfter(':')?.trim().orEmpty()
+        val reason = isUnusableWebCapture(title, body, url)
+        if (hasCaptureStatus && reason == null) return null
+        if (hasCaptureStatus && !body.lowercase(Locale.ROOT).contains("browser is not fully supported") &&
+            !body.lowercase(Locale.ROOT).contains("enable javascript") && body.length >= 50
+        ) {
+            return null
+        }
+        return reason
+    }
+
     internal fun extractHtmlTitle(html: String): String {
         val ogTitle = Regex(
             """<meta[^>]+(?:property|name)=["'](?:og:title|twitter:title)["'][^>]+content=["']([^"']+)["']""",
             RegexOption.IGNORE_CASE,
         ).find(html)?.groupValues?.get(1)
+        val ogTitleRev = Regex(
+            """<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:title|twitter:title)["']""",
+            RegexOption.IGNORE_CASE,
+        ).find(html)?.groupValues?.get(1)
         val titleTag = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
             .find(html)?.groupValues?.get(1)
-        return decodeHtmlEntities((ogTitle ?: titleTag).orEmpty()).replace(Regex("\\s+"), " ").trim().take(160)
+        return decodeHtmlEntities((ogTitle ?: ogTitleRev ?: titleTag).orEmpty()).replace(Regex("\\s+"), " ").trim().take(160)
     }
 
     internal fun extractCleanHtmlText(html: String): String {
         val stripped = html
-            .replace(Regex("""<(script|style|noscript|svg|iframe|nav|footer)[^>]*>.*?</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("""<(script|style|noscript|svg|iframe|nav|footer|header|aside|form|button)[^>]*>.*?</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
             .replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), " ")
-            .replace(Regex("""<(?:br|p|div|li|tr|h[1-6]|section|article)[^>]*>""", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("""<(?:br|p|div|li|tr|h[1-6]|section|article|dd|dt)[^>]*>""", RegexOption.IGNORE_CASE), "\n")
             .replace(Regex("""<[^>]+>"""), " ")
         val decoded = decodeHtmlEntities(stripped)
         return decoded.lines()
@@ -430,22 +996,32 @@ internal object GenealogyExternalArchives {
         .replace(Regex("&#(\\d+);")) { m ->
             m.groupValues[1].toIntOrNull()?.takeIf { it in 32..65535 }?.toChar()?.toString() ?: " "
         }
+        .replace(Regex("&#x([0-9a-fA-F]+);")) { m ->
+            m.groupValues[1].toIntOrNull(16)?.takeIf { it in 32..65535 }?.toChar()?.toString() ?: " "
+        }
 
-    private data class FetchedPayload(val finalUrl: String, val contentType: String, val bytes: ByteArray)
+    private data class FetchedPayload(
+        val finalUrl: String,
+        val contentType: String,
+        val bytes: ByteArray,
+        val httpStatus: Int,
+    )
 
     private fun httpFetchFollowingRedirects(startUrl: String, maxBytes: Int): FetchedPayload {
         var lastErr: Throwable? = null
         repeat(2) { attempt ->
             try {
                 var currentUrl = startUrl
-                repeat(6) {
+                repeat(8) {
                     val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                         connectTimeout = 10_000
                         readTimeout = 14_000
                         requestMethod = "GET"
                         instanceFollowRedirects = false
-                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
-                        setRequestProperty("Accept", "text/html,application/xhtml+xml,application/pdf,image/*,*/*;q=0.8")
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36")
+                        setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,image/*,*/*;q=0.8")
+                        setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                        setRequestProperty("Upgrade-Insecure-Requests", "1")
                         if (attempt > 0) setRequestProperty("Connection", "close")
                     }
                     try {
@@ -456,13 +1032,15 @@ internal object GenealogyExternalArchives {
                             currentUrl = URL(URL(currentUrl), loc).toString()
                             return@repeat
                         }
-                        if (code !in 200..299) error("Resource HTTP $code")
                         val ct = connection.contentType.orEmpty()
+                        if (code !in 200..299) {
+                            return FetchedPayload(currentUrl, ct, ByteArray(0), code)
+                        }
                         val bytes = connection.inputStream.use { stream ->
                             val data = stream.readNBytes(maxBytes + 1)
                             if (data.size > maxBytes) data.copyOf(maxBytes) else data
                         }
-                        return FetchedPayload(currentUrl, ct, bytes)
+                        return FetchedPayload(currentUrl, ct, bytes, code)
                     } finally {
                         connection.disconnect()
                     }
