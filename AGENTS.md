@@ -30,3 +30,9 @@ needed. Use `-PlanOnly` to inspect the selected checks without running them.
 Do not routinely run `clean` and do not combine memory-heavy gates manually.
 The verification script performs one bounded automatic retry for recognized
 Windows locks or heap failures.
+
+# UI copy
+
+Never put part of a word in parentheses for pluralization (for example, avoid
+`fix(es)` or `item(s)`). Use dynamic singular/plural wording or a natural
+plural noun instead.

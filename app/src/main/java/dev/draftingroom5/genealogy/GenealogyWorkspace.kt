@@ -1,5 +1,6 @@
 package dev.draftingroom5.genealogy
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -102,7 +103,9 @@ import dev.draftingroom5.BuildConfig
 import dev.draftingroom5.UpdateSettingsPresentation
 import dev.draftingroom5.WorkspaceDrawer
 import dev.draftingroom5.updateSettingsPresentation
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -118,6 +121,37 @@ internal enum class GenealogyTab(val label: String) {
     TREE("Tree"),
     REVIEW("Review"),
     ON_THIS_DAY("On This Day"),
+}
+
+internal object GenealogyWorkspaceSession {
+    var searchQuery by mutableStateOf("")
+    var aiAnsweredQuery by mutableStateOf("")
+    var aiAnswer by mutableStateOf<TreeQuestionAnswer?>(null)
+    var aiAnswerBusy by mutableStateOf(false)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    fun clearSearch() {
+        searchQuery = ""
+        aiAnsweredQuery = ""
+        aiAnswer = null
+        aiAnswerBusy = false
+    }
+
+    fun askTreeAi(context: Context, db: GenealogyDatabase, query: String) {
+        val q = query.trim()
+        if (q.isBlank() || aiAnswerBusy) return
+        val appContext = context.applicationContext
+        aiAnswerBusy = true
+        aiAnsweredQuery = q
+        aiAnswer = null
+        scope.launch {
+            val res = GenealogyAiResearchEngine.askTreeQuestion(appContext, db, q)
+            if (searchQuery.trim() == q) {
+                aiAnswer = res
+            }
+            aiAnswerBusy = false
+        }
+    }
 }
 
 @Composable
@@ -143,7 +177,7 @@ internal fun GenealogyWorkspaceScreen(
 
     var selectedTab by rememberSaveable { mutableStateOf(initialTab) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
-    var searchQuery by rememberSaveable { mutableStateOf("") }
+    val searchQuery = GenealogyWorkspaceSession.searchQuery
     var treeRootId by rememberSaveable(initialTreeRootId) { mutableStateOf(initialTreeRootId) }
     var reviewFilter by rememberSaveable { mutableStateOf<ProposalKind?>(null) }
     LaunchedEffect(initialTab) { selectedTab = initialTab }
@@ -163,9 +197,8 @@ internal fun GenealogyWorkspaceScreen(
     var importProgressText by remember { mutableStateOf<String?>(null) }
     var agentBusy by remember { mutableStateOf(false) }
     var investigatingProposalId by remember { mutableStateOf<String?>(null) }
-    var aiAnswer by remember { mutableStateOf<TreeQuestionAnswer?>(null) }
-    var aiAnsweredQuery by remember { mutableStateOf("") }
-    var aiAnswerBusy by remember { mutableStateOf(false) }
+    val aiAnswer = GenealogyWorkspaceSession.aiAnswer
+    val aiAnswerBusy = GenealogyWorkspaceSession.aiAnswerBusy
     var bannerMessage by remember { mutableStateOf<String?>(null) }
     val keyboardController = LocalSoftwareKeyboardController.current
 
@@ -302,27 +335,19 @@ internal fun GenealogyWorkspaceScreen(
         val q = searchQuery.trim()
         if (q.isNotBlank() && !aiAnswerBusy) {
             keyboardController?.hide()
-            aiAnswerBusy = true
-            aiAnsweredQuery = q
-            aiAnswer = null
-            scope.launch {
-                val res = GenealogyAiResearchEngine.askTreeQuestion(context, db, q)
-                if (searchQuery.trim() == q) {
-                    aiAnswer = res
-                }
-                aiAnswerBusy = false
-            }
+            GenealogyWorkspaceSession.askTreeAi(context, db, q)
         }
     }
 
     LaunchedEffect(searchQuery, reloadKey) {
         if (searchQuery.isBlank()) {
             searchResults = emptyList()
-            aiAnswer = null
-            aiAnsweredQuery = ""
+            if (GenealogyWorkspaceSession.aiAnswer != null || GenealogyWorkspaceSession.aiAnsweredQuery.isNotEmpty()) {
+                GenealogyWorkspaceSession.clearSearch()
+            }
         } else {
-            if (searchQuery.trim() != aiAnsweredQuery) {
-                aiAnswer = null
+            if (searchQuery.trim() != GenealogyWorkspaceSession.aiAnsweredQuery) {
+                GenealogyWorkspaceSession.aiAnswer = null
             }
             delay(150)
             searchResults = withContext(Dispatchers.IO) { db.searchPeople(searchQuery, limit = 40) }
@@ -330,7 +355,7 @@ internal fun GenealogyWorkspaceScreen(
     }
 
     BackHandler(settingsOpen || searchQuery.isNotBlank()) {
-        if (settingsOpen) settingsOpen = false else searchQuery = ""
+        if (settingsOpen) settingsOpen = false else GenealogyWorkspaceSession.clearSearch()
     }
 
     WorkspaceDrawer(
@@ -362,7 +387,7 @@ internal fun GenealogyWorkspaceScreen(
                             settingsOpen -> IconButton(onClick = { settingsOpen = false }) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = GenIvory)
                             }
-                            searchQuery.isNotBlank() -> IconButton(onClick = { searchQuery = "" }) {
+                            searchQuery.isNotBlank() -> IconButton(onClick = { GenealogyWorkspaceSession.clearSearch() }) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Exit search", tint = GenIvory)
                             }
                         }
@@ -409,7 +434,8 @@ internal fun GenealogyWorkspaceScreen(
                         scope.launch {
                             val added = withContext(Dispatchers.IO) { db.runLocalAudit(maxProposalsToAdd = 40) }
                             agentBusy = false
-                            bannerMessage = "Local tree audit complete — $added new item(s) added to Review."
+                            val itemWord = if (added == 1) "item" else "items"
+                            bannerMessage = "Local tree audit complete — $added new $itemWord added to Review."
                             reloadKey++
                         }
                     },
@@ -424,7 +450,7 @@ internal fun GenealogyWorkspaceScreen(
                     if (stats.personCount > 0 || searchQuery.isNotBlank()) {
                         TextField(
                             value = searchQuery,
-                            onValueChange = { searchQuery = it },
+                            onValueChange = { GenealogyWorkspaceSession.searchQuery = it },
                             placeholder = {
                                 Text(
                                     if (stats.personCount > 0) {
@@ -448,7 +474,7 @@ internal fun GenealogyWorkspaceScreen(
                                                 Icon(Icons.Default.AutoAwesome, contentDescription = "Ask AI about your tree", tint = GenGold)
                                             }
                                         }
-                                        IconButton(onClick = { searchQuery = "" }) {
+                                        IconButton(onClick = { GenealogyWorkspaceSession.clearSearch() }) {
                                             Icon(Icons.Default.Clear, contentDescription = "Clear search", tint = GenMuted)
                                         }
                                     }
@@ -617,9 +643,16 @@ internal fun GenealogyWorkspaceScreen(
                                         agentBusy = false
                                         val parts = buildList {
                                             add("Checked ${report.peopleChecked}")
-                                            if (report.conflictsResolved > 0) add("${report.conflictsResolved} conflict(s) resolved with evidence")
-                                            if (report.duplicatesVerified > 0) add("${report.duplicatesVerified} duplicate(s) AI-verified")
-                                            add("${report.proposalsAdded} evidence fix(es) ready")
+                                            if (report.conflictsResolved > 0) {
+                                                val word = if (report.conflictsResolved == 1) "conflict" else "conflicts"
+                                                add("${report.conflictsResolved} $word resolved with evidence")
+                                            }
+                                            if (report.duplicatesVerified > 0) {
+                                                val word = if (report.duplicatesVerified == 1) "duplicate" else "duplicates"
+                                                add("${report.duplicatesVerified} $word AI-verified")
+                                            }
+                                            val fixWord = if (report.proposalsAdded == 1) "fix" else "fixes"
+                                            add("${report.proposalsAdded} evidence $fixWord ready")
                                         }
                                         bannerMessage = parts.joinToString(" · ")
                                         reloadKey++

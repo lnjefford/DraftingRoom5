@@ -146,9 +146,11 @@ class GenealogyCodecAndGraphTest {
         val gfRel = GenealogyGraph.findRelationship("me", "gf", people::get, { parents[it].orEmpty() }, { children[it].orEmpty() }, { emptyList() })
         assertEquals("Paternal Grandfather", gfRel?.label)
         assertEquals(3, gfRel?.steps?.size)
+        assertEquals(listOf("You", "Father", "Father"), gfRel?.steps?.map { it.edgeLabel })
 
         val cousinRel = GenealogyGraph.findRelationship("me", "cousin", people::get, { parents[it].orEmpty() }, { children[it].orEmpty() }, { emptyList() })
         assertEquals("1st Cousin", cousinRel?.label)
+        assertEquals(listOf("You", "Father", "Father", "Son", "Daughter"), cousinRel?.steps?.map { it.edgeLabel })
 
         // Audit catches impossible timelines
         val broken = GenealogyPerson("x", "Test Person", "Test", "Person", sex = "M", birthYear = 1920, deathYear = 1910)
@@ -199,11 +201,20 @@ class GenealogyCodecAndGraphTest {
 
         val modelsJson = """{"models":[{"name":"models/gemini-3.8-flash-tts","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-embedding-2","supportedGenerationMethods":["embedContent"]},{"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}]}"""
         assertEquals("gemini-3.8-flash", GenealogyAiResearchEngine.pickBestGeminiModel(modelsJson))
+
+        // Internal typo cleanup must NOT inherit unrelated grounding URLs
+        val cleanupJson = """{"candidates":[{"content":{"parts":[{"text":"{\"proposals\":[{\"headline\":\"Fix spelling typo in note\",\"reasoning\":\"Inforamtion -> Information\",\"confidence\":95,\"cleanedNote\":\"Information from Beth.\"}]}"}]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.com/unrelated","title":"Unrelated Book"}}]}}]}"""
+        val cleanup = GenealogyAiResearchEngine.parseGeminiValidationResponse(cleanupJson)
+        assertEquals(1, cleanup.size)
+        assertEquals("", cleanup[0].sourceUrl)
+        assertEquals("Record Cleanup", cleanup[0].sourceName)
     }
 
     @Test fun detectsAndCleansCommonGenealogyTypos() {
         assertEquals("Greenfield, Indiana", GenealogyGraph.cleanPlaceText("Greenfield ,Indina,"))
         assertEquals("Park Cemetery, Illinois", GenealogyGraph.cleanPlaceText("Park  Cemetary,  Illnois"))
+        assertEquals("1st Baptist Church, Tell City, Indiana", GenealogyGraph.cleanPlaceText("!st Baptist Church, Tell City, Indiana"))
+        assertEquals("2nd Street, 3rd Ward", GenealogyGraph.cleanPlaceText("@nd Street, #rd Ward"))
         assertEquals("14 JUL 2010", GenealogyGraph.cleanDateText("14 JUL 2010l"))
         assertEquals("12 FEB 1918", GenealogyGraph.cleanDateText("12 FEBUARY 1918"))
         assertEquals("Jefford", GenealogyGraph.cleanNameCase("JEFFORD"))

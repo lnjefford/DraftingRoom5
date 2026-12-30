@@ -1347,30 +1347,50 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }
 
         val explicitNote = changes.optString("note").takeIf { it.isNotBlank() }
-        val isPureTypoCleanup = proposal.sourceName == "Local Typo Audit" || (cleanedNote != null && proposal.sourceUrl.isBlank())
-        if (explicitNote != null) {
+        val isCleanupProposal = proposal.sourceName == "Local Typo Audit" ||
+            cleanedNote != null ||
+            proposal.headline.contains("typo", ignoreCase = true) ||
+            proposal.headline.contains("spelling", ignoreCase = true)
+        if (explicitNote != null && !isCleanupProposal) {
             addNote(person.id, explicitNote)
-        } else if (!isPureTypoCleanup) {
-            val citation = "${proposal.headline}\nSource: ${proposal.sourceName}${if (proposal.sourceUrl.isNotBlank()) " (${proposal.sourceUrl})" else ""}\n${proposal.reasoning}"
-            addNote(person.id, citation)
         }
 
         val marrDate = changes.optString("marriageDate").takeIf { it.isNotBlank() }
         val marrPlace = changes.optString("marriagePlace").takeIf { it.isNotBlank() }
         if (marrDate != null || marrPlace != null) {
-            addEvent(
-                GenealogyEvent(
-                    personId = person.id,
-                    tag = "MARR",
-                    label = "Marriage",
-                    dateRaw = marrDate.orEmpty(),
-                    year = parseGedcomDate(marrDate).year,
-                    month = parseGedcomDate(marrDate).month,
-                    day = parseGedcomDate(marrDate).day,
-                    place = marrPlace.orEmpty(),
-                    description = "Verified via ${proposal.sourceName}",
-                ),
-            )
+            val existingFamId = db.rawQuery(
+                "SELECT id FROM families WHERE husband_id = ? OR wife_id = ? ORDER BY COALESCE(marriage_year, 9999) ASC LIMIT 1",
+                arrayOf(person.id, person.id),
+            ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+
+            if (existingFamId != null) {
+                val values = ContentValues()
+                if (marrDate != null) {
+                    val parsed = parseGedcomDate(marrDate)
+                    values.put("marriage_date", marrDate)
+                    values.putNullableInt("marriage_year", parsed.year)
+                    values.putNullableInt("marriage_month", parsed.month)
+                    values.putNullableInt("marriage_day", parsed.day)
+                }
+                if (marrPlace != null) {
+                    values.put("marriage_place", marrPlace)
+                }
+                db.update("families", values, "id = ?", arrayOf(existingFamId))
+            } else {
+                addEvent(
+                    GenealogyEvent(
+                        personId = person.id,
+                        tag = "MARR",
+                        label = "Marriage",
+                        dateRaw = marrDate.orEmpty(),
+                        year = parseGedcomDate(marrDate).year,
+                        month = parseGedcomDate(marrDate).month,
+                        day = parseGedcomDate(marrDate).day,
+                        place = marrPlace.orEmpty(),
+                        description = "",
+                    ),
+                )
+            }
         }
         markGenealogyDirty()
     }
@@ -1416,6 +1436,24 @@ internal class GenealogyDatabase private constructor(context: Context) {
         markGenealogyDirty()
     }
 
+    fun updateNote(noteId: Long, ownerId: String, text: String) {
+        if (text.isBlank()) return
+        db.update(
+            "notes",
+            ContentValues().apply { put("text", text.trim()) },
+            "id = ?",
+            arrayOf(noteId.toString()),
+        )
+        refreshFtsRow(ownerId)
+        markGenealogyDirty()
+    }
+
+    fun deleteNote(noteId: Long, ownerId: String) {
+        db.delete("notes", "id = ?", arrayOf(noteId.toString()))
+        refreshFtsRow(ownerId)
+        markGenealogyDirty()
+    }
+
     fun addEvent(event: GenealogyEvent) {
         db.insert("events", null, ContentValues().apply {
             put("person_id", event.personId)
@@ -1430,6 +1468,197 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("description", event.description)
         })
         markGenealogyDirty()
+    }
+
+    fun deleteEvent(eventId: Long) {
+        if (eventId <= 0L) return
+        db.delete("events", "id = ?", arrayOf(eventId.toString()))
+        markGenealogyDirty()
+    }
+
+    fun updateFamilyMarriage(familyId: String, marriageDate: String, marriagePlace: String) {
+        val parsed = parseGedcomDate(marriageDate)
+        db.update(
+            "families",
+            ContentValues().apply {
+                put("marriage_date", marriageDate.trim())
+                putNullableInt("marriage_year", parsed.year)
+                putNullableInt("marriage_month", parsed.month)
+                putNullableInt("marriage_day", parsed.day)
+                put("marriage_place", marriagePlace.trim())
+            },
+            "id = ?",
+            arrayOf(familyId),
+        )
+        markGenealogyDirty()
+    }
+
+    fun insertPerson(person: GenealogyPerson): GenealogyPerson {
+        val id = person.id.ifBlank { newId("I") }
+        val saved = person.copy(id = id)
+        db.insertWithOnConflict(
+            "people",
+            null,
+            ContentValues().apply {
+                put("id", saved.id)
+                put("full_name", saved.fullName)
+                put("given_name", saved.givenName)
+                put("surname", saved.surname)
+                put("suffix", saved.suffix)
+                put("aka", saved.aka)
+                put("sex", saved.sex)
+                put("birth_date", saved.birthDate)
+                putNullableInt("birth_year", saved.birthYear)
+                putNullableInt("birth_month", saved.birthMonth)
+                putNullableInt("birth_day", saved.birthDay)
+                put("birth_place", saved.birthPlace)
+                put("death_date", saved.deathDate)
+                putNullableInt("death_year", saved.deathYear)
+                putNullableInt("death_month", saved.deathMonth)
+                putNullableInt("death_day", saved.deathDay)
+                put("death_place", saved.deathPlace)
+                put("burial_date", saved.burialDate)
+                put("burial_place", saved.burialPlace)
+                put("primary_photo_file", saved.primaryPhotoFileName)
+                put("primary_photo_local", saved.primaryPhotoLocalPath)
+                put("updated_at", System.currentTimeMillis())
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+        if (saved.birthDate.isNotBlank() || saved.birthPlace.isNotBlank()) {
+            db.insert("events", null, ContentValues().apply {
+                put("person_id", saved.id)
+                putNull("family_id")
+                put("tag", "BIRT")
+                put("label", "Birth")
+                put("date_raw", saved.birthDate)
+                putNullableInt("year", saved.birthYear)
+                putNullableInt("month", saved.birthMonth)
+                putNullableInt("day", saved.birthDay)
+                put("place", saved.birthPlace)
+                put("description", "")
+            })
+        }
+        refreshFtsRow(saved.id)
+        markGenealogyDirty()
+        return saved
+    }
+
+    fun addChildToPerson(parentId: String, familyId: String?, child: GenealogyPerson): GenealogyPerson {
+        val savedChild = insertPerson(child)
+        val parent = getPerson(parentId)
+        val targetFamilyId = familyId?.takeIf { it.isNotBlank() }
+            ?: db.rawQuery(
+                "SELECT id FROM families WHERE husband_id = ? OR wife_id = ? LIMIT 1",
+                arrayOf(parentId, parentId),
+            ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            ?: newId("F").also { newFamId ->
+                db.insert("families", null, ContentValues().apply {
+                    put("id", newFamId)
+                    if (parent?.sex == "F") {
+                        putNull("husband_id")
+                        put("wife_id", parentId)
+                    } else {
+                        put("husband_id", parentId)
+                        putNull("wife_id")
+                    }
+                    put("marriage_date", "")
+                    put("marriage_place", "")
+                    put("divorced", 0)
+                    put("divorce_date", "")
+                })
+            }
+        val nextPos = db.rawQuery(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM family_children WHERE family_id = ?",
+            arrayOf(targetFamilyId),
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        db.insertWithOnConflict(
+            "family_children",
+            null,
+            ContentValues().apply {
+                put("family_id", targetFamilyId)
+                put("child_id", savedChild.id)
+                put("position", nextPos)
+            },
+            SQLiteDatabase.CONFLICT_IGNORE,
+        )
+        markGenealogyDirty()
+        return savedChild
+    }
+
+    fun addSpouseToPerson(
+        personId: String,
+        spouse: GenealogyPerson,
+        marriageDate: String = "",
+        marriagePlace: String = "",
+    ): GenealogyPerson {
+        val savedSpouse = insertPerson(spouse)
+        val person = getPerson(personId)
+        val famId = newId("F")
+        val parsed = parseGedcomDate(marriageDate)
+        val personIsWife = person?.sex == "F" && savedSpouse.sex != "F"
+        db.insert("families", null, ContentValues().apply {
+            put("id", famId)
+            put("husband_id", if (personIsWife) savedSpouse.id else personId)
+            put("wife_id", if (personIsWife) personId else savedSpouse.id)
+            put("marriage_date", marriageDate.trim())
+            putNullableInt("marriage_year", parsed.year)
+            putNullableInt("marriage_month", parsed.month)
+            putNullableInt("marriage_day", parsed.day)
+            put("marriage_place", marriagePlace.trim())
+            put("divorced", 0)
+            put("divorce_date", "")
+        })
+        markGenealogyDirty()
+        return savedSpouse
+    }
+
+    fun addParentToPerson(childId: String, parent: GenealogyPerson, isMother: Boolean): GenealogyPerson {
+        val savedParent = insertPerson(parent)
+        val existingFam = db.rawQuery(
+            """
+            SELECT f.id, f.husband_id, f.wife_id FROM families f
+            INNER JOIN family_children fc ON f.id = fc.family_id
+            WHERE fc.child_id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(childId),
+        ).use { c ->
+            if (c.moveToFirst()) Triple(c.getString(0), c.getString(1), c.getString(2)) else null
+        }
+
+        if (existingFam != null && ((isMother && existingFam.third.isNullOrBlank()) || (!isMother && existingFam.second.isNullOrBlank()))) {
+            val col = if (isMother) "wife_id" else "husband_id"
+            db.update("families", ContentValues().apply { put(col, savedParent.id) }, "id = ?", arrayOf(existingFam.first))
+        } else {
+            val famId = newId("F")
+            db.insert("families", null, ContentValues().apply {
+                put("id", famId)
+                if (isMother) {
+                    putNull("husband_id")
+                    put("wife_id", savedParent.id)
+                } else {
+                    put("husband_id", savedParent.id)
+                    putNull("wife_id")
+                }
+                put("marriage_date", "")
+                put("marriage_place", "")
+                put("divorced", 0)
+                put("divorce_date", "")
+            })
+            db.insertWithOnConflict(
+                "family_children",
+                null,
+                ContentValues().apply {
+                    put("family_id", famId)
+                    put("child_id", childId)
+                    put("position", 0)
+                },
+                SQLiteDatabase.CONFLICT_IGNORE,
+            )
+        }
+        markGenealogyDirty()
+        return savedParent
     }
 
     fun addMedia(media: GenealogyMedia) {

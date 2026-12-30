@@ -7,6 +7,7 @@ internal data class RelationshipStep(
     val personId: String,
     val personName: String,
     val edgeLabel: String,
+    val lifespan: String = "",
 )
 
 internal data class RelationshipResult(
@@ -34,6 +35,29 @@ internal data class DuplicateCandidate(
 
 internal object GenealogyGraph {
 
+    private fun specificEdgeLabel(rawEdge: String, person: GenealogyPerson): String = when (rawEdge) {
+        "Home" -> "You"
+        "Parent" -> when (person.sex) {
+            "M" -> "Father"
+            "F" -> "Mother"
+            else -> "Parent"
+        }
+        "Child" -> when (person.sex) {
+            "M" -> "Son"
+            "F" -> "Daughter"
+            else -> "Child"
+        }
+        "Spouse" -> when (person.sex) {
+            "M" -> "Husband"
+            "F" -> "Wife"
+            else -> "Spouse"
+        }
+        else -> rawEdge
+    }
+
+    private fun stepLifespan(person: GenealogyPerson): String =
+        if (person.birthYear != null || person.deathYear != null) person.lifespanLabel else ""
+
     /**
      * Bidirectional/bounded BFS relationship finder from homeId to targetId.
      * Computes both the human-readable genealogical relationship label and the step-by-step path.
@@ -51,7 +75,7 @@ internal object GenealogyGraph {
         if (homeId == targetId) {
             return RelationshipResult(
                 label = "You (Home)",
-                steps = listOf(RelationshipStep(home.id, home.fullName, "Home")),
+                steps = listOf(RelationshipStep(home.id, home.fullName, "You", stepLifespan(home))),
                 distance = 0,
             )
         }
@@ -82,12 +106,12 @@ internal object GenealogyGraph {
             val pathIds = upHome.path + upTarget.path.dropLast(1).reversed()
             val steps = pathIds.mapIndexedNotNull { idx, id ->
                 val p = getPerson(id) ?: return@mapIndexedNotNull null
-                val edge = when {
+                val rawEdge = when {
                     idx == 0 -> "Home"
                     idx <= upHome.depth -> "Parent"
                     else -> "Child"
                 }
-                RelationshipStep(p.id, p.fullName, edge)
+                RelationshipStep(p.id, p.fullName, specificEdgeLabel(rawEdge, p), stepLifespan(p))
             }
             return RelationshipResult(label, steps, bestScore)
         }
@@ -113,14 +137,16 @@ internal object GenealogyGraph {
                     while (p != null) { chain.add(p); p = p.parent }
                     chain.reverse()
                     val steps = chain.mapNotNull { n ->
-                        getPerson(n.id)?.let { RelationshipStep(it.id, it.fullName, n.edge) }
+                        getPerson(n.id)?.let { RelationshipStep(it.id, it.fullName, specificEdgeLabel(n.edge, it), stepLifespan(it)) }
                     }
+                    val stepCount = chain.size - 1
+                    val stepWord = if (stepCount == 1) "step" else "steps"
                     val label = when {
                         chain.size == 2 && chain[1].edge == "Spouse" -> "Spouse"
-                        chain.any { it.edge == "Spouse" } -> "Relative by Marriage (${chain.size - 1} steps)"
-                        else -> "Connected (${chain.size - 1} steps)"
+                        chain.any { it.edge == "Spouse" } -> "Relative by Marriage ($stepCount $stepWord)"
+                        else -> "Connected ($stepCount $stepWord)"
                     }
-                    return RelationshipResult(label, steps, chain.size - 1)
+                    return RelationshipResult(label, steps, stepCount)
                 }
                 queue.add(nextNode)
             }
@@ -404,6 +430,9 @@ internal object GenealogyGraph {
             .replace(Regex(",{2,}"), ",")
             .replace(Regex(",([^\\s])"), ", $1")
             .replace(Regex("\\s{2,}"), " ")
+            .replace(Regex("(?<=^|[\\s,])!st\\b", RegexOption.IGNORE_CASE), "1st")
+            .replace(Regex("(?<=^|[\\s,])@nd\\b", RegexOption.IGNORE_CASE), "2nd")
+            .replace(Regex("(?<=^|[\\s,])#rd\\b", RegexOption.IGNORE_CASE), "3rd")
             .trimEnd(',', ' ')
         for ((pattern, replacement) in COMMON_PLACE_TYPOS) {
             s = pattern.replace(s, replacement)

@@ -30,8 +30,11 @@ import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Event
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LocationOn
@@ -110,7 +113,11 @@ internal fun GenealogyPersonScreen(
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showEditDialog by remember { mutableStateOf(false) }
     var showAddNoteDialog by remember { mutableStateOf(false) }
+    var editingNote by remember { mutableStateOf<GenealogyNote?>(null) }
+    var deletingNote by remember { mutableStateOf<GenealogyNote?>(null) }
     var showAddEventDialog by remember { mutableStateOf(false) }
+    var editingMarriageEvent by remember { mutableStateOf<GenealogyEvent?>(null) }
+    var addRelativeRequest by remember { mutableStateOf<Pair<RelativeAddKind, String?>?>(null) }
 
     LaunchedEffect(personId, reloadKey) {
         data class LoadedPerson(
@@ -153,7 +160,9 @@ internal fun GenealogyPersonScreen(
         )
     }
     if (showAddNoteDialog && currentDetail != null) {
-        AddNoteDialog(
+        NoteEditorDialog(
+            title = "Add research note",
+            initialText = "",
             onDismiss = { showAddNoteDialog = false },
             onSave = { text ->
                 scope.launch {
@@ -163,6 +172,39 @@ internal fun GenealogyPersonScreen(
                     reloadKey++
                 }
             },
+        )
+    }
+    editingNote?.let { note ->
+        NoteEditorDialog(
+            title = "Edit note",
+            initialText = note.text,
+            onDismiss = { editingNote = null },
+            onSave = { updatedText ->
+                scope.launch {
+                    withContext(Dispatchers.IO) { db.updateNote(note.id, personId, updatedText) }
+                    editingNote = null
+                    statusMessage = "Note updated."
+                    reloadKey++
+                }
+            },
+        )
+    }
+    deletingNote?.let { note ->
+        AlertDialog(
+            onDismissRequest = { deletingNote = null },
+            title = { Text("Delete note?") },
+            text = { Text(note.text.take(180)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        withContext(Dispatchers.IO) { db.deleteNote(note.id, personId) }
+                        deletingNote = null
+                        statusMessage = "Note deleted."
+                        reloadKey++
+                    }
+                }) { Text("Delete", color = GenCoral) }
+            },
+            dismissButton = { TextButton(onClick = { deletingNote = null }) { Text("Cancel") } },
         )
     }
     if (showAddEventDialog && currentDetail != null) {
@@ -178,6 +220,48 @@ internal fun GenealogyPersonScreen(
                 }
             },
         )
+    }
+    editingMarriageEvent?.let { ev ->
+        val famId = ev.familyId
+        if (famId != null) {
+            EditMarriageDialog(
+                initialDate = ev.dateRaw,
+                initialPlace = ev.place,
+                onDismiss = { editingMarriageEvent = null },
+                onSave = { dateRaw, place ->
+                    scope.launch {
+                        withContext(Dispatchers.IO) { db.updateFamilyMarriage(famId, dateRaw, place) }
+                        editingMarriageEvent = null
+                        statusMessage = "Marriage updated."
+                        reloadKey++
+                    }
+                },
+            )
+        }
+    }
+    addRelativeRequest?.let { (kind, famId) ->
+        if (currentDetail != null) {
+            AddRelativeDialog(
+                kind = kind,
+                defaultSurname = if (kind == RelativeAddKind.CHILD || kind == RelativeAddKind.FATHER) currentDetail.person.surname else "",
+                onDismiss = { addRelativeRequest = null },
+                onSave = { newPerson, marriageDate, marriagePlace ->
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            when (kind) {
+                                RelativeAddKind.CHILD -> db.addChildToPerson(currentDetail.person.id, famId, newPerson)
+                                RelativeAddKind.SPOUSE -> db.addSpouseToPerson(currentDetail.person.id, newPerson, marriageDate, marriagePlace)
+                                RelativeAddKind.FATHER -> db.addParentToPerson(currentDetail.person.id, newPerson, isMother = false)
+                                RelativeAddKind.MOTHER -> db.addParentToPerson(currentDetail.person.id, newPerson, isMother = true)
+                            }
+                        }
+                        addRelativeRequest = null
+                        statusMessage = "${newPerson.fullName} added."
+                        reloadKey++
+                    }
+                },
+            )
+        }
     }
 
     Scaffold(
@@ -294,7 +378,10 @@ internal fun GenealogyPersonScreen(
                                 aiBusy = false
                                 statusMessage = when {
                                     report.error != null -> report.error
-                                    report.proposalsAdded > 0 -> "Found ${report.proposalsAdded} new proposal(s) — open Review to approve."
+                                    report.proposalsAdded > 0 -> {
+                                        val word = if (report.proposalsAdded == 1) "proposal" else "proposals"
+                                        "Found ${report.proposalsAdded} new $word — open Review to approve."
+                                    }
                                     else -> "Archives checked (${if (report.usedGemini) "Gemini" else "local match"}) — no new proposals."
                                 }
                                 reloadKey++
@@ -391,15 +478,29 @@ internal fun GenealogyPersonScreen(
                     PersonTab.TIMELINE -> PersonTimelineSection(
                         events = currentDetail.events,
                         onAddEvent = { showAddEventDialog = true },
+                        onEditMarriage = { ev -> editingMarriageEvent = ev },
+                        onDeleteEvent = { ev ->
+                            scope.launch {
+                                withContext(Dispatchers.IO) { db.deleteEvent(ev.id) }
+                                statusMessage = "Event removed."
+                                reloadKey++
+                            }
+                        },
                     )
                     PersonTab.FAMILY -> PersonFamilySection(
                         detail = currentDetail,
                         photosFolderUri = photosFolderUri,
                         onOpenPerson = onOpenPerson,
+                        onAddChild = { famId -> addRelativeRequest = RelativeAddKind.CHILD to famId },
+                        onAddSpouse = { addRelativeRequest = RelativeAddKind.SPOUSE to null },
+                        onAddFather = { addRelativeRequest = RelativeAddKind.FATHER to null },
+                        onAddMother = { addRelativeRequest = RelativeAddKind.MOTHER to null },
                     )
                     PersonTab.NOTES -> PersonNotesSection(
                         notes = currentDetail.notes,
                         onAddNote = { showAddNoteDialog = true },
+                        onEditNote = { note -> editingNote = note },
+                        onDeleteNote = { note -> deletingNote = note },
                     )
                     PersonTab.PHOTOS -> PersonPhotosSection(
                         media = currentDetail.media,
@@ -427,12 +528,17 @@ private fun RelationshipBanner(
     onOpenStep: (String) -> Unit,
 ) {
     val shape = RoundedCornerShape(18.dp)
+    val steps = relationship?.steps.orEmpty()
+    val hasPath = steps.size > 1
+    var expanded by remember(relationship?.steps?.map { it.personId }) { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(Brush.horizontalGradient(listOf(Color(0xFF282233), GenSurface)))
             .border(1.dp, GenGold.copy(alpha = 0.55f), shape)
+            .then(if (hasPath) Modifier.clickable { expanded = !expanded } else Modifier)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -441,7 +547,11 @@ private fun RelationshipBanner(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Icon(Icons.Default.AccountTree, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
                 Text(
                     text = (relationship?.label ?: if (isHome) "YOU (HOME)" else "NO DIRECT PATH FOUND").uppercase(),
@@ -460,31 +570,105 @@ private fun RelationshipBanner(
                 )
             }
         }
-        if (relationship != null && relationship.steps.size > 1) {
-            val shownSteps = if (relationship.steps.size <= 5) relationship.steps
-            else listOf(relationship.steps.first(), relationship.steps[1], relationship.steps.last())
+        if (hasPath) {
+            val stepCount = steps.size - 1
+            val stepWord = if (stepCount == 1) "step" else "steps"
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                shownSteps.forEachIndexed { idx, step ->
-                    val isLast = idx == shownSteps.lastIndex
-                    Box(Modifier.size(7.dp).clip(CircleShape).background(if (isLast) GenGold else GenMint))
-                    Text(
-                        text = if (idx == 0) "Home" else step.personName.substringBefore(' '),
-                        color = if (isLast) GenIvory else GenMuted,
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable { onOpenStep(step.personId) },
-                    )
-                    if (!isLast) {
-                        Text(
-                            text = if (relationship.steps.size > 5 && idx == 1) "→ … →" else "→",
-                            color = GenGold.copy(alpha = 0.7f),
-                            style = MaterialTheme.typography.labelSmall,
-                        )
+                Text(
+                    text = if (expanded) {
+                        "Connection path · $stepCount $stepWord"
+                    } else {
+                        "$stepCount $stepWord from You · Tap to see full path"
+                    },
+                    color = GenMuted,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse connection path" else "Expand connection path",
+                    tint = GenGold,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (expanded) {
+                HorizontalDivider(color = GenBorder.copy(alpha = 0.55f))
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    steps.forEachIndexed { idx, step ->
+                        val isFirst = idx == 0
+                        val isLast = idx == steps.lastIndex
+                        val dotColor = when {
+                            isLast -> GenGold
+                            isFirst -> GenMint
+                            else -> GenMuted
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (!isLast) Modifier.clickable { onOpenStep(step.personId) } else Modifier)
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.width(14.dp).padding(top = 5.dp),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(if (isFirst || isLast) 9.dp else 7.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor),
+                                )
+                                if (!isLast) {
+                                    Box(
+                                        Modifier
+                                            .padding(top = 3.dp)
+                                            .width(1.5.dp)
+                                            .height(28.dp)
+                                            .background(GenBorder),
+                                    )
+                                }
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                            ) {
+                                Text(
+                                    text = step.edgeLabel.uppercase(),
+                                    color = if (isLast) GenGold else GenMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    letterSpacing = 0.8.sp,
+                                    fontWeight = if (isFirst || isLast) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                                Text(
+                                    text = step.personName,
+                                    color = if (isLast) GenIvory else GenIvory.copy(alpha = 0.92f),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (step.lifespan.isNotBlank()) {
+                                    Text(
+                                        text = step.lifespan,
+                                        color = GenMuted,
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                            if (!isLast) {
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = "Open ${step.personName}",
+                                    tint = GenMuted,
+                                    modifier = Modifier.padding(top = 8.dp).size(16.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -493,7 +677,12 @@ private fun RelationshipBanner(
 }
 
 @Composable
-private fun PersonTimelineSection(events: List<GenealogyEvent>, onAddEvent: () -> Unit) {
+private fun PersonTimelineSection(
+    events: List<GenealogyEvent>,
+    onAddEvent: () -> Unit,
+    onEditMarriage: (GenealogyEvent) -> Unit,
+    onDeleteEvent: (GenealogyEvent) -> Unit,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (events.isEmpty()) {
             Text("No dated events recorded yet.", color = GenMuted, style = MaterialTheme.typography.bodySmall)
@@ -522,14 +711,29 @@ private fun PersonTimelineSection(events: List<GenealogyEvent>, onAddEvent: () -
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(icon, contentDescription = null, tint = GenGold, modifier = Modifier.size(15.dp))
-                            Text(
-                                text = listOfNotNull(ev.year?.toString(), ev.label).joinToString("  ·  "),
-                                color = GenGold,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(icon, contentDescription = null, tint = GenGold, modifier = Modifier.size(15.dp))
+                                Text(
+                                    text = listOfNotNull(ev.year?.toString(), ev.label).joinToString("  ·  "),
+                                    color = GenGold,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            if (ev.tag == "MARR" && ev.familyId != null) {
+                                IconButton(onClick = { onEditMarriage(ev) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Edit, contentDescription = "Edit marriage", tint = GenMuted, modifier = Modifier.size(16.dp))
+                                }
+                            } else if (ev.id > 0L && ev.tag != "BIRT" && ev.tag != "DEAT") {
+                                IconButton(onClick = { onDeleteEvent(ev) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete event", tint = GenMuted, modifier = Modifier.size(16.dp))
+                                }
+                            }
                         }
                         val detailLine = listOf(ev.dateRaw, ev.place).filter { it.isNotBlank() }.joinToString("  ·  ")
                         if (detailLine.isNotBlank()) {
@@ -555,16 +759,60 @@ private fun PersonFamilySection(
     detail: GenealogyPersonDetail,
     photosFolderUri: String?,
     onOpenPerson: (String) -> Unit,
+    onAddChild: (familyId: String?) -> Unit,
+    onAddSpouse: () -> Unit,
+    onAddFather: () -> Unit,
+    onAddMother: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         FamilyGroupCard("PARENTS", detail.parents, photosFolderUri, onOpenPerson)
+        if (detail.parents.size < 2) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (detail.parents.none { it.sex == "M" }) {
+                    OutlinedButton(onClick = onAddFather, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add father", color = GenGold, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                if (detail.parents.none { it.sex == "F" }) {
+                    OutlinedButton(onClick = onAddMother, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add mother", color = GenGold, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
         detail.spouseGroups.forEach { group ->
             val header = buildString {
                 append("SPOUSE & CHILDREN")
                 if (group.family.marriageDate.isNotBlank()) append(" · m. ${group.family.marriageDate}")
             }
             val members = listOfNotNull(group.spouse) + group.children
-            FamilyGroupCard(header, members, photosFolderUri, onOpenPerson, spouseId = group.spouse?.id)
+            FamilyGroupCard(
+                title = header,
+                members = members,
+                photosFolderUri = photosFolderUri,
+                onOpenPerson = onOpenPerson,
+                spouseId = group.spouse?.id,
+                footerActionLabel = "Add child",
+                onFooterAction = { onAddChild(group.family.id) },
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (detail.spouseGroups.isEmpty()) {
+                OutlinedButton(onClick = { onAddChild(null) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add child", color = GenGold, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            OutlinedButton(onClick = onAddSpouse, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) {
+                Icon(Icons.Default.Add, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Add spouse", color = GenGold, style = MaterialTheme.typography.labelMedium)
+            }
         }
         if (detail.siblings.isNotEmpty()) {
             FamilyGroupCard("SIBLINGS (${detail.siblings.size})", detail.siblings, photosFolderUri, onOpenPerson)
@@ -579,6 +827,8 @@ private fun FamilyGroupCard(
     photosFolderUri: String?,
     onOpenPerson: (String) -> Unit,
     spouseId: String? = null,
+    footerActionLabel: String? = null,
+    onFooterAction: (() -> Unit)? = null,
 ) {
     val shape = RoundedCornerShape(16.dp)
     Column(
@@ -625,11 +875,31 @@ private fun FamilyGroupCard(
                 if (idx < members.lastIndex) HorizontalDivider(color = GenBorder.copy(alpha = 0.4f))
             }
         }
+        if (footerActionLabel != null && onFooterAction != null) {
+            HorizontalDivider(color = GenBorder.copy(alpha = 0.4f))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onFooterAction)
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(footerActionLabel, color = GenGold, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+            }
+        }
     }
 }
 
 @Composable
-private fun PersonNotesSection(notes: List<GenealogyNote>, onAddNote: () -> Unit) {
+private fun PersonNotesSection(
+    notes: List<GenealogyNote>,
+    onAddNote: () -> Unit,
+    onEditNote: (GenealogyNote) -> Unit,
+    onDeleteNote: (GenealogyNote) -> Unit,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (notes.isEmpty()) {
             Text("No research notes recorded yet.", color = GenMuted, style = MaterialTheme.typography.bodySmall)
@@ -641,9 +911,30 @@ private fun PersonNotesSection(notes: List<GenealogyNote>, onAddNote: () -> Unit
                         .clip(RoundedCornerShape(14.dp))
                         .background(GenSurface)
                         .border(1.dp, GenBorder.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
-                        .padding(14.dp),
+                        .padding(start = 14.dp, top = 12.dp, end = 8.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(note.text, color = GenIvory, style = MaterialTheme.typography.bodySmall, lineHeight = 20.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = note.text,
+                            color = GenIvory,
+                            style = MaterialTheme.typography.bodySmall,
+                            lineHeight = 20.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { onEditNote(note) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Default.Edit, contentDescription = "Edit note", tint = GenMuted, modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(onClick = { onDeleteNote(note) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete note", tint = GenCoral.copy(alpha = 0.85f), modifier = Modifier.size(17.dp))
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -796,22 +1087,187 @@ private fun EditPersonDialog(
 }
 
 @Composable
-private fun AddNoteDialog(onDismiss: () -> Unit, onSave: (String) -> Unit) {
-    var text by remember { mutableStateOf("") }
+private fun NoteEditorDialog(
+    title: String,
+    initialText: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var text by remember(initialText) { mutableStateOf(initialText) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add research note") },
+        title = { Text(title) },
         text = {
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it },
                 label = { Text("Note or source citation") },
                 minLines = 3,
-                maxLines = 8,
+                maxLines = 10,
             )
         },
         confirmButton = {
             TextButton(enabled = text.isNotBlank(), onClick = { onSave(text) }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun EditMarriageDialog(
+    initialDate: String,
+    initialPlace: String,
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> Unit,
+) {
+    var marriageDate by remember(initialDate) { mutableStateOf(initialDate) }
+    var marriagePlace by remember(initialPlace) { mutableStateOf(initialPlace) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit marriage") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = marriageDate,
+                    onValueChange = { marriageDate = it },
+                    label = { Text("Marriage date (e.g. 14 JUN 1998)") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = marriagePlace,
+                    onValueChange = { marriagePlace = it },
+                    label = { Text("Marriage place") },
+                    maxLines = 3,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(marriageDate.trim(), marriagePlace.trim()) }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+private enum class RelativeAddKind(val title: String, val defaultSex: String) {
+    CHILD("Add child", "U"),
+    SPOUSE("Add spouse", "U"),
+    FATHER("Add father", "M"),
+    MOTHER("Add mother", "F"),
+}
+
+@Composable
+private fun AddRelativeDialog(
+    kind: RelativeAddKind,
+    defaultSurname: String,
+    onDismiss: () -> Unit,
+    onSave: (GenealogyPerson, String, String) -> Unit,
+) {
+    var given by remember { mutableStateOf("") }
+    var surname by remember(defaultSurname) { mutableStateOf(defaultSurname) }
+    var sex by remember(kind) { mutableStateOf(kind.defaultSex) }
+    var birthDate by remember { mutableStateOf("") }
+    var birthPlace by remember { mutableStateOf("") }
+    var marriageDate by remember { mutableStateOf("") }
+    var marriagePlace by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(kind.title) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = given,
+                    onValueChange = { given = it },
+                    label = { Text("Given name") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = surname,
+                    onValueChange = { surname = it },
+                    label = { Text("Surname") },
+                    singleLine = true,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Sex", color = GenMuted, style = MaterialTheme.typography.labelMedium)
+                    listOf("M" to "Male", "F" to "Female", "U" to "Unknown").forEach { (code, label) ->
+                        val selected = sex == code
+                        val pillShape = RoundedCornerShape(999.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(pillShape)
+                                .background(if (selected) GenGold else GenSurfaceRaised)
+                                .border(1.dp, if (selected) GenGold else GenBorder, pillShape)
+                                .clickable { sex = code }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) GenBackground else GenIvory,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = birthDate,
+                    onValueChange = { birthDate = it },
+                    label = { Text("Birth date (optional)") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = birthPlace,
+                    onValueChange = { birthPlace = it },
+                    label = { Text("Birth place (optional)") },
+                    singleLine = true,
+                )
+                if (kind == RelativeAddKind.SPOUSE) {
+                    OutlinedTextField(
+                        value = marriageDate,
+                        onValueChange = { marriageDate = it },
+                        label = { Text("Marriage date (optional)") },
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = marriagePlace,
+                        onValueChange = { marriagePlace = it },
+                        label = { Text("Marriage place (optional)") },
+                        singleLine = true,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            val canSave = given.isNotBlank() || surname.isNotBlank()
+            TextButton(
+                enabled = canSave,
+                onClick = {
+                    val bp = parseGedcomDate(birthDate)
+                    val g = given.trim()
+                    val s = surname.trim()
+                    val full = listOf(g, s).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Unknown" }
+                    onSave(
+                        GenealogyPerson(
+                            id = "",
+                            fullName = full,
+                            givenName = g,
+                            surname = s,
+                            sex = sex,
+                            birthDate = birthDate.trim(),
+                            birthYear = bp.year,
+                            birthMonth = bp.month,
+                            birthDay = bp.day,
+                            birthPlace = birthPlace.trim(),
+                        ),
+                        marriageDate.trim(),
+                        marriagePlace.trim(),
+                    )
+                },
+            ) { Text("Add") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )

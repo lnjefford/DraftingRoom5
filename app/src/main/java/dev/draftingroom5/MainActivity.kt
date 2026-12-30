@@ -679,6 +679,7 @@ private fun DraftingRoom5App(window: Window) {
                 document = appDocument,
                 onSwitchWorkspace = navigation::switchWorkspace,
                 onOpenGenealogyOnThisDay = {
+                    dev.draftingroom5.genealogy.GenealogyWorkspaceSession.clearSearch()
                     genealogyInitialTab = dev.draftingroom5.genealogy.GenealogyTab.ON_THIS_DAY
                     navigation.openGenealogyRoot()
                 },
@@ -742,11 +743,13 @@ private fun DraftingRoom5App(window: Window) {
                     onBack = { navigation.back() },
                     onOpenPerson = { id -> navigation.navigate(AppRoute.GenealogyPerson(id)) },
                     onViewInTree = { id ->
+                        dev.draftingroom5.genealogy.GenealogyWorkspaceSession.clearSearch()
                         genealogyTreeRoot = id
                         genealogyInitialTab = dev.draftingroom5.genealogy.GenealogyTab.TREE
                         navigation.openGenealogyRoot()
                     },
                     onOpenReview = {
+                        dev.draftingroom5.genealogy.GenealogyWorkspaceSession.clearSearch()
                         genealogyInitialTab = dev.draftingroom5.genealogy.GenealogyTab.REVIEW
                         navigation.openGenealogyRoot()
                     },

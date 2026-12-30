@@ -100,6 +100,37 @@ internal object GenealogyAiResearchEngine {
             }
         } else {
             fallbackEvaluateLocally(detail.person, findings)
+        }.toMutableList()
+
+        // Always catch deterministic person & marriage-place typos (e.g. '!st Baptist Church' -> '1st Baptist Church')
+        val localTypos = LinkedHashMap(GenealogyGraph.auditPersonTypos(detail.person))
+        detail.spouseGroups.firstOrNull { it.family.marriagePlace.isNotBlank() }?.let { sg ->
+            val rawPlace = sg.family.marriagePlace
+            val cleanPlace = GenealogyGraph.cleanPlaceText(rawPlace)
+            if (cleanPlace != rawPlace && cleanPlace.isNotBlank()) {
+                localTypos["marriagePlace"] = rawPlace to cleanPlace
+            }
+        }
+        val alreadyProposedKeys = evaluated.flatMap { p -> p.proposedChanges.keys().asSequence().toList() }.toSet()
+        val missingTypos = localTypos.filterKeys { it !in alreadyProposedKeys }
+        if (missingTypos.isNotEmpty()) {
+            val changesJson = JSONObject().apply {
+                missingTypos.forEach { (field, pair) -> put(field, pair.second) }
+            }
+            val summary = missingTypos.entries.joinToString("; ") { (field, pair) ->
+                "$field: '${pair.first}' → '${pair.second}'"
+            }
+            evaluated.add(
+                AiValidationProposal(
+                    headline = "Fix ${missingTypos.size} typo${if (missingTypos.size == 1) "" else "s"} in record",
+                    reasoning = summary,
+                    confidence = 95,
+                    sourceName = "Local Typo Audit",
+                    sourceUrl = "",
+                    imageUrl = null,
+                    proposedChanges = changesJson,
+                ),
+            )
         }
 
         val added = saveEvidenceProposals(db, detail.person, evaluated)
@@ -366,13 +397,13 @@ internal object GenealogyAiResearchEngine {
         sb.appendLine("Use Google Search to check public genealogical records (Find A Grave, FamilySearch, WikiTree, US Census, SSDI, obituaries, newspapers) for this person, and cross-check parents/spouses/locations to avoid namesakes.")
         sb.appendLine("NEVER invent facts. Do TWO things:")
         sb.appendLine("1) Propose verified missing or corrected facts/images backed by concrete supporting evidence and source URLs.")
-        sb.appendLine("2) Audit existing name, dates, places, and notes for clear typos, OCR glitches, stray characters (e.g. '2010l', 'Cemetary'), bad spacing, or broken line-wrap splits while strictly preserving historical meaning.")
+        sb.appendLine("2) Audit ALL existing fields — name, birth/death/burial, RECORDED EVENTS (including marriage dates & places like '!st Baptist Church' -> '1st Baptist Church'), and notes — for clear typos, Shift-key glitches, OCR errors, stray characters (e.g. '2010l', 'Cemetary'), bad spacing, or broken line-wrap splits while strictly preserving historical meaning.")
         sb.appendLine()
         appendPersonContext(sb, "TARGET PERSON", detail)
         sb.appendLine()
         sb.appendLine("OPEN ARCHIVE FINDINGS:")
         if (findings.isEmpty()) {
-            sb.appendLine("(None from local archive APIs; use Google Search and the person's existing context/notes.)")
+            sb.appendLine("(None from local archive APIs; use Google Search and the person's existing context/events/notes.)")
         } else {
             findings.forEachIndexed { idx, f ->
                 sb.appendLine("${idx + 1}. [${f.sourceName}] ${f.title}")
@@ -382,8 +413,8 @@ internal object GenealogyAiResearchEngine {
             }
         }
         sb.appendLine()
-        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts (parents, spouse, location, census/obituary/grave details) explaining why this matches or what typo was fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"cleanedNote\": \"\", \"note\": \"\"}]}.")
-        sb.appendLine("Only populate fields that are new or corrected. If nothing can be verified or fixed, return {\"proposals\": []}.")
+        sb.appendLine("Return ONLY raw valid JSON (no markdown prose): {\"proposals\": [{\"headline\": \"short title\", \"reasoning\": \"2-3 sentences citing specific supporting facts or exact typo fixed\", \"confidence\": 85, \"sourceName\": \"...\", \"sourceUrl\": \"...\", \"imageUrl\": \"optional https url\", \"givenName\": \"\", \"surname\": \"\", \"aka\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"marriageDate\": \"\", \"marriagePlace\": \"\", \"mediaTitle\": \"\", \"cleanedNote\": \"\", \"note\": \"\"}]}.")
+        sb.appendLine("Only populate fields that are new or corrected. Leave \"note\" EMPTY for typo/date/place fixes — only put genuine new biographical facts in \"note\", NEVER edit logs. For internal typo fixes, leave \"sourceUrl\" empty and set \"sourceName\" to \"Record Cleanup\".")
         return sb.toString()
     }
 
@@ -413,7 +444,7 @@ internal object GenealogyAiResearchEngine {
         }
         sb.appendLine()
         sb.appendLine("Return ONLY raw valid JSON: {\"proposals\": [{\"headline\": \"e.g. Correct death date to 10 May 2010\", \"reasoning\": \"2-3 sentences explaining the supporting evidence (source, matching spouse/parents/location, why the recorded date was wrong)\", \"confidence\": 88, \"sourceName\": \"e.g. Find A Grave\", \"sourceUrl\": \"https://...\", \"imageUrl\": \"\", \"birthDate\": \"\", \"birthPlace\": \"\", \"deathDate\": \"\", \"deathPlace\": \"\", \"burialDate\": \"\", \"burialPlace\": \"\", \"note\": \"\"}]}.")
-        sb.appendLine("If you could NOT verify a reliable correction from real evidence, return a single entry with confidence 40, empty change fields, and a brief reasoning summarizing what you searched and why it remains unverified.")
+        sb.appendLine("Leave \"note\" empty unless adding a genuinely new biographical fact. If you could NOT verify a reliable correction from real evidence, return a single entry with confidence 40, empty change fields, and a brief reasoning summarizing what you searched and why it remains unverified.")
         return sb.toString()
     }
 
@@ -699,7 +730,9 @@ internal object GenealogyAiResearchEngine {
                 sb.appendLine("- $country: ${"%.1f".format(java.util.Locale.US, pct)}%")
             }
         } else if (ctx.directMatches.isNotEmpty() || ctx.extendedMatches.isNotEmpty()) {
-            sb.appendLine("Found ${ctx.directMatches.size} direct ancestor match(es) and ${ctx.extendedMatches.size} extended tree match(es).")
+            val directWord = if (ctx.directMatches.size == 1) "match" else "matches"
+            val extendedWord = if (ctx.extendedMatches.size == 1) "match" else "matches"
+            sb.appendLine("Found ${ctx.directMatches.size} direct ancestor $directWord and ${ctx.extendedMatches.size} extended tree $extendedWord.")
             ctx.directMatches.take(5).forEach { m ->
                 sb.appendLine("- ${m.fullName} (${m.relationLabel ?: "Direct ancestor"}): ${m.snippet}")
             }
@@ -784,12 +817,16 @@ internal object GenealogyAiResearchEngine {
             }
             val rawUrl = obj.optString("sourceUrl").takeIf { it.startsWith("http") }
             val rawSource = obj.optString("sourceName").takeIf { it.isNotBlank() }
+            val isInternalCleanup = changes.has("cleanedNote") ||
+                headline.contains("typo", ignoreCase = true) ||
+                headline.contains("spelling", ignoreCase = true) ||
+                rawSource.equals("Record Cleanup", ignoreCase = true)
             AiValidationProposal(
                 headline = headline,
                 reasoning = reasoning,
                 confidence = confidence,
-                sourceName = rawSource ?: grounding?.first ?: "Gemini Research",
-                sourceUrl = rawUrl ?: grounding?.second.orEmpty(),
+                sourceName = rawSource ?: if (isInternalCleanup) "Record Cleanup" else (grounding?.first ?: "Gemini Research"),
+                sourceUrl = rawUrl ?: if (isInternalCleanup) "" else grounding?.second.orEmpty(),
                 imageUrl = obj.optString("imageUrl").takeIf { it.startsWith("https://") },
                 proposedChanges = changes,
             )
