@@ -433,36 +433,46 @@ internal object GenealogyExternalArchives {
     private data class FetchedPayload(val finalUrl: String, val contentType: String, val bytes: ByteArray)
 
     private fun httpFetchFollowingRedirects(startUrl: String, maxBytes: Int): FetchedPayload {
-        var currentUrl = startUrl
-        repeat(6) {
-            val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 12_000
-                readTimeout = 18_000
-                requestMethod = "GET"
-                instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
-                setRequestProperty("Accept", "text/html,application/xhtml+xml,application/pdf,image/*,*/*;q=0.8")
-            }
+        var lastErr: Throwable? = null
+        repeat(2) { attempt ->
             try {
-                val code = connection.responseCode
-                if (code in 300..399) {
-                    val loc = connection.getHeaderField("Location")?.takeIf { it.isNotBlank() }
-                        ?: error("Redirect without Location")
-                    currentUrl = URL(URL(currentUrl), loc).toString()
-                    return@repeat
+                var currentUrl = startUrl
+                repeat(6) {
+                    val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 18_000
+                        readTimeout = 25_000
+                        requestMethod = "GET"
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
+                        setRequestProperty("Accept", "text/html,application/xhtml+xml,application/pdf,image/*,*/*;q=0.8")
+                        if (attempt > 0) setRequestProperty("Connection", "close")
+                    }
+                    try {
+                        val code = connection.responseCode
+                        if (code in 300..399) {
+                            val loc = connection.getHeaderField("Location")?.takeIf { it.isNotBlank() }
+                                ?: error("Redirect without Location")
+                            currentUrl = URL(URL(currentUrl), loc).toString()
+                            return@repeat
+                        }
+                        if (code !in 200..299) error("Resource HTTP $code")
+                        val ct = connection.contentType.orEmpty()
+                        val bytes = connection.inputStream.use { stream ->
+                            val data = stream.readNBytes(maxBytes + 1)
+                            if (data.size > maxBytes) data.copyOf(maxBytes) else data
+                        }
+                        return FetchedPayload(currentUrl, ct, bytes)
+                    } finally {
+                        connection.disconnect()
+                    }
                 }
-                if (code !in 200..299) error("Resource HTTP $code")
-                val ct = connection.contentType.orEmpty()
-                val bytes = connection.inputStream.use { stream ->
-                    val data = stream.readNBytes(maxBytes + 1)
-                    if (data.size > maxBytes) data.copyOf(maxBytes) else data
-                }
-                return FetchedPayload(currentUrl, ct, bytes)
-            } finally {
-                connection.disconnect()
+                error("Too many redirects")
+            } catch (err: java.io.IOException) {
+                lastErr = err
+                if (attempt == 0) runCatching { Thread.sleep(900L) }
             }
         }
-        error("Too many redirects")
+        throw (lastErr ?: IllegalStateException("Resource fetch failed"))
     }
 
     /** Pre-filled 1-tap search URLs for major genealogy databases (FamilySearch, Find A Grave, Ancestry, Newspapers.com). */
@@ -510,23 +520,31 @@ internal object GenealogyExternalArchives {
     private fun httpGetText(address: String, limit: Int): String = httpGetBytes(address, limit).toString(Charsets.UTF_8)
 
     private fun httpGetBytes(address: String, limit: Int): ByteArray {
-        val connection = (URL(address).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 12_000
-            readTimeout = 15_000
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "DraftingRoom5-Genealogy/1.0")
-            setRequestProperty("Accept", "application/json,image/*,*/*")
-        }
-        try {
-            if (connection.responseCode !in 200..299) error("Archive HTTP ${connection.responseCode}")
-            return connection.inputStream.use { stream ->
-                val bytes = stream.readNBytes(limit + 1)
-                require(bytes.size <= limit) { "Archive response too large" }
-                bytes
+        var lastErr: Throwable? = null
+        repeat(2) { attempt ->
+            val connection = (URL(address).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "DraftingRoom5-Genealogy/1.0")
+                setRequestProperty("Accept", "application/json,image/*,*/*")
+                if (attempt > 0) setRequestProperty("Connection", "close")
             }
-        } finally {
-            connection.disconnect()
+            try {
+                if (connection.responseCode !in 200..299) error("Archive HTTP ${connection.responseCode}")
+                return connection.inputStream.use { stream ->
+                    val bytes = stream.readNBytes(limit + 1)
+                    require(bytes.size <= limit) { "Archive response too large" }
+                    bytes
+                }
+            } catch (err: java.io.IOException) {
+                lastErr = err
+                if (attempt == 0) runCatching { Thread.sleep(800L) }
+            } finally {
+                connection.disconnect()
+            }
         }
+        throw (lastErr ?: IllegalStateException("Archive request failed"))
     }
 }

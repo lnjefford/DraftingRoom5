@@ -365,4 +365,13 @@ class GenealogyCodecAndGraphTest {
             cleaned,
         )
     }
+
+    @Test fun classifiesRetryableGeminiFailuresAndFormatsErrors() {
+        assertTrue(GenealogyAiResearchEngine.isRetryableGeminiFailure(java.net.SocketTimeoutException("timeout")))
+        assertTrue(GenealogyAiResearchEngine.isRetryableGeminiFailure(java.io.EOFException("Connection reset")))
+        assertTrue(GenealogyAiResearchEngine.isRetryableGeminiFailure(GenealogyAiResearchEngine.GeminiHttpException(503, "unavailable")))
+        assertTrue(!GenealogyAiResearchEngine.isRetryableGeminiFailure(GenealogyAiResearchEngine.GeminiHttpException(401, "bad key")))
+        assertTrue(GenealogyAiResearchEngine.formatAiNetworkError(java.net.SocketTimeoutException("timeout")).contains("retries"))
+        assertTrue(GenealogyAiResearchEngine.formatAiNetworkError(java.net.UnknownHostException("host")).contains("internet"))
+    }
 }

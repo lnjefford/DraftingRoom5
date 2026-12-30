@@ -568,13 +568,34 @@ internal object GenealogyAiResearchEngine {
         return sb.toString()
     }
 
-    private class GeminiHttpException(val code: Int, message: String) : IllegalStateException(message)
+    internal class GeminiHttpException(val code: Int, message: String) : IllegalStateException(message)
+
+    internal fun isRetryableGeminiFailure(err: Throwable): Boolean = when (err) {
+        is GeminiHttpException -> err.code in setOf(408, 500, 502, 503, 504)
+        is java.io.IOException -> true
+        else -> false
+    }
+
+    internal fun formatAiNetworkError(err: Throwable): String {
+        val raw = err.message.orEmpty()
+        return when {
+            err is GeminiHttpException && err.code == 401 -> "Gemini API key was rejected (HTTP 401). Check your key in Genealogy → Settings."
+            err is GeminiHttpException && err.code == 403 -> "Gemini API access denied (HTTP 403). Verify billing and API key permissions."
+            err is GeminiHttpException && err.code == 429 -> "Gemini rate limit reached. Wait a few seconds and try again."
+            err is java.net.UnknownHostException -> "Could not reach Gemini — check your internet or VPN connection."
+            err is java.net.SocketTimeoutException || raw.contains("timeout", ignoreCase = true) ->
+                "Gemini took too long to respond after multiple retries. Check your connection and try again."
+            err is java.io.IOException -> "Connection interrupted while talking to Gemini (${raw.ifBlank { err.javaClass.simpleName }}). Try again."
+            else -> raw.ifBlank { "Gemini request failed." }
+        }
+    }
 
     private fun callGeminiModel(
         apiKey: String,
         modelId: String,
         prompt: String,
         useSearchGrounding: Boolean,
+        forceFreshSocket: Boolean = false,
     ): String {
         val body = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().apply {
@@ -590,12 +611,14 @@ internal object GenealogyAiResearchEngine {
         }
         val endpoint = "$GEMINI_MODELS_BASE/$modelId:generateContent"
         val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 45_000
+            connectTimeout = 25_000
+            readTimeout = if (useSearchGrounding) 90_000 else 60_000
             requestMethod = "POST"
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Accept", "application/json")
             setRequestProperty("x-goog-api-key", apiKey)
+            if (forceFreshSocket) setRequestProperty("Connection", "close")
         }
         return try {
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
@@ -611,6 +634,36 @@ internal object GenealogyAiResearchEngine {
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun callGeminiModelWithRetry(
+        apiKey: String,
+        modelId: String,
+        prompt: String,
+        useSearchGrounding: Boolean,
+        maxAttempts: Int = 3,
+    ): String {
+        val backoffsMs = longArrayOf(1_200L, 2_800L, 5_000L)
+        var lastErr: Throwable? = null
+        for (attempt in 0 until maxAttempts) {
+            try {
+                return callGeminiModel(
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    prompt = prompt,
+                    useSearchGrounding = useSearchGrounding,
+                    forceFreshSocket = attempt > 0,
+                )
+            } catch (err: Throwable) {
+                lastErr = err
+                val shouldRetry = isRetryableGeminiFailure(err) ||
+                    (err is GeminiHttpException && err.code == 429 && !useSearchGrounding && attempt == 0)
+                if (!shouldRetry || attempt >= maxAttempts - 1) throw err
+                val delayMs = backoffsMs.getOrElse(attempt) { 3_000L }
+                runCatching { Thread.sleep(delayMs) }
+            }
+        }
+        throw (lastErr ?: IllegalStateException("Gemini request failed."))
     }
 
     internal fun pickBestGeminiModel(modelsListJson: String): String? {
@@ -638,19 +691,26 @@ internal object GenealogyAiResearchEngine {
     }
 
     private fun discoverAvailableModel(apiKey: String): String? {
-        val connection = (URL(GEMINI_MODELS_BASE).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 12_000
-            readTimeout = 20_000
-            requestMethod = "GET"
-            setRequestProperty("x-goog-api-key", apiKey)
+        repeat(2) { attempt ->
+            val json = runCatching {
+                val connection = (URL(GEMINI_MODELS_BASE).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 20_000
+                    readTimeout = 25_000
+                    requestMethod = "GET"
+                    setRequestProperty("x-goog-api-key", apiKey)
+                    if (attempt > 0) setRequestProperty("Connection", "close")
+                }
+                try {
+                    if (connection.responseCode !in 200..299) null
+                    else connection.inputStream.bufferedReader().use { it.readText() }
+                } finally {
+                    connection.disconnect()
+                }
+            }.getOrNull()
+            if (!json.isNullOrBlank()) return pickBestGeminiModel(json)
+            if (attempt == 0) runCatching { Thread.sleep(1_000L) }
         }
-        val json = try {
-            if (connection.responseCode !in 200..299) return null
-            connection.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            connection.disconnect()
-        }
-        return pickBestGeminiModel(json)
+        return null
     }
 
     private fun callGeminiWithFallback(
@@ -667,11 +727,12 @@ internal object GenealogyAiResearchEngine {
 
         val candidates = (listOfNotNull(cachedWorkingModel) + PREFERRED_MODELS).distinct()
         var lastError: Throwable? = null
+        var groundedTimedOut = false
 
-        fun tryModel(modelId: String): String? {
-            val useGrounding = allowSearchGrounding && (searchGroundingSupported != false)
+        fun tryModel(modelId: String, allowGrounded: Boolean): String? {
+            val useGrounding = allowGrounded && allowSearchGrounding && (searchGroundingSupported != false)
             return try {
-                callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = useGrounding).also {
+                callGeminiModelWithRetry(apiKey, modelId, prompt, useSearchGrounding = useGrounding).also {
                     cachedWorkingModel = modelId
                     if (useGrounding) searchGroundingSupported = true
                 }
@@ -682,31 +743,47 @@ internal object GenealogyAiResearchEngine {
                     useGrounding && (e.code == 429 || e.code == 400 || e.code == 403) -> {
                         // Free-tier Gemini 3.x keys return 429 on google_search grounding while ungrounded works cleanly.
                         try {
-                            callGeminiModel(apiKey, modelId, prompt, useSearchGrounding = false).also {
+                            callGeminiModelWithRetry(apiKey, modelId, prompt, useSearchGrounding = false).also {
                                 cachedWorkingModel = modelId
                                 searchGroundingSupported = false
                             }
                         } catch (ungroundedErr: GeminiHttpException) {
                             lastError = ungroundedErr
-                            if (ungroundedErr.code == 429 || ungroundedErr.code == 404) null else throw ungroundedErr
+                            if (ungroundedErr.code == 429 || ungroundedErr.code == 404 || isRetryableGeminiFailure(ungroundedErr)) null
+                            else throw ungroundedErr
+                        } catch (ioErr: java.io.IOException) {
+                            lastError = ioErr
+                            null
                         }
                     }
-                    e.code == 429 -> null // Quota/rate limit on this model; try next model bucket (e.g. Flash-Lite)
+                    e.code == 429 || isRetryableGeminiFailure(e) -> null // Try next model bucket
                     else -> throw e
                 }
+            } catch (ioErr: java.io.IOException) {
+                lastError = ioErr
+                if (useGrounding) groundedTimedOut = true
+                null // Try next fallback model (or ungrounded fallback below)
             }
         }
 
         for (modelId in candidates) {
-            tryModel(modelId)?.let { return it }
+            tryModel(modelId, allowGrounded = true)?.let { return it }
+        }
+
+        // If grounded web search timed out across preferred models, retry once ungrounded so the user still gets an answer
+        if (groundedTimedOut && allowSearchGrounding) {
+            for (modelId in candidates.take(2)) {
+                tryModel(modelId, allowGrounded = false)?.let { return it }
+            }
         }
 
         // All preferred models unavailable — dynamically discover an available Flash model for this key
         val discovered = runCatching { discoverAvailableModel(apiKey) }.getOrNull()
         if (discovered != null && discovered !in candidates) {
-            tryModel(discovered)?.let { return it }
+            tryModel(discovered, allowGrounded = !groundedTimedOut)?.let { return it }
         }
-        throw (lastError ?: IllegalStateException("No compatible Gemini model found for this API key."))
+        val err = lastError ?: IllegalStateException("No compatible Gemini model found for this API key.")
+        throw IllegalStateException(formatAiNetworkError(err), err)
     }
 
     /** Answers a natural-language question about the user's family tree using exact pedigree math, direct-ancestor notes, and FTS4 matches. */
