@@ -2051,7 +2051,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             val mediaSourceType = if (proposal.sourceName.contains("(PC)")) {
                 MediaSourceType.ROOTSMAGIC_SYNC
             } else {
-                MediaSourceType.WEB_RESEARCH
+                MediaSourceType.AI_ARCHIVE
             }
             val sha = runCatching {
                 val f = File(proposal.capturedImagePath)
