@@ -194,6 +194,24 @@ export default function App() {
     }
   }, [treeRootId, session?.allowed, session?.syncStatus?.loaded, loadTree]);
 
+  // If the backend is still finishing a cold-start Drive sync, re-check automatically
+  useEffect(() => {
+    const state = session?.syncStatus?.syncState;
+    if (!session?.allowed || session.syncStatus?.loaded || (state !== 'syncing' && state !== 'idle')) {
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      const info = await loadSession();
+      if (info?.syncStatus?.loaded) {
+        await loadTree(info.profile?.homePersonId || null);
+        if (info.profile?.homePersonId) {
+          loadStories();
+        }
+      }
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [session?.allowed, session?.syncStatus?.loaded, session?.syncStatus?.syncState, loadSession, loadTree, loadStories]);
+
   // Instant debounced people search
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -385,22 +403,43 @@ export default function App() {
         <AdminPanel onBack={() => setAdminOpen(false)} onSyncCompleted={handleRefreshAfterAdmin} />
       ) : !treeLoaded ? (
         <div className="section-stack">
-          <div className="card-featured" style={{ textAlign: 'center', padding: 28 }}>
-            <div className="eyebrow">FAMILY ARCHIVE SYNC</div>
-            <h2 className="brand-title" style={{ fontSize: '1.6rem', marginTop: 6 }}>
-              Waiting for Family Tree Backup
-            </h2>
-            <p className="muted" style={{ maxWidth: 460, margin: '8px auto 16px', fontSize: '0.9rem', lineHeight: 1.55 }}>
-              {session?.isOwner
-                ? 'Open Owner Admin to connect your Google Drive backup file or upload DraftingRoom5-Genealogy-Backup.gdz.'
-                : 'The family tree owner is finishing initial backup sync. Check back shortly!'}
-            </p>
-            {session?.isOwner && (
-              <button type="button" className="btn-gold" onClick={() => setAdminOpen(true)}>
-                <Settings size={16} /> Open Owner Admin
-              </button>
-            )}
-          </div>
+          {session?.syncStatus?.syncState === 'syncing' || session?.syncStatus?.syncState === 'idle' ? (
+            <div className="card-featured" style={{ textAlign: 'center', padding: 32 }}>
+              <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 14 }}>
+                <div className="spinner" style={{ width: 26, height: 26 }} />
+              </div>
+              <div className="eyebrow">FAMILY ARCHIVE SYNC</div>
+              <h2 className="brand-title" style={{ fontSize: '1.55rem', marginTop: 6 }}>
+                Loading Family Tree…
+              </h2>
+              <p className="muted" style={{ maxWidth: 420, margin: '8px auto 0', fontSize: '0.88rem', lineHeight: 1.55 }}>
+                Syncing the latest backup from Google Drive. This takes just a few seconds.
+              </p>
+            </div>
+          ) : (
+            <div className="card-featured" style={{ textAlign: 'center', padding: 28 }}>
+              <div className="eyebrow">FAMILY ARCHIVE SYNC</div>
+              <h2 className="brand-title" style={{ fontSize: '1.6rem', marginTop: 6 }}>
+                Waiting for Family Tree Backup
+              </h2>
+              <p className="muted" style={{ maxWidth: 460, margin: '8px auto 16px', fontSize: '0.9rem', lineHeight: 1.55 }}>
+                {session?.isOwner
+                  ? session.syncStatus?.lastSyncError ||
+                    'Open Owner Admin to connect your Google Drive backup file or upload DraftingRoom5-Genealogy-Backup.gdz.'
+                  : 'The family tree is temporarily unavailable while syncing. Tap Retry below in a moment.'}
+              </p>
+              <div style={{ display: 'flex', justifyContent: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <button type="button" className="btn-outline" onClick={handleRefreshAfterAdmin}>
+                  Retry sync
+                </button>
+                {session?.isOwner && (
+                  <button type="button" className="btn-gold" onClick={() => setAdminOpen(true)}>
+                    <Settings size={16} /> Open Owner Admin
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       ) : activePersonId ? (
         <PersonProfileView

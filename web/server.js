@@ -245,6 +245,32 @@ async function incrementUsage(uid, dateIso, field) {
   });
 }
 
+let startupBootstrapPromise = null;
+let lastColdRetryAtMillis = 0;
+
+async function ensureTreeReady(driveFileId = null) {
+  if (syncManager.getStore()) return syncManager.getStore();
+  if (startupBootstrapPromise) {
+    await startupBootstrapPromise;
+    if (syncManager.getStore()) return syncManager.getStore();
+  }
+  if (syncManager.syncInFlight) {
+    await syncManager.syncInFlight;
+    return syncManager.getStore();
+  }
+  const now = Date.now();
+  if (now - lastColdRetryAtMillis >= 15000) {
+    lastColdRetryAtMillis = now;
+    try {
+      const targetId = driveFileId || (await getSiteConfig()).driveFileId;
+      await syncManager.syncFromDrive(targetId, { force: false });
+    } catch (err) {
+      console.error('On-demand Drive sync retry error:', err);
+    }
+  }
+  return syncManager.getStore();
+}
+
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
@@ -268,6 +294,7 @@ app.get('/api/session', requireAuth, async (req, res) => {
       return;
     }
 
+    await ensureTreeReady(config.driveFileId);
     const profile = await getMemberProfile(req.user.uid);
     const dateIso = todayIsoDate();
     const usageToday = await getTodayUsage(req.user.uid, dateIso);
@@ -297,7 +324,7 @@ app.get('/api/session', requireAuth, async (req, res) => {
 // Save "Who am I?" selection
 app.post('/api/profile/home', requireAuth, requireAllowed, async (req, res) => {
   try {
-    const store = syncManager.getStore();
+    const store = await ensureTreeReady();
     if (!store) {
       res.status(503).json({ error: 'The family tree is still syncing from Google Drive.' });
       return;
@@ -327,7 +354,7 @@ app.post('/api/profile/home', requireAuth, requireAllowed, async (req, res) => {
 // 3-generation pedigree + focus detail for Tree tab
 app.get('/api/tree', requireAuth, requireAllowed, async (req, res) => {
   try {
-    const store = syncManager.getStore();
+    const store = await ensureTreeReady();
     if (!store) {
       res.json({ loaded: false, syncStatus: syncManager.getStatus() });
       return;
@@ -364,7 +391,7 @@ app.get('/api/tree', requireAuth, requireAllowed, async (req, res) => {
 // Instant people search
 app.get('/api/search', requireAuth, requireAllowed, async (req, res) => {
   try {
-    const store = syncManager.getStore();
+    const store = await ensureTreeReady();
     if (!store) {
       res.json({ results: [], loaded: false });
       return;
@@ -382,7 +409,7 @@ app.get('/api/search', requireAuth, requireAllowed, async (req, res) => {
 // Full read-only person detail + relationship from signed-in family member
 app.get('/api/person/:id', requireAuth, requireAllowed, async (req, res) => {
   try {
-    const store = syncManager.getStore();
+    const store = await ensureTreeReady();
     if (!store) {
       res.status(503).json({ error: 'Family tree has not loaded yet.' });
       return;
@@ -409,8 +436,8 @@ app.get('/api/person/:id', requireAuth, requireAllowed, async (req, res) => {
 });
 
 // Authenticated media serving (extracted portraits & photos from .gdz)
-app.get('/api/media/:fileName', requireAuth, requireAllowed, (req, res) => {
-  const store = syncManager.getStore();
+app.get('/api/media/:fileName', requireAuth, requireAllowed, async (req, res) => {
+  const store = await ensureTreeReady();
   if (!store) {
     res.status(404).end();
     return;
@@ -427,8 +454,8 @@ app.get('/api/media/:fileName', requireAuth, requireAllowed, (req, res) => {
 });
 
 // Authenticated archived source reader content
-app.get('/api/source/:id/content', requireAuth, requireAllowed, (req, res) => {
-  const store = syncManager.getStore();
+app.get('/api/source/:id/content', requireAuth, requireAllowed, async (req, res) => {
+  const store = await ensureTreeReady();
   if (!store) {
     res.status(404).json({ error: 'Tree not loaded.' });
     return;
@@ -471,7 +498,7 @@ app.get('/api/source/:id/content', requireAuth, requireAllowed, (req, res) => {
 // AI Tree Question Answering
 app.post('/api/ai/ask', requireAuth, requireAllowed, async (req, res) => {
   try {
-    const store = syncManager.getStore();
+    const store = await ensureTreeReady();
     if (!store) {
       res.status(503).json({ error: 'Family tree has not loaded yet.' });
       return;
@@ -555,7 +582,7 @@ app.get('/api/stories', requireAuth, requireAllowed, async (req, res) => {
       .sort((a, b) => (b.createdAtMillis || 0) - (a.createdAtMillis || 0));
 
     const dateIso = todayIsoDate();
-    const store = syncManager.getStore();
+    const store = await ensureTreeReady();
     const profile = await getMemberProfile(req.user.uid);
     const hasToday = stories.some((s) => s.storyDate === dateIso);
 
@@ -586,7 +613,7 @@ app.get('/api/stories', requireAuth, requireAllowed, async (req, res) => {
 // Generate an extra personalized story
 app.post('/api/stories/generate', requireAuth, requireAllowed, async (req, res) => {
   try {
-    const store = syncManager.getStore();
+    const store = await ensureTreeReady();
     if (!store) {
       res.status(503).json({ error: 'Family tree has not loaded yet.' });
       return;
@@ -817,16 +844,20 @@ app.get('*', (req, res, next) => {
 const port = Number(process.env.PORT || 8080);
 const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 
-app.listen(port, host, async () => {
+app.listen(port, host, () => {
   console.log(`DraftingRoom5 Genealogy listening on http://localhost:${port}`);
-  try {
-    await ensureOwnerAllowlisted();
-    await syncManager.loadFromLocalCacheIfPresent();
-    const config = await getSiteConfig();
-    await syncManager.syncFromDrive(config.driveFileId, { force: false });
-  } catch (err) {
-    console.error('Startup bootstrap warning:', err);
-  }
+  startupBootstrapPromise = (async () => {
+    try {
+      await ensureOwnerAllowlisted();
+      await syncManager.loadFromLocalCacheIfPresent();
+      const config = await getSiteConfig();
+      await syncManager.syncFromDrive(config.driveFileId, { force: false });
+    } catch (err) {
+      console.error('Startup bootstrap warning:', err);
+    } finally {
+      startupBootstrapPromise = null;
+    }
+  })();
 
   setInterval(async () => {
     try {
