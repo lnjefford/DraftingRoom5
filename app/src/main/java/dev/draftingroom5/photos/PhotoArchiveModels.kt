@@ -1,0 +1,960 @@
+package dev.draftingroom5.photos
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+internal enum class PhotoSourceMode(val label: String) {
+    BULK_ARCHIVE("Bulk import all"),
+    TRIAGE("Review keepers"),
+}
+
+internal enum class PhotoLocationKind(val label: String) {
+    GOOGLE_DRIVE_FOLDER("Google Drive folder"),
+    DEVICE_FOLDER("Phone folder (SAF)"),
+}
+
+internal enum class PhotoMediaType(val label: String) {
+    PHOTO("Photo"),
+    VIDEO("Video"),
+}
+
+internal enum class PhotoTriageDecision {
+    PENDING,
+    KEEP,
+    SKIP,
+}
+
+internal data class ArchiveStorageTarget(
+    val locationKind: PhotoLocationKind = PhotoLocationKind.GOOGLE_DRIVE_FOLDER,
+    val folderRef: String = "",
+    val folderName: String = "Family Photos Archive",
+) {
+    val isConfigured: Boolean get() = folderRef.isNotBlank()
+}
+
+internal data class PhotoIntakeSource(
+    val id: String = UUID.randomUUID().toString(),
+    val label: String,
+    val locationKind: PhotoLocationKind = PhotoLocationKind.GOOGLE_DRIVE_FOLDER,
+    val folderRef: String = "",
+    val folderName: String = "",
+    val mode: PhotoSourceMode = PhotoSourceMode.TRIAGE,
+    val startDateIso: String = "",
+    val enabled: Boolean = true,
+    val lastScannedAtMillis: Long = 0L,
+    val lastTakeoutRenewedIso: String = "",
+    val processedZipKeys: Set<String> = emptySet(),
+    val pendingTrashZipIds: Set<String> = emptySet(),
+) {
+    val isConfigured: Boolean get() = folderRef.isNotBlank()
+}
+
+internal data class PhotoArchiveConfig(
+    val archiveTarget: ArchiveStorageTarget = ArchiveStorageTarget(),
+    val sources: List<PhotoIntakeSource> = emptyList(),
+    val lastIndexSyncedAtMillis: Long = 0L,
+    val annualTakeoutReminderEnabled: Boolean = true,
+)
+
+internal data class PhotoPublishRecord(
+    val provider: String,
+    val externalId: String,
+    val albumName: String = "",
+    val publishedAtMillis: Long = 0L,
+)
+
+internal data class TakeoutSidecarMetadata(
+    val title: String = "",
+    val description: String = "",
+    val takenAtMillis: Long? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val people: List<String> = emptyList(),
+)
+
+internal data class PhotoIntakeItem(
+    val id: String = UUID.randomUUID().toString(),
+    val sha256: String,
+    val sourceId: String,
+    val sourceLabel: String,
+    val sourceZipKey: String,
+    val sourceZipName: String,
+    val zipEntryPath: String,
+    val originalFileName: String,
+    val mimeType: String,
+    val mediaType: PhotoMediaType,
+    val sizeBytes: Long,
+    val takenAtMillis: Long,
+    val takenDateIso: String,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val locationLabel: String = "",
+    val googleDescription: String = "",
+    val takeoutAlbumName: String = "",
+    val peopleTags: List<String> = emptyList(),
+    val suggestedAlbumTitle: String = "",
+    val aiCaption: String = "",
+    val aiTags: List<String> = emptyList(),
+    val cachedThumbPath: String = "",
+    val decision: PhotoTriageDecision = PhotoTriageDecision.PENDING,
+    val assignedAlbumId: String = "",
+    val assignedAlbumTitle: String = "",
+    val userCaption: String = "",
+    val userTags: List<String> = emptyList(),
+) {
+    val effectiveCaption: String
+        get() = userCaption.ifBlank { aiCaption.ifBlank { googleDescription } }
+
+    val effectiveTags: List<String>
+        get() = (userTags + aiTags).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+}
+
+internal data class ArchivedPhotoRecord(
+    val id: String = UUID.randomUUID().toString(),
+    val sha256: String,
+    val archiveRelPath: String,
+    val archiveFileRef: String = "",
+    val originalFileName: String,
+    val mimeType: String,
+    val mediaType: PhotoMediaType,
+    val sizeBytes: Long,
+    val takenAtMillis: Long,
+    val takenDateIso: String,
+    val sourceLabel: String,
+    val albumId: String,
+    val albumTitle: String,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val locationLabel: String = "",
+    val caption: String = "",
+    val tags: List<String> = emptyList(),
+    val peopleTags: List<String> = emptyList(),
+    val aiSummary: String = "",
+    val cachedThumbPath: String = "",
+    val addedAtMillis: Long = System.currentTimeMillis(),
+    val publishedTo: Map<String, PhotoPublishRecord> = emptyMap(),
+)
+
+internal data class PhotoAlbumRecord(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val folderName: String,
+    val year: Int,
+    val startDateIso: String = "",
+    val endDateIso: String = "",
+    val locationSummary: String = "",
+    val notesMarkdown: String = "",
+    val tags: List<String> = emptyList(),
+    val coverPhotoId: String = "",
+    val archiveFolderRef: String = "",
+    val updatedAtMillis: Long = System.currentTimeMillis(),
+)
+
+internal data class PhotoArchiveIndex(
+    val schemaVersion: Int = 1,
+    val updatedAtMillis: Long = System.currentTimeMillis(),
+    val albums: List<PhotoAlbumRecord> = emptyList(),
+    val photos: List<ArchivedPhotoRecord> = emptyList(),
+    val skippedHashes: Set<String> = emptySet(),
+) {
+    fun knownArchivedHashes(): Set<String> = photos.mapTo(HashSet()) { it.sha256 }
+}
+
+internal data class AiAlbumSuggestion(
+    val id: String = UUID.randomUUID().toString(),
+    val suggestedTitle: String,
+    val dateRangeLabel: String,
+    val locationHint: String = "",
+    val summary: String = "",
+    val tags: List<String> = emptyList(),
+    val itemIds: List<String> = emptyList(),
+    val usedGemini: Boolean = false,
+)
+
+internal data class PhotoAiAnalysis(
+    val caption: String,
+    val tags: List<String>,
+    val locationHint: String = "",
+    val usedGemini: Boolean = true,
+)
+
+internal data class PhotoArchiveSearchAnswer(
+    val answer: String,
+    val matchedPhotoIds: List<String> = emptyList(),
+    val matchedAlbumIds: List<String> = emptyList(),
+    val usedGemini: Boolean = false,
+    val error: String? = null,
+)
+
+internal data class TakeoutScanSummary(
+    val sourceLabel: String,
+    val zipsScanned: Int = 0,
+    val itemsQueued: Int = 0,
+    val itemsBulkArchived: Int = 0,
+    val skippedBeforeCutoff: Int = 0,
+    val skippedDuplicates: Int = 0,
+    val error: String? = null,
+)
+
+internal data class ArchiveCommitSummary(
+    val archivedCount: Int = 0,
+    val skippedCount: Int = 0,
+    val failedCount: Int = 0,
+    val albumsUpdated: Int = 0,
+    val error: String? = null,
+)
+
+// ── Pure helpers & codecs ─────────────────────────────────────────────────────
+
+internal object PhotoArchiveCodec {
+
+    const val INDEX_FILE_NAME = "index.json"
+    const val ALBUM_JSON_FILE_NAME = "album.json"
+    const val ALBUM_MD_FILE_NAME = "album.md"
+
+    private val PHOTO_EXTENSIONS = setOf(
+        "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff", "avif", "dng", "raw", "arw", "cr2", "nef",
+    )
+    private val VIDEO_EXTENSIONS = setOf(
+        "mp4", "mov", "m4v", "3gp", "mkv", "webm", "avi", "mts", "m2ts",
+    )
+    private val AUTO_YEAR_FOLDER_REGEX = Regex("^Photos from (19|20)\\d{2}$", RegexOption.IGNORE_CASE)
+    private val FILENAME_DATE_REGEX = Regex("((?:19|20)\\d{2})[-_]?([01]\\d)[-_]?([0-3]\\d)(?:[-_T]([0-2]\\d)([0-5]\\d)([0-5]\\d))?")
+    private val UTC_FILE_TIMESTAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss", Locale.US).withZone(ZoneOffset.UTC)
+    private val UTC_ISO_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US).withZone(ZoneOffset.UTC)
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) sb.append(String.format(Locale.US, "%02x", b))
+        return sb.toString()
+    }
+
+    fun mediaTypeForFileName(fileName: String): PhotoMediaType? {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return when {
+            ext in PHOTO_EXTENSIONS -> PhotoMediaType.PHOTO
+            ext in VIDEO_EXTENSIONS -> PhotoMediaType.VIDEO
+            else -> null
+        }
+    }
+
+    fun mimeTypeForFileName(fileName: String): String {
+        return when (fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "avif" -> "image/avif"
+            "tif", "tiff" -> "image/tiff"
+            "dng" -> "image/x-adobe-dng"
+            "mp4" -> "video/mp4"
+            "mov" -> "video/quicktime"
+            "m4v" -> "video/x-m4v"
+            "3gp" -> "video/3gpp"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            else -> if (mediaTypeForFileName(fileName) == PhotoMediaType.VIDEO) "video/mp4" else "image/jpeg"
+        }
+    }
+
+    fun isIgnoredTakeoutEntry(entryPath: String): Boolean {
+        val normalized = entryPath.replace('\\', '/')
+        val segments = normalized.split('/').filter { it.isNotBlank() }
+        if (segments.isEmpty()) return true
+        if (segments.any { it.equals("Trash", ignoreCase = true) || it.equals("Bin", ignoreCase = true) || it.equals("__MACOSX", ignoreCase = true) }) {
+            return true
+        }
+        val fileName = segments.last()
+        if (fileName.startsWith(".") || fileName.startsWith("._")) return true
+        return false
+    }
+
+    /**
+     * Extracts a user-created album name from a Google Takeout entry path.
+     * Returns empty string for automatic year folders ("Photos from 2026") or root folders.
+     */
+    fun extractTakeoutAlbumName(entryPath: String): String {
+        val normalized = entryPath.replace('\\', '/').trim('/')
+        val segments = normalized.split('/').filter { it.isNotBlank() }
+        if (segments.size < 2) return ""
+        val parent = segments[segments.size - 2].trim()
+        if (parent.equals("Google Photos", ignoreCase = true) ||
+            parent.equals("Takeout", ignoreCase = true) ||
+            parent.equals("Archive", ignoreCase = true) ||
+            parent.equals("Untitled", ignoreCase = true) ||
+            AUTO_YEAR_FOLDER_REGEX.matches(parent)
+        ) {
+            return ""
+        }
+        return parent
+    }
+
+    /**
+     * Parses a Google Takeout per-media JSON sidecar (.json or .supplemental-metadata.json).
+     */
+    fun parseTakeoutMetadataJson(rawJson: String): TakeoutSidecarMetadata? = runCatching {
+        val obj = JSONObject(rawJson)
+        val takenSec = obj.optJSONObject("photoTakenTime")?.optString("timestamp")?.toLongOrNull()
+            ?: obj.optJSONObject("creationTime")?.optString("timestamp")?.toLongOrNull()
+        val geo = obj.optJSONObject("geoDataExif")
+            ?.takeIf { hasNonZeroGeo(it) }
+            ?: obj.optJSONObject("geoData")?.takeIf { hasNonZeroGeo(it) }
+        val lat = geo?.optDouble("latitude")?.takeIf { !it.isNaN() }
+        val lon = geo?.optDouble("longitude")?.takeIf { !it.isNaN() }
+        val people = mutableListOf<String>()
+        val peopleArr = obj.optJSONArray("people")
+        if (peopleArr != null) {
+            for (i in 0 until peopleArr.length()) {
+                val name = peopleArr.optJSONObject(i)?.optString("name").orEmpty().trim()
+                if (name.isNotBlank()) people.add(name)
+            }
+        }
+        TakeoutSidecarMetadata(
+            title = obj.optString("title").trim(),
+            description = obj.optString("description").trim(),
+            takenAtMillis = takenSec?.takeIf { it > 0L }?.times(1000L),
+            latitude = lat,
+            longitude = lon,
+            people = people.distinct(),
+        )
+    }.getOrNull()
+
+    private fun hasNonZeroGeo(geo: JSONObject): Boolean {
+        val lat = geo.optDouble("latitude", 0.0)
+        val lon = geo.optDouble("longitude", 0.0)
+        return !lat.isNaN() && !lon.isNaN() && (lat != 0.0 || lon != 0.0)
+    }
+
+    /**
+     * Matches a Google Takeout media entry path against all JSON sidecar paths in the same directory.
+     * Handles standard .json, .supplemental-metadata.json, 46-char truncated sidecar names,
+     * "(1)" duplicate numbering swaps, and "-edited" suffixes.
+     */
+    fun matchTakeoutSidecarPath(
+        mediaEntryPath: String,
+        jsonPathsByLower: Map<String, String>,
+    ): String? {
+        val normalized = mediaEntryPath.replace('\\', '/')
+        val dir = normalized.substringBeforeLast('/', "")
+        val fileName = normalized.substringAfterLast('/')
+        val prefix = if (dir.isEmpty()) "" else "$dir/"
+
+        fun probe(candidateFileName: String): String? =
+            jsonPathsByLower[(prefix + candidateFileName).lowercase(Locale.ROOT)]
+
+        // 1. Direct exact matches (legacy .json and 2024+ .supplemental-metadata.json)
+        probe("$fileName.supplemental-metadata.json")?.let { return it }
+        probe("$fileName.json")?.let { return it }
+
+        // 2. Truncated ".supplemental-metadata" suffixes that Google Takeout emits for long names
+        val supplementalVariants = listOf(
+            ".supplemental-metadat.json",
+            ".supplemental-metada.json",
+            ".supplemental-metad.json",
+            ".supplemental-meta.json",
+            ".supplemental-met.json",
+            ".supplemental-me.json",
+            ".supplemental-m.json",
+            ".supplemental-.json",
+            ".supplemental.json",
+            ".supplementa.json",
+            ".supplement.json",
+            ".supplemen.json",
+            ".suppleme.json",
+            ".supplem.json",
+            ".supple.json",
+            ".suppl.json",
+            ".supp.json",
+            ".sup.json",
+            ".su.json",
+            ".s.json",
+        )
+        for (suffix in supplementalVariants) {
+            probe(fileName + suffix)?.let { return it }
+        }
+
+        // 3. Google Takeout truncates combined stem to ~46 chars before ".json"
+        if (fileName.length > 46) {
+            probe(fileName.take(46) + ".json")?.let { return it }
+        }
+        val dotIdx = fileName.lastIndexOf('.')
+        val stem = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
+        val ext = if (dotIdx > 0) fileName.substring(dotIdx) else ""
+
+        // 4. Duplicate suffix swap: "IMG_1234(1).jpg" -> "IMG_1234.jpg.supplemental-metadata(1).json" or "IMG_1234.jpg(1).json"
+        val dupMatch = Regex("^(.*)\\((\\d+)\\)$").find(stem)
+        if (dupMatch != null) {
+            val baseStem = dupMatch.groupValues[1]
+            val num = dupMatch.groupValues[2]
+            val baseFile = baseStem + ext
+            probe("$baseFile.supplemental-metadata($num).json")?.let { return it }
+            probe("$baseFile($num).json")?.let { return it }
+            probe("$baseFile.supplemental-metadata.json")?.let { return it }
+            probe("$baseFile.json")?.let { return it }
+        }
+
+        // 5. Edited copy fallback: "IMG_1234-edited.jpg" -> "IMG_1234.jpg.supplemental-metadata.json"
+        if (stem.endsWith("-edited", ignoreCase = true)) {
+            val origFile = stem.dropLast("-edited".length) + ext
+            probe("$origFile.supplemental-metadata.json")?.let { return it }
+            probe("$origFile.json")?.let { return it }
+        }
+
+        return null
+    }
+
+    /**
+     * Resolves capture timestamp in priority order:
+     * 1) Takeout sidecar photoTakenTime
+     * 2) Filename timestamp (PXL_20260714_152210, IMG_20260714_152210, 2026-07-14)
+     * 3) ZIP entry modification time
+     * 4) Fallback now
+     */
+    fun resolveTakenAtMillis(
+        sidecar: TakeoutSidecarMetadata?,
+        fileName: String,
+        zipModifiedMillis: Long?,
+        fallbackNowMillis: Long = System.currentTimeMillis(),
+    ): Long {
+        sidecar?.takenAtMillis?.takeIf { it > 0L }?.let { return it }
+        parseDateFromFileName(fileName)?.let { return it }
+        zipModifiedMillis?.takeIf { it > 946_684_800_000L }?.let { return it } // after 2000-01-01
+        return fallbackNowMillis
+    }
+
+    fun parseDateFromFileName(fileName: String): Long? {
+        val m = FILENAME_DATE_REGEX.find(fileName) ?: return null
+        val y = m.groupValues[1].toIntOrNull() ?: return null
+        val mo = m.groupValues[2].toIntOrNull() ?: return null
+        val d = m.groupValues[3].toIntOrNull() ?: return null
+        val h = m.groupValues[4].toIntOrNull() ?: 12
+        val mi = m.groupValues[5].toIntOrNull() ?: 0
+        val s = m.groupValues[6].toIntOrNull() ?: 0
+        return runCatching {
+            LocalDate.of(y, mo, d).atTime(h.coerceIn(0, 23), mi.coerceIn(0, 59), s.coerceIn(0, 59))
+                .toInstant(ZoneOffset.UTC).toEpochMilli()
+        }.getOrNull()
+    }
+
+    fun toIsoDate(epochMillis: Long): String = UTC_ISO_DATE.format(Instant.ofEpochMilli(epochMillis))
+
+    fun parseStartDate(startDateIso: String?): LocalDate? {
+        val clean = startDateIso?.trim().orEmpty()
+        if (clean.isBlank()) return null
+        return runCatching { LocalDate.parse(clean) }.getOrNull()
+    }
+
+    fun isOnOrAfterStartDate(takenAtMillis: Long, startDateIso: String?): Boolean {
+        val cutoff = parseStartDate(startDateIso) ?: return true
+        val itemDate = Instant.ofEpochMilli(takenAtMillis).atZone(ZoneOffset.UTC).toLocalDate()
+        return !itemDate.isBefore(cutoff)
+    }
+
+    fun sanitizeFolderSegment(raw: String, fallback: String = "Archive"): String {
+        val cleaned = raw.trim()
+            .replace(Regex("[\\\\/:*?\"<>|]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(80)
+        return cleaned.ifBlank { fallback }
+    }
+
+    fun buildAlbumFolderName(year: Int, title: String, startDateIso: String = ""): String {
+        val safeTitle = sanitizeFolderSegment(title, fallback = "$year Highlights")
+        if (safeTitle.startsWith("$year")) return safeTitle
+        val ymPrefix = if (startDateIso.length >= 7 && startDateIso.startsWith("$year-")) {
+            startDateIso.substring(0, 7)
+        } else {
+            year.toString()
+        }
+        return sanitizeFolderSegment("$ymPrefix $safeTitle", fallback = "$ymPrefix Highlights")
+    }
+
+    fun buildCanonicalArchiveFileName(takenAtMillis: Long, originalFileName: String): String {
+        val cleanOrig = sanitizeFolderSegment(originalFileName, fallback = "photo.jpg")
+            .replace(' ', '_')
+        val prefix = UTC_FILE_TIMESTAMP.format(Instant.ofEpochMilli(takenAtMillis))
+        return if (cleanOrig.startsWith(prefix.take(10))) cleanOrig else "${prefix}_$cleanOrig"
+    }
+
+    fun defaultMonthlyAlbumTitle(takenDateIso: String): Pair<Int, String> {
+        val date = runCatching { LocalDate.parse(takenDateIso) }.getOrElse { LocalDate.now(ZoneOffset.UTC) }
+        val monthName = date.month.name.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) }
+        return date.year to "$monthName ${date.year}"
+    }
+
+    fun renderAlbumMarkdown(album: PhotoAlbumRecord, photos: List<ArchivedPhotoRecord>): String {
+        val sorted = photos.sortedBy { it.takenAtMillis }
+        return buildString {
+            appendLine("# ${album.title}")
+            appendLine()
+            val dateLine = when {
+                album.startDateIso.isNotBlank() && album.endDateIso.isNotBlank() && album.startDateIso != album.endDateIso ->
+                    "${album.startDateIso} to ${album.endDateIso}"
+                album.startDateIso.isNotBlank() -> album.startDateIso
+                else -> album.year.toString()
+            }
+            appendLine("- **Dates:** $dateLine")
+            if (album.locationSummary.isNotBlank()) appendLine("- **Location:** ${album.locationSummary}")
+            val photoWord = if (sorted.size == 1) "item" else "items"
+            appendLine("- **Archived:** ${sorted.size} $photoWord")
+            if (album.tags.isNotEmpty()) appendLine("- **Tags:** ${album.tags.joinToString(", ")}")
+            appendLine()
+            if (album.notesMarkdown.isNotBlank()) {
+                appendLine("## Notes")
+                appendLine()
+                appendLine(album.notesMarkdown.trim())
+                appendLine()
+            }
+            if (sorted.isNotEmpty()) {
+                appendLine("## Photos and Videos")
+                appendLine()
+                for (p in sorted) {
+                    val fileName = p.archiveRelPath.substringAfterLast('/')
+                    val parts = mutableListOf<String>()
+                    if (p.takenDateIso.isNotBlank()) parts.add(p.takenDateIso)
+                    if (p.locationLabel.isNotBlank()) parts.add(p.locationLabel)
+                    if (p.caption.isNotBlank()) parts.add(p.caption)
+                    if (p.peopleTags.isNotEmpty()) parts.add("People: ${p.peopleTags.joinToString(", ")}")
+                    if (p.tags.isNotEmpty()) parts.add("Tags: ${p.tags.joinToString(", ")}")
+                    val detail = if (parts.isEmpty()) "" else " — ${parts.joinToString(" · ")}"
+                    appendLine("- `$fileName`$detail")
+                }
+            }
+        }
+    }
+
+    fun encodeAlbumJson(album: PhotoAlbumRecord, photos: List<ArchivedPhotoRecord>): String {
+        val obj = JSONObject().apply {
+            put("schemaVersion", 1)
+            put("album", encodeAlbumRecord(album))
+            put("photos", JSONArray().apply {
+                photos.sortedBy { it.takenAtMillis }.forEach { put(encodeArchivedPhoto(it)) }
+            })
+        }
+        return obj.toString(2)
+    }
+
+    fun encodeArchiveIndex(index: PhotoArchiveIndex): String {
+        val obj = JSONObject().apply {
+            put("schemaVersion", index.schemaVersion)
+            put("updatedAtMillis", index.updatedAtMillis)
+            put("albums", JSONArray().apply { index.albums.forEach { put(encodeAlbumRecord(it)) } })
+            put("photos", JSONArray().apply { index.photos.forEach { put(encodeArchivedPhoto(it)) } })
+            put("skippedHashes", JSONArray().apply { index.skippedHashes.sorted().forEach { put(it) } })
+        }
+        return obj.toString(2)
+    }
+
+    fun decodeArchiveIndex(rawJson: String): PhotoArchiveIndex {
+        val obj = JSONObject(rawJson)
+        val albumsArr = obj.optJSONArray("albums") ?: JSONArray()
+        val albums = mutableListOf<PhotoAlbumRecord>()
+        for (i in 0 until albumsArr.length()) {
+            albumsArr.optJSONObject(i)?.let { albums.add(decodeAlbumRecord(it)) }
+        }
+        val photosArr = obj.optJSONArray("photos") ?: JSONArray()
+        val photos = mutableListOf<ArchivedPhotoRecord>()
+        for (i in 0 until photosArr.length()) {
+            photosArr.optJSONObject(i)?.let { photos.add(decodeArchivedPhoto(it)) }
+        }
+        val skippedArr = obj.optJSONArray("skippedHashes") ?: JSONArray()
+        val skipped = LinkedHashSet<String>()
+        for (i in 0 until skippedArr.length()) {
+            skippedArr.optString(i).takeIf { it.isNotBlank() }?.let { skipped.add(it) }
+        }
+        return PhotoArchiveIndex(
+            schemaVersion = obj.optInt("schemaVersion", 1),
+            updatedAtMillis = obj.optLong("updatedAtMillis", 0L),
+            albums = albums,
+            photos = photos,
+            skippedHashes = skipped,
+        )
+    }
+
+    fun encodeConfig(config: PhotoArchiveConfig): String {
+        val obj = JSONObject().apply {
+            put("archiveTarget", JSONObject().apply {
+                put("locationKind", config.archiveTarget.locationKind.name)
+                put("folderRef", config.archiveTarget.folderRef)
+                put("folderName", config.archiveTarget.folderName)
+            })
+            put("sources", JSONArray().apply {
+                config.sources.forEach { s ->
+                    put(JSONObject().apply {
+                        put("id", s.id)
+                        put("label", s.label)
+                        put("locationKind", s.locationKind.name)
+                        put("folderRef", s.folderRef)
+                        put("folderName", s.folderName)
+                        put("mode", s.mode.name)
+                        put("startDateIso", s.startDateIso)
+                        put("enabled", s.enabled)
+                        put("lastScannedAtMillis", s.lastScannedAtMillis)
+                        put("lastTakeoutRenewedIso", s.lastTakeoutRenewedIso)
+                        put("processedZipKeys", JSONArray().apply { s.processedZipKeys.forEach { put(it) } })
+                        put("pendingTrashZipIds", JSONArray().apply { s.pendingTrashZipIds.forEach { put(it) } })
+                    })
+                }
+            })
+            put("lastIndexSyncedAtMillis", config.lastIndexSyncedAtMillis)
+            put("annualTakeoutReminderEnabled", config.annualTakeoutReminderEnabled)
+        }
+        return obj.toString(2)
+    }
+
+    fun decodeConfig(rawJson: String): PhotoArchiveConfig {
+        val obj = JSONObject(rawJson)
+        val targetObj = obj.optJSONObject("archiveTarget")
+        val target = if (targetObj != null) {
+            ArchiveStorageTarget(
+                locationKind = runCatching { PhotoLocationKind.valueOf(targetObj.optString("locationKind")) }
+                    .getOrDefault(PhotoLocationKind.GOOGLE_DRIVE_FOLDER),
+                folderRef = targetObj.optString("folderRef"),
+                folderName = targetObj.optString("folderName", "Family Photos Archive"),
+            )
+        } else {
+            ArchiveStorageTarget()
+        }
+        val sourcesArr = obj.optJSONArray("sources") ?: JSONArray()
+        val sources = mutableListOf<PhotoIntakeSource>()
+        for (i in 0 until sourcesArr.length()) {
+            val s = sourcesArr.optJSONObject(i) ?: continue
+            val processed = LinkedHashSet<String>()
+            s.optJSONArray("processedZipKeys")?.let { arr ->
+                for (j in 0 until arr.length()) arr.optString(j).takeIf { it.isNotBlank() }?.let(processed::add)
+            }
+            val pendingTrash = LinkedHashSet<String>()
+            s.optJSONArray("pendingTrashZipIds")?.let { arr ->
+                for (j in 0 until arr.length()) arr.optString(j).takeIf { it.isNotBlank() }?.let(pendingTrash::add)
+            }
+            sources.add(
+                PhotoIntakeSource(
+                    id = s.optString("id").ifBlank { UUID.randomUUID().toString() },
+                    label = s.optString("label", "Photos"),
+                    locationKind = runCatching { PhotoLocationKind.valueOf(s.optString("locationKind")) }
+                        .getOrDefault(PhotoLocationKind.GOOGLE_DRIVE_FOLDER),
+                    folderRef = s.optString("folderRef"),
+                    folderName = s.optString("folderName"),
+                    mode = runCatching { PhotoSourceMode.valueOf(s.optString("mode")) }
+                        .getOrDefault(PhotoSourceMode.TRIAGE),
+                    startDateIso = s.optString("startDateIso"),
+                    enabled = s.optBoolean("enabled", true),
+                    lastScannedAtMillis = s.optLong("lastScannedAtMillis", 0L),
+                    lastTakeoutRenewedIso = s.optString("lastTakeoutRenewedIso"),
+                    processedZipKeys = processed,
+                    pendingTrashZipIds = pendingTrash,
+                ),
+            )
+        }
+        return PhotoArchiveConfig(
+            archiveTarget = target,
+            sources = sources,
+            lastIndexSyncedAtMillis = obj.optLong("lastIndexSyncedAtMillis", 0L),
+            annualTakeoutReminderEnabled = obj.optBoolean("annualTakeoutReminderEnabled", true),
+        )
+    }
+
+    fun encodeIntakeQueue(items: List<PhotoIntakeItem>): String {
+        val arr = JSONArray()
+        for (item in items) {
+            arr.put(JSONObject().apply {
+                put("id", item.id)
+                put("sha256", item.sha256)
+                put("sourceId", item.sourceId)
+                put("sourceLabel", item.sourceLabel)
+                put("sourceZipKey", item.sourceZipKey)
+                put("sourceZipName", item.sourceZipName)
+                put("zipEntryPath", item.zipEntryPath)
+                put("originalFileName", item.originalFileName)
+                put("mimeType", item.mimeType)
+                put("mediaType", item.mediaType.name)
+                put("sizeBytes", item.sizeBytes)
+                put("takenAtMillis", item.takenAtMillis)
+                put("takenDateIso", item.takenDateIso)
+                item.latitude?.let { put("latitude", it) }
+                item.longitude?.let { put("longitude", it) }
+                put("locationLabel", item.locationLabel)
+                put("googleDescription", item.googleDescription)
+                put("takeoutAlbumName", item.takeoutAlbumName)
+                put("peopleTags", JSONArray(item.peopleTags))
+                put("suggestedAlbumTitle", item.suggestedAlbumTitle)
+                put("aiCaption", item.aiCaption)
+                put("aiTags", JSONArray(item.aiTags))
+                put("cachedThumbPath", item.cachedThumbPath)
+                put("decision", item.decision.name)
+                put("assignedAlbumId", item.assignedAlbumId)
+                put("assignedAlbumTitle", item.assignedAlbumTitle)
+                put("userCaption", item.userCaption)
+                put("userTags", JSONArray(item.userTags))
+            })
+        }
+        return arr.toString(2)
+    }
+
+    fun decodeIntakeQueue(rawJson: String): List<PhotoIntakeItem> {
+        val arr = JSONArray(rawJson)
+        val out = mutableListOf<PhotoIntakeItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(
+                PhotoIntakeItem(
+                    id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+                    sha256 = o.optString("sha256"),
+                    sourceId = o.optString("sourceId"),
+                    sourceLabel = o.optString("sourceLabel"),
+                    sourceZipKey = o.optString("sourceZipKey"),
+                    sourceZipName = o.optString("sourceZipName"),
+                    zipEntryPath = o.optString("zipEntryPath"),
+                    originalFileName = o.optString("originalFileName"),
+                    mimeType = o.optString("mimeType", "image/jpeg"),
+                    mediaType = runCatching { PhotoMediaType.valueOf(o.optString("mediaType")) }
+                        .getOrDefault(PhotoMediaType.PHOTO),
+                    sizeBytes = o.optLong("sizeBytes", 0L),
+                    takenAtMillis = o.optLong("takenAtMillis", 0L),
+                    takenDateIso = o.optString("takenDateIso"),
+                    latitude = if (o.has("latitude")) o.optDouble("latitude").takeIf { !it.isNaN() } else null,
+                    longitude = if (o.has("longitude")) o.optDouble("longitude").takeIf { !it.isNaN() } else null,
+                    locationLabel = o.optString("locationLabel"),
+                    googleDescription = o.optString("googleDescription"),
+                    takeoutAlbumName = o.optString("takeoutAlbumName"),
+                    peopleTags = readStringList(o.optJSONArray("peopleTags")),
+                    suggestedAlbumTitle = o.optString("suggestedAlbumTitle"),
+                    aiCaption = o.optString("aiCaption"),
+                    aiTags = readStringList(o.optJSONArray("aiTags")),
+                    cachedThumbPath = o.optString("cachedThumbPath"),
+                    decision = runCatching { PhotoTriageDecision.valueOf(o.optString("decision")) }
+                        .getOrDefault(PhotoTriageDecision.PENDING),
+                    assignedAlbumId = o.optString("assignedAlbumId"),
+                    assignedAlbumTitle = o.optString("assignedAlbumTitle"),
+                    userCaption = o.optString("userCaption"),
+                    userTags = readStringList(o.optJSONArray("userTags")),
+                ),
+            )
+        }
+        return out
+    }
+
+    /**
+     * Deterministically groups unorganized items into candidate event/trip albums using
+     * existing Takeout album hints, capture-date continuity (<= 3 day gap), and GPS proximity (<= 35 km).
+     * Never performs duplicate or burst elimination.
+     */
+    fun clusterItemsIntoCandidateAlbums(items: List<PhotoIntakeItem>): List<AiAlbumSuggestion> {
+        if (items.isEmpty()) return emptyList()
+        val suggestions = mutableListOf<AiAlbumSuggestion>()
+
+        // 1. Respect explicit Takeout album names first
+        val byTakeoutAlbum = items.filter { it.takeoutAlbumName.isNotBlank() }.groupBy { it.takeoutAlbumName }
+        for ((albumName, group) in byTakeoutAlbum) {
+            val sorted = group.sortedBy { it.takenAtMillis }
+            val start = sorted.first().takenDateIso
+            val end = sorted.last().takenDateIso
+            val range = if (start == end) start else "$start to $end"
+            val loc = sorted.firstNotNullOfOrNull { it.locationLabel.takeIf(String::isNotBlank) }.orEmpty()
+            val tags = sorted.flatMap { it.effectiveTags }.distinct().take(6)
+            suggestions.add(
+                AiAlbumSuggestion(
+                    suggestedTitle = albumName,
+                    dateRangeLabel = range,
+                    locationHint = loc,
+                    summary = "${sorted.size} ${if (sorted.size == 1) "item" else "items"} from Google Takeout album \"$albumName\".",
+                    tags = tags,
+                    itemIds = sorted.map { it.id },
+                    usedGemini = false,
+                ),
+            )
+        }
+
+        // 2. Cluster remaining items by date continuity (<= 3 days) and GPS proximity
+        val remaining = items.filter { it.takeoutAlbumName.isBlank() }.sortedBy { it.takenAtMillis }
+        if (remaining.isEmpty()) return suggestions
+
+        val clusters = mutableListOf<MutableList<PhotoIntakeItem>>()
+        for (item in remaining) {
+            val lastCluster = clusters.lastOrNull()
+            if (lastCluster == null) {
+                clusters.add(mutableListOf(item))
+                continue
+            }
+            val prev = lastCluster.last()
+            val gapHours = ((item.takenAtMillis - prev.takenAtMillis).coerceAtLeast(0L)) / 3_600_000.0
+            val farApartKm = if (item.latitude != null && item.longitude != null && prev.latitude != null && prev.longitude != null) {
+                haversineKm(prev.latitude, prev.longitude, item.latitude, item.longitude)
+            } else {
+                0.0
+            }
+            val sameCluster = gapHours <= 72.0 && (farApartKm <= 60.0 || gapHours <= 12.0)
+            if (sameCluster) {
+                lastCluster.add(item)
+            } else {
+                clusters.add(mutableListOf(item))
+            }
+        }
+
+        for (cluster in clusters) {
+            val start = cluster.first().takenDateIso
+            val end = cluster.last().takenDateIso
+            val range = if (start == end) start else "$start to $end"
+            val loc = cluster.firstNotNullOfOrNull { it.locationLabel.takeIf(String::isNotBlank) }.orEmpty()
+            val (_, monthLabel) = defaultMonthlyAlbumTitle(start)
+            val title = if (loc.isNotBlank()) "$loc ($monthLabel)" else "Memories — $range"
+            val tags = cluster.flatMap { it.effectiveTags }.distinct().take(6)
+            suggestions.add(
+                AiAlbumSuggestion(
+                    suggestedTitle = title,
+                    dateRangeLabel = range,
+                    locationHint = loc,
+                    summary = "${cluster.size} ${if (cluster.size == 1) "item" else "items"} captured around $range.",
+                    tags = tags,
+                    itemIds = cluster.map { it.id },
+                    usedGemini = false,
+                ),
+            )
+        }
+        return suggestions
+    }
+
+    internal fun haversineKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val r = 6371.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = sin(dLat / 2) * sin(dLat / 2) +
+            cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+            sin(dLon / 2) * sin(dLon / 2)
+        return 2.0 * r * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
+    }
+
+    private fun encodeAlbumRecord(a: PhotoAlbumRecord): JSONObject = JSONObject().apply {
+        put("id", a.id)
+        put("title", a.title)
+        put("folderName", a.folderName)
+        put("year", a.year)
+        put("startDateIso", a.startDateIso)
+        put("endDateIso", a.endDateIso)
+        put("locationSummary", a.locationSummary)
+        put("notesMarkdown", a.notesMarkdown)
+        put("tags", JSONArray(a.tags))
+        put("coverPhotoId", a.coverPhotoId)
+        put("archiveFolderRef", a.archiveFolderRef)
+        put("updatedAtMillis", a.updatedAtMillis)
+    }
+
+    private fun decodeAlbumRecord(o: JSONObject): PhotoAlbumRecord = PhotoAlbumRecord(
+        id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+        title = o.optString("title", "Untitled Album"),
+        folderName = o.optString("folderName").ifBlank { buildAlbumFolderName(o.optInt("year", 2026), o.optString("title", "Album")) },
+        year = o.optInt("year", 2026),
+        startDateIso = o.optString("startDateIso"),
+        endDateIso = o.optString("endDateIso"),
+        locationSummary = o.optString("locationSummary"),
+        notesMarkdown = o.optString("notesMarkdown"),
+        tags = readStringList(o.optJSONArray("tags")),
+        coverPhotoId = o.optString("coverPhotoId"),
+        archiveFolderRef = o.optString("archiveFolderRef"),
+        updatedAtMillis = o.optLong("updatedAtMillis", 0L),
+    )
+
+    private fun encodeArchivedPhoto(p: ArchivedPhotoRecord): JSONObject = JSONObject().apply {
+        put("id", p.id)
+        put("sha256", p.sha256)
+        put("archiveRelPath", p.archiveRelPath)
+        put("archiveFileRef", p.archiveFileRef)
+        put("originalFileName", p.originalFileName)
+        put("mimeType", p.mimeType)
+        put("mediaType", p.mediaType.name)
+        put("sizeBytes", p.sizeBytes)
+        put("takenAtMillis", p.takenAtMillis)
+        put("takenDateIso", p.takenDateIso)
+        put("sourceLabel", p.sourceLabel)
+        put("albumId", p.albumId)
+        put("albumTitle", p.albumTitle)
+        p.latitude?.let { put("latitude", it) }
+        p.longitude?.let { put("longitude", it) }
+        put("locationLabel", p.locationLabel)
+        put("caption", p.caption)
+        put("tags", JSONArray(p.tags))
+        put("peopleTags", JSONArray(p.peopleTags))
+        put("aiSummary", p.aiSummary)
+        put("cachedThumbPath", p.cachedThumbPath)
+        put("addedAtMillis", p.addedAtMillis)
+        if (p.publishedTo.isNotEmpty()) {
+            put("publishedTo", JSONObject().apply {
+                p.publishedTo.forEach { (provider, rec) ->
+                    put(provider, JSONObject().apply {
+                        put("provider", rec.provider)
+                        put("externalId", rec.externalId)
+                        put("albumName", rec.albumName)
+                        put("publishedAtMillis", rec.publishedAtMillis)
+                    })
+                }
+            })
+        }
+    }
+
+    private fun decodeArchivedPhoto(o: JSONObject): ArchivedPhotoRecord {
+        val pubMap = LinkedHashMap<String, PhotoPublishRecord>()
+        o.optJSONObject("publishedTo")?.let { pubObj ->
+            val keys = pubObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val rec = pubObj.optJSONObject(k) ?: continue
+                pubMap[k] = PhotoPublishRecord(
+                    provider = rec.optString("provider", k),
+                    externalId = rec.optString("externalId"),
+                    albumName = rec.optString("albumName"),
+                    publishedAtMillis = rec.optLong("publishedAtMillis", 0L),
+                )
+            }
+        }
+        return ArchivedPhotoRecord(
+            id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+            sha256 = o.optString("sha256"),
+            archiveRelPath = o.optString("archiveRelPath"),
+            archiveFileRef = o.optString("archiveFileRef"),
+            originalFileName = o.optString("originalFileName"),
+            mimeType = o.optString("mimeType", "image/jpeg"),
+            mediaType = runCatching { PhotoMediaType.valueOf(o.optString("mediaType")) }
+                .getOrDefault(PhotoMediaType.PHOTO),
+            sizeBytes = o.optLong("sizeBytes", 0L),
+            takenAtMillis = o.optLong("takenAtMillis", 0L),
+            takenDateIso = o.optString("takenDateIso"),
+            sourceLabel = o.optString("sourceLabel"),
+            albumId = o.optString("albumId"),
+            albumTitle = o.optString("albumTitle"),
+            latitude = if (o.has("latitude")) o.optDouble("latitude").takeIf { !it.isNaN() } else null,
+            longitude = if (o.has("longitude")) o.optDouble("longitude").takeIf { !it.isNaN() } else null,
+            locationLabel = o.optString("locationLabel"),
+            caption = o.optString("caption"),
+            tags = readStringList(o.optJSONArray("tags")),
+            peopleTags = readStringList(o.optJSONArray("peopleTags")),
+            aiSummary = o.optString("aiSummary"),
+            cachedThumbPath = o.optString("cachedThumbPath"),
+            addedAtMillis = o.optLong("addedAtMillis", 0L),
+            publishedTo = pubMap,
+        )
+    }
+
+    private fun readStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            arr.optString(i).trim().takeIf { it.isNotBlank() }?.let(out::add)
+        }
+        return out.distinct()
+    }
+}

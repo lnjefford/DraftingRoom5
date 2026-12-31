@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.FitnessCenter
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.QueryStats
 import androidx.compose.material.icons.filled.Savings
 import androidx.compose.material.icons.filled.Settings
@@ -105,6 +106,7 @@ internal val WorkspaceChoices = listOf(
     WorkspaceChoice(AppWorkspace.FITNESS, Icons.Default.FitnessCenter),
     WorkspaceChoice(AppWorkspace.RETIREMENT, Icons.Default.Savings),
     WorkspaceChoice(AppWorkspace.GENEALOGY, Icons.Default.AccountTree),
+    WorkspaceChoice(AppWorkspace.PHOTOS, Icons.Default.PhotoLibrary),
 )
 
 private data class RetirementTab(val route: AppRoute, val label: String, val icon: ImageVector)

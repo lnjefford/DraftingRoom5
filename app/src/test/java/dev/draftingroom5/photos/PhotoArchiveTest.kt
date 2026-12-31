@@ -1,0 +1,254 @@
+package dev.draftingroom5.photos
+
+import dev.draftingroom5.AppNavigationState
+import dev.draftingroom5.AppRoute
+import dev.draftingroom5.AppWorkspace
+import dev.draftingroom5.decodeAppRoute
+import dev.draftingroom5.encodeAppRoute
+import dev.draftingroom5.workspace
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.LocalDate
+import java.time.ZoneOffset
+
+class PhotoArchiveTest {
+
+    @Test
+    fun parsesGoogleTakeoutMetadataSidecar() {
+        val raw = """
+            {
+              "title": "PXL_20260714_152210.jpg",
+              "description": "Campfire s'mores at Madison Campground",
+              "photoTakenTime": { "timestamp": "1784042530", "formatted": "Jul 14, 2026" },
+              "geoDataExif": { "latitude": 44.6468, "longitude": -110.8615, "altitude": 2070.0 },
+              "people": [ { "name": "Liam" }, { "name": "Emma" } ]
+            }
+        """.trimIndent()
+
+        val meta = PhotoArchiveCodec.parseTakeoutMetadataJson(raw)
+        assertNotNull(meta)
+        assertEquals("PXL_20260714_152210.jpg", meta!!.title)
+        assertEquals("Campfire s'mores at Madison Campground", meta.description)
+        assertEquals(1784042530_000L, meta.takenAtMillis)
+        assertEquals(44.6468, meta.latitude!!, 0.0001)
+        assertEquals(-110.8615, meta.longitude!!, 0.0001)
+        assertEquals(listOf("Liam", "Emma"), meta.people)
+    }
+
+    @Test
+    fun matchesTakeoutSidecarAcrossStandardTruncatedDuplicateAndEditedNames() {
+        val jsons = listOf(
+            "Takeout/Google Photos/Photos from 2026/IMG_001.jpg.supplemental-metadata.json",
+            "Takeout/Google Photos/Photos from 2026/IMG_002.jpg.json",
+            "Takeout/Google Photos/Photos from 2026/IMG_003.jpg.supplemental-metadata(1).json",
+            "Takeout/Google Photos/Photos from 2026/IMG_004.jpg.suppl.json",
+        ).associateBy { it.lowercase() }
+
+        assertEquals(
+            "Takeout/Google Photos/Photos from 2026/IMG_001.jpg.supplemental-metadata.json",
+            PhotoArchiveCodec.matchTakeoutSidecarPath("Takeout/Google Photos/Photos from 2026/IMG_001.jpg", jsons),
+        )
+        assertEquals(
+            "Takeout/Google Photos/Photos from 2026/IMG_002.jpg.json",
+            PhotoArchiveCodec.matchTakeoutSidecarPath("Takeout/Google Photos/Photos from 2026/IMG_002-edited.jpg", jsons),
+        )
+        assertEquals(
+            "Takeout/Google Photos/Photos from 2026/IMG_003.jpg.supplemental-metadata(1).json",
+            PhotoArchiveCodec.matchTakeoutSidecarPath("Takeout/Google Photos/Photos from 2026/IMG_003(1).jpg", jsons),
+        )
+        assertEquals(
+            "Takeout/Google Photos/Photos from 2026/IMG_004.jpg.suppl.json",
+            PhotoArchiveCodec.matchTakeoutSidecarPath("Takeout/Google Photos/Photos from 2026/IMG_004.jpg", jsons),
+        )
+    }
+
+    @Test
+    fun extractsUserAlbumsAndIgnoresAutoYearAndTrashFolders() {
+        assertEquals("Yellowstone 2026", PhotoArchiveCodec.extractTakeoutAlbumName("Takeout/Google Photos/Yellowstone 2026/PXL_1.jpg"))
+        assertEquals("", PhotoArchiveCodec.extractTakeoutAlbumName("Takeout/Google Photos/Photos from 2026/PXL_1.jpg"))
+        assertTrue(PhotoArchiveCodec.isIgnoredTakeoutEntry("Takeout/Google Photos/Trash/deleted.jpg"))
+        assertTrue(PhotoArchiveCodec.isIgnoredTakeoutEntry("__MACOSX/Takeout/._IMG_1.jpg"))
+        assertFalse(PhotoArchiveCodec.isIgnoredTakeoutEntry("Takeout/Google Photos/Photos from 2026/PXL_1.jpg"))
+    }
+
+    @Test
+    fun enforcesStartDateCutoffAccurately() {
+        val may31 = LocalDate.of(2026, 5, 31).atTime(23, 59).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val june1 = LocalDate.of(2026, 6, 1).atTime(0, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val june15 = LocalDate.of(2026, 6, 15).atTime(12, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+
+        assertFalse(PhotoArchiveCodec.isOnOrAfterStartDate(may31, "2026-06-01"))
+        assertTrue(PhotoArchiveCodec.isOnOrAfterStartDate(june1, "2026-06-01"))
+        assertTrue(PhotoArchiveCodec.isOnOrAfterStartDate(june15, "2026-06-01"))
+        assertTrue(PhotoArchiveCodec.isOnOrAfterStartDate(may31, ""))
+    }
+
+    @Test
+    fun roundTripsCanonicalIndexConfigAndIntakeQueueWithPublishRecords() {
+        val album = PhotoAlbumRecord(
+            id = "alb-1",
+            title = "Yellowstone Trip",
+            folderName = "2026-07 Yellowstone Trip",
+            year = 2026,
+            startDateIso = "2026-07-12",
+            endDateIso = "2026-07-16",
+            locationSummary = "Yellowstone National Park",
+            notesMarkdown = "Great family trip to Old Faithful and Madison.",
+            tags = listOf("camping", "yellowstone"),
+        )
+        val photo = ArchivedPhotoRecord(
+            id = "ph-1",
+            sha256 = "abc123",
+            archiveRelPath = "2026/2026-07 Yellowstone Trip/2026-07-14_15-22-10_PXL_1.jpg",
+            originalFileName = "PXL_1.jpg",
+            mimeType = "image/jpeg",
+            mediaType = PhotoMediaType.PHOTO,
+            sizeBytes = 2_400_000L,
+            takenAtMillis = 1784042530_000L,
+            takenDateIso = "2026-07-14",
+            sourceLabel = "Wife's Photos",
+            albumId = album.id,
+            albumTitle = album.title,
+            latitude = 44.6468,
+            longitude = -110.8615,
+            locationLabel = "Madison Campground",
+            caption = "Evening campfire",
+            tags = listOf("campfire", "summer"),
+            peopleTags = listOf("Liam"),
+            publishedTo = mapOf("immich" to PhotoPublishRecord("immich", "asset-99", album.title, 1784050000_000L)),
+        )
+        val index = PhotoArchiveIndex(
+            albums = listOf(album),
+            photos = listOf(photo),
+            skippedHashes = setOf("skip-hash-1"),
+        )
+
+        val decodedIndex = PhotoArchiveCodec.decodeArchiveIndex(PhotoArchiveCodec.encodeArchiveIndex(index))
+        assertEquals(1, decodedIndex.albums.size)
+        assertEquals("Yellowstone Trip", decodedIndex.albums.first().title)
+        assertEquals(1, decodedIndex.photos.size)
+        assertEquals("asset-99", decodedIndex.photos.first().publishedTo["immich"]?.externalId)
+        assertTrue("skip-hash-1" in decodedIndex.skippedHashes)
+
+        val md = PhotoArchiveCodec.renderAlbumMarkdown(album, listOf(photo))
+        assertTrue(md.contains("# Yellowstone Trip"))
+        assertTrue(md.contains("Great family trip to Old Faithful"))
+        assertTrue(md.contains("2026-07-14_15-22-10_PXL_1.jpg"))
+        assertTrue(md.contains("Evening campfire"))
+
+        val config = PhotoArchiveConfig(
+            archiveTarget = ArchiveStorageTarget(PhotoLocationKind.GOOGLE_DRIVE_FOLDER, "folder-root", "Family Photos Archive"),
+            sources = listOf(
+                PhotoIntakeSource(
+                    id = "s1",
+                    label = "Wife's Photos",
+                    folderRef = "folder-wife",
+                    mode = PhotoSourceMode.TRIAGE,
+                    startDateIso = "2026-06-01",
+                    processedZipKeys = setOf("drive:zip1"),
+                ),
+            ),
+        )
+        val decodedConfig = PhotoArchiveCodec.decodeConfig(PhotoArchiveCodec.encodeConfig(config))
+        assertEquals("folder-root", decodedConfig.archiveTarget.folderRef)
+        assertEquals("2026-06-01", decodedConfig.sources.first().startDateIso)
+        assertTrue("drive:zip1" in decodedConfig.sources.first().processedZipKeys)
+    }
+
+    @Test
+    fun clustersItemsIntoCandidateAlbumsWithoutDroppingAnyPhotos() {
+        val day1 = LocalDate.of(2026, 7, 14).atTime(10, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val day1Later = LocalDate.of(2026, 7, 14).atTime(10, 0, 2).toInstant(ZoneOffset.UTC).toEpochMilli() // 2s apart, must NOT be dropped
+        val monthLater = LocalDate.of(2026, 8, 20).atTime(18, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+
+        val items = listOf(
+            sampleIntake("i1", day1, "2026-07-14", takeoutAlbum = ""),
+            sampleIntake("i2", day1Later, "2026-07-14", takeoutAlbum = ""),
+            sampleIntake("i3", monthLater, "2026-08-20", takeoutAlbum = "Beach Weekend"),
+        )
+        val suggestions = PhotoArchiveCodec.clusterItemsIntoCandidateAlbums(items)
+        assertEquals(2, suggestions.size)
+        val allAssignedIds = suggestions.flatMap { it.itemIds }.toSet()
+        assertEquals(setOf("i1", "i2", "i3"), allAssignedIds)
+        assertTrue(suggestions.any { it.suggestedTitle == "Beach Weekend" && it.itemIds == listOf("i3") })
+    }
+
+    @Test
+    fun parsesAiJsonResponsesAndSupportsLocalArchiveSearch() {
+        val analysis = PhotoAiAssistant.parsePhotoAnalysisJson(
+            """```json
+            {"caption":"Kids roasting marshmallows by the campfire","tags":["Campfire","Summer","Family"],"locationHint":"Campground"}
+            ```""",
+        )
+        assertNotNull(analysis)
+        assertEquals("Kids roasting marshmallows by the campfire", analysis!!.caption)
+        assertEquals(listOf("campfire", "summer", "family"), analysis.tags)
+
+        val album = PhotoAlbumRecord(id = "a1", title = "Beach Trip", folderName = "2026-08 Beach Trip", year = 2026, startDateIso = "2026-08-02", tags = listOf("ocean", "summer"))
+        val photo = ArchivedPhotoRecord(
+            id = "p1",
+            sha256 = "h1",
+            archiveRelPath = "2026/2026-08 Beach Trip/2026-08-02_10-00-00_IMG.jpg",
+            originalFileName = "IMG.jpg",
+            mimeType = "image/jpeg",
+            mediaType = PhotoMediaType.PHOTO,
+            sizeBytes = 1000L,
+            takenAtMillis = 1785664800_000L,
+            takenDateIso = "2026-08-02",
+            sourceLabel = "My Photos",
+            albumId = "a1",
+            albumTitle = "Beach Trip",
+            caption = "Sandcastle on the shore",
+            tags = listOf("sandcastle", "beach"),
+        )
+        val index = PhotoArchiveIndex(albums = listOf(album), photos = listOf(photo))
+        val local = PhotoAiAssistant.localSearchArchive(index, "sandcastle")
+        assertEquals(listOf("p1"), local.matchedPhotoIds)
+
+        val aiParsed = PhotoAiAssistant.parseSearchAnswerJson(
+            """{"answer":"Found your sandcastle photo from Beach Trip.","matchedAlbumIds":["a1","bogus"],"matchedPhotoIds":["p1"]}""",
+            index,
+        )
+        assertNotNull(aiParsed)
+        assertEquals(listOf("a1"), aiParsed!!.matchedAlbumIds)
+        assertEquals(listOf("p1"), aiParsed.matchedPhotoIds)
+    }
+
+    @Test
+    fun photosWorkspaceRouteRoundTripsAndSwitchesCleanly() {
+        assertEquals(AppWorkspace.PHOTOS, AppRoute.Photos.workspace)
+        assertEquals(AppRoute.Photos, decodeAppRoute(encodeAppRoute(AppRoute.Photos)))
+        assertNull(decodeAppRoute("photos:extra"))
+
+        val nav = AppNavigationState(listOf(AppRoute.Today))
+        nav.switchWorkspace(AppWorkspace.PHOTOS)
+        assertEquals(AppWorkspace.PHOTOS, nav.activeWorkspace)
+        assertEquals(AppRoute.Photos, nav.current)
+    }
+
+    private fun sampleIntake(
+        id: String,
+        takenAtMillis: Long,
+        iso: String,
+        takeoutAlbum: String,
+    ) = PhotoIntakeItem(
+        id = id,
+        sha256 = "sha-$id",
+        sourceId = "src-1",
+        sourceLabel = "My Photos",
+        sourceZipKey = "drive:z1",
+        sourceZipName = "takeout.zip",
+        zipEntryPath = "Takeout/Google Photos/$id.jpg",
+        originalFileName = "$id.jpg",
+        mimeType = "image/jpeg",
+        mediaType = PhotoMediaType.PHOTO,
+        sizeBytes = 1024L,
+        takenAtMillis = takenAtMillis,
+        takenDateIso = iso,
+        takeoutAlbumName = takeoutAlbum,
+    )
+}

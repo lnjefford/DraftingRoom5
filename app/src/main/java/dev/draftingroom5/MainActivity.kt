@@ -787,6 +787,19 @@ private fun DraftingRoom5App(
                     },
                 )
             }
+            AppRoute.Photos -> dev.draftingroom5.photos.PhotoArchiveTheme {
+                dev.draftingroom5.photos.PhotoArchiveWorkspaceScreen(
+                    onSwitchWorkspace = navigation::switchWorkspace,
+                    updatePresentation = updateSettingsPresentation(updateStatus, updateBusy, updateActionMessage, BuildConfig.VERSION_NAME),
+                    onUpdate = checkAndInstallUpdate,
+                    backupStatus = backupStatus,
+                    backupActionMessage = backupActionMessage,
+                    onAutomaticBackupChange = handleAutomaticBackupChange,
+                    onBackUpNow = handleBackUpNow,
+                    onRestoreLatest = handleRestoreLatest,
+                    onOpenBackupSettings = handleOpenBackupSettings,
+                )
+            }
             AppRoute.Dashboard -> Dashboard(
                 healthUi = healthUi,
                 dashboardLayout = dashboardLayout,
