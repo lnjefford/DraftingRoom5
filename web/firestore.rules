@@ -1,0 +1,70 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection siteConfig (ID: settings) -> ownerEmail: string, driveFileId: string, sync metadata, daily caps (server-owned).
+// - Collection serverSecrets (ID: gemini) -> apiKey: string, updatedAtMillis: number (server-only, never accessible to clients).
+// - Collection allowlist (ID: encoded email) -> email: string, label: string, active: bool, addedBy: string, addedAtMillis: number (server-written, owner-readable).
+// - Collection memberProfiles (ID: Firebase Auth uid) -> ownerId: string, email: string, displayName: string, homePersonId: string, homePersonName: string, updatedAtMillis: number (server-written, owner/admin readable).
+// - Collection dailyStories (ID: story_<hex>) -> ownerId: string, homePersonId: string, storyDate: string, personId: string, personName: string, relationshipLabel: string, headline: string, summary: string, highlightFact: string, usedGemini: bool, createdAtMillis: number (server-written, owner-readable).
+// - Collection aiQuestions (ID: auto) -> ownerId: string, homePersonId: string, question: string, answer: string, mentionedPeople: list, createdAtMillis: number (server-written, owner-readable).
+// - Collection aiUsage (ID: <uid>_<YYYY-MM-DD>) -> ownerId: string, dateIso: string, extraStoriesGenerated: number, questionsAsked: number, updatedAtMillis: number (server-only).
+//
+// Access Matrix:
+// - siteConfig: client read/write denied (Admin SDK backend only).
+// - serverSecrets: client read/write denied (Admin SDK backend only).
+// - aiUsage: client read/write denied (Admin SDK backend only).
+// - allowlist: get/list by bootstrapped owner admin only; client create/update/delete denied (Admin SDK backend enforces validation & owner retention).
+// - memberProfiles/{uid}: get by owner (uid) or admin; list by admin only; client create/update/delete denied (Admin SDK backend validates personId against synced tree).
+// - dailyStories/{storyId}: get/list by document owner (resource.data.ownerId == request.auth.uid); client create/update/delete denied (Admin SDK backend enforces daily caps & AI generation).
+// - aiQuestions/{questionId}: get/list by document owner (resource.data.ownerId == request.auth.uid); client create/update/delete denied (Admin SDK backend enforces daily caps).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email == 'lnjefford@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    match /siteConfig/{docId} {
+      allow read, write: if false;
+    }
+
+    match /serverSecrets/{secretId} {
+      allow read, write: if false;
+    }
+
+    match /aiUsage/{usageId} {
+      allow read, write: if false;
+    }
+
+    match /allowlist/{emailKey} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /memberProfiles/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /dailyStories/{storyId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    match /aiQuestions/{questionId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "clever-case-24flp",
+    "production": "clever-case-24flp"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyBXsbXV10Fg4eR_KaDMnRKS6EYXfXpfnMs",
+  "appId": "1:387970716575:web:a692679477660538f5e3aa",
+  "authDomain": "clever-case-24flp.firebaseapp.com",
+  "messagingSenderId": "387970716575",
+  "projectId": "clever-case-24flp",
+  "projectNumber": "387970716575",
+  "storageBucket": "clever-case-24flp.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "genealogy-db"
+}

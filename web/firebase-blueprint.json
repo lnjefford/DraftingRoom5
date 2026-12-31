@@ -1,0 +1,140 @@
+{
+  "entities": {
+    "SiteConfig": {
+      "title": "Site Config",
+      "description": "Global family genealogy site settings and latest Google Drive backup sync metadata.",
+      "type": "object",
+      "properties": {
+        "ownerEmail": { "type": "string", "maxLength": 254 },
+        "driveFileId": { "type": "string", "maxLength": 128 },
+        "driveFileName": { "type": "string", "maxLength": 200 },
+        "driveModifiedTime": { "type": "string", "maxLength": 64 },
+        "lastSyncAtMillis": { "type": "number" },
+        "syncState": { "type": "string", "maxLength": 32 },
+        "lastSyncError": { "type": "string", "maxLength": 500 },
+        "personCount": { "type": "number" },
+        "familyCount": { "type": "number" },
+        "sourceCount": { "type": "number" },
+        "mediaCount": { "type": "number" },
+        "maxExtraStoriesPerDay": { "type": "number" },
+        "maxQuestionsPerDay": { "type": "number" },
+        "hasGeminiKey": { "type": "boolean" },
+        "updatedAtMillis": { "type": "number" }
+      },
+      "required": ["ownerEmail", "driveFileId", "maxExtraStoriesPerDay", "maxQuestionsPerDay"]
+    },
+    "AllowlistEntry": {
+      "title": "Allowlist Entry",
+      "description": "An approved family email address allowed to sign in and browse the tree.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 254 },
+        "label": { "type": "string", "maxLength": 120 },
+        "active": { "type": "boolean" },
+        "addedBy": { "type": "string", "maxLength": 254 },
+        "addedAtMillis": { "type": "number" }
+      },
+      "required": ["email", "active", "addedAtMillis"]
+    },
+    "MemberProfile": {
+      "title": "Member Profile",
+      "description": "Stores a signed-in family member's selected person identity in the tree.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 160 },
+        "homePersonId": { "type": "string", "maxLength": 64 },
+        "homePersonName": { "type": "string", "maxLength": 160 },
+        "updatedAtMillis": { "type": "number" }
+      },
+      "required": ["ownerId", "email", "updatedAtMillis"]
+    },
+    "DailyFamilyStory": {
+      "title": "Daily Family Story",
+      "description": "A personalized AI daily story generated for a specific family member.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "homePersonId": { "type": "string", "maxLength": 64 },
+        "storyDate": { "type": "string", "maxLength": 16 },
+        "personId": { "type": "string", "maxLength": 64 },
+        "personName": { "type": "string", "maxLength": 160 },
+        "relationshipLabel": { "type": "string", "maxLength": 120 },
+        "headline": { "type": "string", "maxLength": 240 },
+        "summary": { "type": "string", "maxLength": 3000 },
+        "highlightFact": { "type": "string", "maxLength": 300 },
+        "usedGemini": { "type": "boolean" },
+        "createdAtMillis": { "type": "number" }
+      },
+      "required": ["ownerId", "storyDate", "personId", "personName", "headline", "summary", "createdAtMillis"]
+    },
+    "AiQuestionRecord": {
+      "title": "AI Question Record",
+      "description": "A persisted natural-language AI question and answer about the tree for a family member.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "homePersonId": { "type": "string", "maxLength": 64 },
+        "question": { "type": "string", "maxLength": 500 },
+        "answer": { "type": "string", "maxLength": 6000 },
+        "mentionedPeople": { "type": "array" },
+        "createdAtMillis": { "type": "number" }
+      },
+      "required": ["ownerId", "question", "answer", "createdAtMillis"]
+    },
+    "AiUsageDaily": {
+      "title": "AI Usage Daily",
+      "description": "Server-managed daily AI story and question usage counters per family member.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "dateIso": { "type": "string", "maxLength": 16 },
+        "extraStoriesGenerated": { "type": "number" },
+        "questionsAsked": { "type": "number" },
+        "updatedAtMillis": { "type": "number" }
+      },
+      "required": ["ownerId", "dateIso", "extraStoriesGenerated", "questionsAsked"]
+    },
+    "ServerSecret": {
+      "title": "Server Secret",
+      "description": "Server-only configuration document inaccessible to client SDKs.",
+      "type": "object",
+      "properties": {
+        "apiKey": { "type": "string", "maxLength": 256 },
+        "updatedAtMillis": { "type": "number" }
+      },
+      "required": ["apiKey", "updatedAtMillis"]
+    }
+  },
+  "firestore": {
+    "/siteConfig/{docId}": {
+      "schema": "SiteConfig",
+      "description": "Server-managed global settings and Google Drive sync status."
+    },
+    "/allowlist/{emailKey}": {
+      "schema": "AllowlistEntry",
+      "description": "Owner-managed allowlist of approved family emails."
+    },
+    "/memberProfiles/{uid}": {
+      "schema": "MemberProfile",
+      "description": "Per-member selected Home person in the family tree."
+    },
+    "/dailyStories/{storyId}": {
+      "schema": "DailyFamilyStory",
+      "description": "Personalized daily AI stories owned by each family member."
+    },
+    "/aiQuestions/{questionId}": {
+      "schema": "AiQuestionRecord",
+      "description": "Recent AI search questions and answers owned by each family member."
+    },
+    "/aiUsage/{usageId}": {
+      "schema": "AiUsageDaily",
+      "description": "Server-enforced daily AI quota counters per family member."
+    },
+    "/serverSecrets/{secretId}": {
+      "schema": "ServerSecret",
+      "description": "Server-only secrets such as Gemini API key (blocked from all client access)."
+    }
+  }
+}

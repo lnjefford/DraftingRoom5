@@ -1,0 +1,48 @@
+name: Genealogy web CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "app/src/main/java/dev/draftingroom5/genealogy/**"
+      - ".github/workflows/web-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "app/src/main/java/dev/draftingroom5/genealogy/**"
+      - ".github/workflows/web-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-web:
+    name: Typecheck, build, test, and lint rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build production frontend
+        run: npm run build
+      - name: Verify server syntax
+        run: node --check server.js
+      - name: Run parity unit tests
+        run: npm test
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules

@@ -36,3 +36,20 @@ Windows locks or heap failures.
 Never put part of a word in parentheses for pluralization (for example, avoid
 `fix(es)` or `item(s)`). Use dynamic singular/plural wording or a natural
 plural noun instead.
+
+# Genealogy website parity
+
+The read-only family genealogy website lives in `web/` and mirrors the Android
+genealogy workspace in `app/src/main/java/dev/draftingroom5/genealogy/`.
+Whenever genealogy data models, `.gdz`/GEDCOM tags, relationship or origin
+algorithms, AI search/story prompts, or read-only UI screens change in the
+Android app, update the matching `web/` implementation and tests in the same
+change following `docs/GENEALOGY_WEB_PARITY.md`.
+
+Before committing changes that touch `web/`, run inside `web/`:
+- `npm run typecheck`
+- `npm run build`
+- `node --check server.js`
+- `npm test`
+- `npx eslint firestore.rules`
+
