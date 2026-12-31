@@ -680,9 +680,12 @@ class GenealogyCodecAndGraphTest {
             reasoning = "Emily Evaline Cooksey is recorded born in 1862, after parent John Cooksey's death in 1809.",
         )
         val options = buildConflictResolutionOptions(emily, conflictProposal, listOf(john))
-        assertTrue(options.first().label.contains("Unlink parent John Cooksey"))
-        assertEquals("@I10@", options.first().unlinkParentId)
-        assertTrue(options.first().recommended)
+        assertEquals("@I10@", options.first().targetPersonId)
+        assertTrue(options.first().clearDeathDate)
+        val unlinkOpt = options.firstOrNull { it.unlinkParentId == "@I10@" }
+        assertNotNull(unlinkOpt)
+        assertTrue(unlinkOpt!!.label.contains("Unlink parent John Cooksey"))
+        assertFalse(unlinkOpt.recommended)
 
         val rawResponse = """
             {
@@ -1126,5 +1129,143 @@ class GenealogyCodecAndGraphTest {
         assertTrue(html.contains("Samuel Peel Sugg"))
         assertFalse(html.contains("Unlock Ad-Free Browsing"))
         assertNull(GenealogyExternalArchives.inspectArchivedTextFileForBrokenCapture(html))
+    }
+
+    @Test
+    fun forensicConflictInvestigationPrioritizesParentDateErrorOverLazyUnlink() {
+        val jenny = GenealogyPerson(
+            id = "@I106401@",
+            fullName = "Jenny Deacon",
+            givenName = "Jenny",
+            surname = "Deacon",
+            sex = "F",
+            birthDate = "1776",
+            birthYear = 1776,
+            birthPlace = "Milton Abbot, Devon, England",
+            deathDate = "DEC 1835",
+            deathYear = 1835,
+            deathPlace = "Stoke Climsland, Cornwall, England",
+        )
+        val matthew = GenealogyPerson(
+            id = "@I106408@",
+            fullName = "Matthew Deacon",
+            givenName = "Matthew",
+            surname = "Deacon",
+            sex = "M",
+            birthDate = "21 FEB 1776",
+            birthYear = 1776,
+            birthPlace = "Milton Abbot, Devon, England",
+        )
+        val elizabeth = GenealogyPerson(
+            id = "@I106409@",
+            fullName = "Elizabeth Maynard",
+            givenName = "Elizabeth",
+            surname = "Maynard",
+            sex = "F",
+        )
+        val parentFam = GenealogyFamily(
+            id = "@F36206@",
+            husbandId = matthew.id,
+            wifeId = elizabeth.id,
+            marriageDate = "21 FEB 1776",
+            marriagePlace = "Milton Abbot, Devon, England",
+        )
+        val sharedNote = GenealogyNote(ownerId = jenny.id, text = "Information from the research of Dale Davis via hard copy 9 2007.")
+        val jennyDetail = GenealogyPersonDetail(
+            person = jenny,
+            parents = listOf(matthew, elizabeth),
+            spouseGroups = emptyList(),
+            siblings = emptyList(),
+            events = emptyList(),
+            notes = listOf(sharedNote),
+            media = emptyList(),
+            sources = emptyList(),
+        )
+        val matthewDetail = GenealogyPersonDetail(
+            person = matthew,
+            parents = emptyList(),
+            spouseGroups = listOf(GenealogySpouseGroup(family = parentFam, spouse = elizabeth, children = listOf(jenny))),
+            siblings = emptyList(),
+            events = emptyList(),
+            notes = listOf(sharedNote.copy(ownerId = matthew.id)),
+            media = emptyList(),
+            sources = emptyList(),
+        )
+
+        // 1. Forensic diagnostics detect that Matthew's birth date is a copy-paste of his own marriage date
+        val clues = GenealogyAiResearchEngine.buildForensicConflictClues(jennyDetail, listOf(matthewDetail))
+        assertTrue(clues.any { it.contains("DATA-ENTRY COPY ERROR") && it.contains("21 FEB 1776") && it.contains("relatedPersonFixes") })
+        assertTrue(clues.any { it.contains("CORROBORATING FAMILY LINK") })
+
+        // 2. Deterministic resolution options recommend fixing Matthew's copied birth date FIRST (never auto-recommending unlink)
+        val conflictProposal = GenealogyProposal(
+            id = "conf:jenny",
+            kind = ProposalKind.CONFLICT,
+            personId = jenny.id,
+            personName = "Jenny Deacon (1776 – 1835)",
+            confidence = 90,
+            sourceName = "Local Tree Audit",
+            headline = "Parent Matthew Deacon born same year as Jenny",
+            reasoning = "Matthew Deacon (b. 1776) and Jenny Deacon (b. 1776) have a 0-year gap.",
+            proposedChangesJson = "{}",
+        )
+        val options = buildConflictResolutionOptions(jenny, conflictProposal, listOf(matthew, elizabeth), listOf(matthewDetail))
+        val topRecommended = options.firstOrNull { it.recommended }
+        assertNotNull(topRecommended)
+        assertEquals(matthew.id, topRecommended!!.targetPersonId)
+        assertTrue(topRecommended.clearBirthDate)
+        assertNull(topRecommended.unlinkParentId)
+        assertTrue(options.none { it.unlinkParentId != null && it.recommended })
+
+        // 3. No-op stripping removes unchanged echoed vitals and duplicate vital events while preserving relatedPersonFixes
+        val noisyChanges = org.json.JSONObject().apply {
+            put("givenName", "Jenny")
+            put("surname", "Deacon")
+            put("birthDate", "1776")
+            put("birthPlace", "Milton Abbot, Devon, England")
+            put("deathDate", "DEC 1835")
+            put(
+                "events",
+                org.json.JSONArray()
+                    .put(org.json.JSONObject().put("label", "Birth").put("tag", "BIRT").put("dateRaw", "1776").put("place", "Milton Abbot, Devon, England"))
+                    .put(org.json.JSONObject().put("label", "Death").put("tag", "DEAT").put("dateRaw", "DEC 1835").put("place", "Stoke Climsland, Cornwall, England")),
+            )
+            put(
+                "relatedPersonFixes",
+                org.json.JSONArray().put(
+                    org.json.JSONObject()
+                        .put("personId", matthew.id)
+                        .put("personName", "Matthew Deacon")
+                        .put("relationship", "Father")
+                        .put("clearBirthDate", true),
+                ),
+            )
+        }
+        val stripped = GenealogyAiResearchEngine.stripRedundantNoOpChanges(noisyChanges, jennyDetail)
+        assertFalse(stripped.has("givenName"))
+        assertFalse(stripped.has("surname"))
+        assertFalse(stripped.has("birthDate"))
+        assertFalse(stripped.has("deathDate"))
+        assertFalse(stripped.has("events"))
+        assertTrue(stripped.has("relatedPersonFixes"))
+
+        // 4. Claim verification keeps internal clearBirthDate on relatedPersonFixes while stripping unverified replacement years
+        val relCheck = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(
+            changes = org.json.JSONObject().put(
+                "relatedPersonFixes",
+                org.json.JSONArray().put(
+                    org.json.JSONObject()
+                        .put("personId", matthew.id)
+                        .put("clearBirthDate", true)
+                        .put("deathDate", "1812"), // Not in source text -> must be stripped
+                ),
+            ),
+            sourceText = "Matthew Deacon married Elizabeth Maynard on 21 Feb 1776 in Milton Abbot.",
+        )
+        val keptRel = relCheck.cleanedChanges.optJSONArray("relatedPersonFixes")
+        assertNotNull(keptRel)
+        assertEquals(1, keptRel!!.length())
+        assertTrue(keptRel.getJSONObject(0).optBoolean("clearBirthDate"))
+        assertEquals("", keptRel.getJSONObject(0).optString("deathDate"))
     }
 }

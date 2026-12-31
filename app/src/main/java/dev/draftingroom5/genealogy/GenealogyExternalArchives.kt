@@ -1474,6 +1474,41 @@ internal object GenealogyExternalArchives {
             }
         }
 
+        // 6. Check relatedPersonFixes (new external dates/places must appear in source; internal date clears stay intact)
+        cleaned.optJSONArray("relatedPersonFixes")?.let { relArr ->
+            val keptRel = JSONArray()
+            for (i in 0 until relArr.length()) {
+                val rf = relArr.optJSONObject(i) ?: continue
+                val copy = JSONObject(rf.toString())
+                listOf("birthDate", "deathDate").forEach { key ->
+                    val v = copy.optString(key).trim()
+                    if (v.isNotBlank() && !isDateSupported(v)) {
+                        copy.remove(key)
+                        stripped.add("Relative $key '$v' not found in source")
+                    }
+                }
+                listOf("birthPlace", "deathPlace").forEach { key ->
+                    val v = copy.optString(key).trim()
+                    if (v.isNotBlank() && !isPlaceSupported(v)) {
+                        copy.remove(key)
+                        stripped.add("Relative $key '$v' not found in source")
+                    }
+                }
+                val hasAction = copy.optBoolean("clearBirthDate", false) ||
+                    copy.optBoolean("clearBirthPlace", false) ||
+                    copy.optBoolean("clearDeathDate", false) ||
+                    copy.optString("birthDate").isNotBlank() ||
+                    copy.optString("birthPlace").isNotBlank() ||
+                    copy.optString("deathDate").isNotBlank() ||
+                    copy.optString("deathPlace").isNotBlank()
+                if (hasAction) {
+                    keptRel.put(copy)
+                    verifiedCount++
+                }
+            }
+            if (keptRel.length() > 0) cleaned.put("relatedPersonFixes", keptRel) else cleaned.remove("relatedPersonFixes")
+        }
+
         // Extract a compact, readable verified quote from the actual downloaded text for user inspection
         val quoteLines = sourceText.lines()
             .map { it.trim() }

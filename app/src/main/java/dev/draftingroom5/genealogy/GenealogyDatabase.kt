@@ -1784,9 +1784,11 @@ internal class GenealogyDatabase private constructor(context: Context) {
         attribution: ManualAttribution,
         resolutionSummary: String = "Resolved timeline conflict",
         unlinkParentId: String? = null,
+        targetPersonId: String? = null,
     ): Boolean {
-        val person = getPerson(personId) ?: return false
-        var updated = person
+        val editId = targetPersonId?.takeIf { it.isNotBlank() } ?: personId
+        val target = getPerson(editId) ?: return false
+        var updated = target
         if (clearBirthDate) {
             updated = updated.copy(birthDate = "", birthYear = null, birthMonth = null, birthDay = null)
         } else if (newBirthDate != null) {
@@ -1812,14 +1814,14 @@ internal class GenealogyDatabase private constructor(context: Context) {
             )
         }
         val (attrLabel, srcId) = recordManualAttribution(
-            personIds = listOf(personId),
+            personIds = listOf(personId, editId).distinct(),
             attribution = attribution,
             actionSummary = resolutionSummary,
         )
         if (!unlinkParentId.isNullOrBlank()) {
             unlinkParentFromPerson(childId = personId, parentId = unlinkParentId)
         }
-        if (updated != person) {
+        if (updated != target) {
             updatePerson(updated, vitalAttribution = attrLabel, vitalSourceId = srcId)
         }
         markProposalResolved(proposalId)
@@ -2543,6 +2545,51 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         if (savedSource != null && !linkedPersonId.isNullOrBlank()) {
                             linkSourceToPerson(linkedPersonId, savedSource.id, "Connection verified via ${savedSource.title}")
                         }
+                    }
+                }
+            }
+        }
+
+        // 8. Apply targeted fixes to a conflicting parent/spouse/relative's record (e.g. clearing a father's copy-pasted birth date)
+        val relatedFixes = changes.optJSONArray("relatedPersonFixes")
+        if (relatedFixes != null && relatedFixes.length() > 0) {
+            for (i in 0 until relatedFixes.length()) {
+                val item = relatedFixes.optJSONObject(i) ?: continue
+                val relId = item.optString("personId").trim()
+                if (relId.isBlank() || relId == person.id) continue
+                val relPerson = getPerson(relId) ?: continue
+                val clearRelB = item.optBoolean("clearBirthDate", false)
+                val clearRelD = item.optBoolean("clearDeathDate", false)
+                val newRelB = item.optString("birthDate").trim().takeIf { it.isNotBlank() }
+                val newRelBP = item.optString("birthPlace").trim().takeIf { it.isNotBlank() }
+                val newRelD = item.optString("deathDate").trim().takeIf { it.isNotBlank() }
+                val newRelDP = item.optString("deathPlace").trim().takeIf { it.isNotBlank() }
+                val clearRelBP = item.optBoolean("clearBirthPlace", false)
+                var updatedRel = relPerson
+                if (clearRelB) {
+                    updatedRel = updatedRel.copy(birthDate = "", birthYear = null, birthMonth = null, birthDay = null)
+                } else if (newRelB != null) {
+                    val bp = parseGedcomDate(newRelB)
+                    updatedRel = updatedRel.copy(birthDate = newRelB, birthYear = bp.year, birthMonth = bp.month, birthDay = bp.day)
+                }
+                if (clearRelBP) {
+                    updatedRel = updatedRel.copy(birthPlace = "")
+                } else if (newRelBP != null) {
+                    updatedRel = updatedRel.copy(birthPlace = newRelBP)
+                }
+                if (clearRelD) {
+                    updatedRel = updatedRel.copy(deathDate = "", deathYear = null, deathMonth = null, deathDay = null)
+                } else if (newRelD != null) {
+                    val dp = parseGedcomDate(newRelD)
+                    updatedRel = updatedRel.copy(deathDate = newRelD, deathYear = dp.year, deathMonth = dp.month, deathDay = dp.day)
+                }
+                if (newRelDP != null) {
+                    updatedRel = updatedRel.copy(deathPlace = newRelDP)
+                }
+                if (updatedRel != relPerson) {
+                    updatePerson(updatedRel, vitalAttribution = defaultSourceAttr, vitalSourceId = defaultSourceId)
+                    if (savedSource != null) {
+                        linkSourceToPerson(relPerson.id, savedSource.id, item.optString("reason").ifBlank { proposal.headline })
                     }
                 }
             }

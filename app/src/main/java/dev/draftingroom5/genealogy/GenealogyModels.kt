@@ -462,6 +462,8 @@ internal data class ConflictResolutionOption(
     val clearDeathDate: Boolean = false,
     val unlinkParentId: String? = null,
     val unlinkParentName: String? = null,
+    val targetPersonId: String? = null,
+    val targetPersonName: String? = null,
     val recommended: Boolean = false,
     val fromAi: Boolean = false,
 )
@@ -470,12 +472,13 @@ internal fun buildConflictResolutionOptions(
     person: GenealogyPerson,
     proposal: GenealogyProposal,
     parents: List<GenealogyPerson> = emptyList(),
+    parentDetails: List<GenealogyPersonDetail> = emptyList(),
 ): List<ConflictResolutionOption> {
     val out = mutableListOf<ConflictResolutionOption>()
     val seenKeys = HashSet<String>()
 
     fun addIfNew(opt: ConflictResolutionOption) {
-        val key = "${opt.clearBirthDate}|${opt.birthDate.orEmpty().uppercase(Locale.ROOT)}|${opt.clearDeathDate}|${opt.deathDate.orEmpty().uppercase(Locale.ROOT)}|${opt.unlinkParentId.orEmpty()}"
+        val key = "${opt.targetPersonId.orEmpty()}|${opt.clearBirthDate}|${opt.birthDate.orEmpty().uppercase(Locale.ROOT)}|${opt.clearDeathDate}|${opt.deathDate.orEmpty().uppercase(Locale.ROOT)}|${opt.unlinkParentId.orEmpty()}"
         if (seenKeys.add(key)) out.add(opt)
     }
 
@@ -492,17 +495,21 @@ internal fun buildConflictResolutionOptions(
             val clearD = item.optBoolean("clearDeathDate", false)
             val unlinkParentId = item.optString("unlinkParentId").trim().takeIf { it.isNotBlank() }
             val unlinkParentName = item.optString("unlinkParentName").trim().takeIf { it.isNotBlank() }
+            val targetPersonId = item.optString("targetPersonId").trim().takeIf { it.isNotBlank() }
+            val targetPersonName = item.optString("targetPersonName").trim().takeIf { it.isNotBlank() }
             if (bDate != null || clearB || dDate != null || clearD || unlinkParentId != null) {
                 addIfNew(
                     ConflictResolutionOption(
                         label = label,
-                        detail = detail.ifBlank { "Suggested by AI review." },
+                        detail = detail.ifBlank { "Suggested by AI investigation." },
                         birthDate = bDate,
                         clearBirthDate = clearB,
                         deathDate = dDate,
                         clearDeathDate = clearD,
                         unlinkParentId = unlinkParentId,
                         unlinkParentName = unlinkParentName,
+                        targetPersonId = targetPersonId,
+                        targetPersonName = targetPersonName,
                         recommended = i == 0,
                         fromAi = true,
                     ),
@@ -511,7 +518,7 @@ internal fun buildConflictResolutionOptions(
         }
     }
 
-    // 2. Smart deterministic options based on the person's recorded birth/death dates & parents
+    // 2. Smart deterministic options based on the person's recorded birth/death dates & full parent family context
     val bParsed = parseGedcomDate(person.birthDate)
     val dParsed = parseGedcomDate(person.deathDate)
     val birthYear = person.birthYear ?: bParsed.year
@@ -521,6 +528,7 @@ internal fun buildConflictResolutionOptions(
     val deathPrecedesBirth = (birthYear != null && deathYear != null && deathYear < birthYear) ||
         proposal.headline.contains("precedes birth", ignoreCase = true)
     val conflictText = "${proposal.headline} ${proposal.reasoning}"
+    val parentDetailsById = parentDetails.associateBy { it.person.id }
     val conflictingParents = parents.filter { parent ->
         val nameMatch = parent.fullName.isNotBlank() && conflictText.contains(parent.fullName, ignoreCase = true)
         val impossibleTimeline = birthYear != null && (
@@ -534,13 +542,63 @@ internal fun buildConflictResolutionOptions(
     if (conflictingParents.isNotEmpty()) {
         val aiAlreadyRecommended = out.any { it.recommended }
         conflictingParents.forEachIndexed { idx, parent ->
+            val pDetail = parentDetailsById[parent.id]
+            val pBirthYear = parent.birthYear ?: parseGedcomDate(parent.birthDate).year
+            val pDeathYear = parent.deathYear ?: parseGedcomDate(parent.deathDate).year
+            val matchingMarriageDate = pDetail?.spouseGroups
+                ?.map { it.family.marriageDate.trim() }
+                ?.firstOrNull { mDate ->
+                    mDate.isNotBlank() && (
+                        mDate.equals(parent.birthDate.trim(), ignoreCase = true) ||
+                            (pBirthYear != null && parseGedcomDate(mDate).year == pBirthYear)
+                        )
+                }
+            val parentBirthConflictsChild = birthYear != null && pBirthYear != null &&
+                (birthYear - pBirthYear < 12 || (parent.sex == "F" && birthYear - pBirthYear > 60))
+            val parentDeathConflictsChild = birthYear != null && pDeathYear != null && birthYear > pDeathYear + 1
+
+            if (matchingMarriageDate != null) {
+                deterministic.add(
+                    ConflictResolutionOption(
+                        label = "Keep ${parent.fullName} & clear copied birth date",
+                        detail = "${parent.fullName}'s birth date (${parent.birthDate}) matches their marriage date ($matchingMarriageDate) — likely a data-entry copy error. Clears ${parent.fullName}'s birth date while keeping the parent link.",
+                        clearBirthDate = true,
+                        targetPersonId = parent.id,
+                        targetPersonName = parent.fullName,
+                        recommended = !aiAlreadyRecommended && idx == 0 && !deathPrecedesBirth,
+                    ),
+                )
+            } else if (parentBirthConflictsChild && parent.birthDate.isNotBlank()) {
+                deterministic.add(
+                    ConflictResolutionOption(
+                        label = "Keep ${parent.fullName} & clear their birth date",
+                        detail = "Clears ${parent.fullName}'s conflicting birth date (${parent.birthDate}) while keeping them linked as parent until verified.",
+                        clearBirthDate = true,
+                        targetPersonId = parent.id,
+                        targetPersonName = parent.fullName,
+                        recommended = !aiAlreadyRecommended && idx == 0 && !deathPrecedesBirth,
+                    ),
+                )
+            } else if (parentDeathConflictsChild && parent.deathDate.isNotBlank()) {
+                deterministic.add(
+                    ConflictResolutionOption(
+                        label = "Keep ${parent.fullName} & clear their death date",
+                        detail = "Clears ${parent.fullName}'s conflicting death date (${parent.deathDate}) while keeping them linked as parent until verified.",
+                        clearDeathDate = true,
+                        targetPersonId = parent.id,
+                        targetPersonName = parent.fullName,
+                        recommended = false,
+                    ),
+                )
+            }
+            // Unlinking is offered only as a non-default fallback if you have confirmed this is the wrong person
             deterministic.add(
                 ConflictResolutionOption(
-                    label = "Unlink parent ${parent.fullName}",
-                    detail = "Disconnect ${parent.fullName} (${parent.lifespanLabel}) as parent without deleting either profile.",
+                    label = "Unlink parent ${parent.fullName} (only if wrong person)",
+                    detail = "Disconnect ${parent.fullName} (${parent.lifespanLabel}) as parent without deleting either profile. Use only if records show they are not the parent.",
                     unlinkParentId = parent.id,
                     unlinkParentName = parent.fullName,
-                    recommended = !aiAlreadyRecommended && idx == 0 && !deathPrecedesBirth,
+                    recommended = false,
                 ),
             )
         }
