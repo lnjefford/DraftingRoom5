@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 16 76 76" width="128" height="128" fill="none">
+  <circle cx="54" cy="54" r="35" fill="#0B132B" />
+  <path
+    d="M86,54a32,32 0,1 1,-64 0a32,32 0,1 1,64 0"
+    stroke="#FFC66D"
+    stroke-width="2"
+    fill="none"
+  />
+  <path
+    d="M79.83,66.04a28.5,28.5 0,0 1,-18.45 15.49M28.17,41.96a28.5,28.5 0,0 1,18.45 -15.49"
+    stroke="#FFC66D"
+    stroke-width="1.2"
+    stroke-linecap="round"
+    fill="none"
+  />
+  <path
+    d="M77.63,69.94L79.52,72.48M73.8,74.5L75.12,77.38M69.11,78.17L69.8,81.26M63.75,80.78L63.78,83.95M30.37,38.06L28.48,35.52M34.2,33.5L32.88,30.62M38.89,29.83L38.2,26.74M44.25,27.22L44.22,24.05"
+    stroke="#FFC66D"
+    stroke-width="0.9"
+    stroke-linecap="round"
+    fill="none"
+  />
+  <g transform="translate(53, 52) scale(0.79) translate(-54, -54)">
+    <path
+      d="M44,29h4v6h-4zM53,29h4v6h-4zM62,29h4v6h-4z"
+      fill="#FFC66D"
+    />
+    <path
+      d="M36,29h37v11h-23v10h10c12,0 20,7 20,17c0,12 -9,19 -23,19c-10,0 -19,-4 -24,-11l9,-7c4,5 9,7 15,7c7,0 11,-3 11,-8c0,-5 -4,-8 -11,-8h-21zM44,29h4v6h-4zM53,29h4v6h-4zM62,29h4v6h-4z"
+      fill="#F4F0E7"
+      fill-rule="evenodd"
+    />
+  </g>
+</svg>

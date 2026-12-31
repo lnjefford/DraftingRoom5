@@ -333,7 +333,7 @@ export default function App() {
             setSearchQuery('');
           }}
         >
-          <img src="/draftingroom5-mark.png" alt="DraftingRoom5" className="brand-mark" />
+          <img src="/draftingroom5-icon.svg" alt="DraftingRoom5" className="brand-mark" />
           <h1 className="brand-title">Genealogy</h1>
         </div>
 

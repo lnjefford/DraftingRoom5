@@ -72,7 +72,16 @@ const StoryCard: React.FC<{
       {story.headline}
     </h3>
 
-    <p style={{ margin: 0, fontSize: '0.92rem', lineHeight: 1.6, color: 'rgba(245,241,232,0.92)' }}>
+    <p
+      style={{
+        margin: 0,
+        fontSize: '0.92rem',
+        lineHeight: 1.6,
+        color: 'rgba(245,241,232,0.92)',
+        overflowWrap: 'anywhere',
+        wordBreak: 'break-word',
+      }}
+    >
       {story.summary}
     </p>
 
@@ -115,7 +124,7 @@ export const StoriesTab: React.FC<StoriesTabProps> = ({
   return (
     <div className="section-stack">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-        <div>
+        <div style={{ minWidth: 0, flex: 1 }}>
           <div className="eyebrow">AI FAMILY STORIES</div>
           <div className="muted" style={{ fontSize: '0.8rem', marginTop: 2 }}>
             Daily discoveries learned from your ancestors&apos; notes · {remainingToday} of {maxExtraPerDay} extra left today

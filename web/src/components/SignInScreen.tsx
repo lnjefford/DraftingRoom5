@@ -63,7 +63,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
     return (
       <div className="auth-center">
         <div className="auth-card">
-          <img src="/draftingroom5-mark.png" alt="DraftingRoom5" className="brand-mark" style={{ width: 58, height: 58, borderRadius: 16 }} />
+          <img src="/draftingroom5-icon.svg" alt="DraftingRoom5" className="brand-mark" style={{ width: 64, height: 64 }} />
           <div className="eyebrow">FAMILY ARCHIVE ACCESS</div>
           <h1 className="brand-title" style={{ fontSize: '1.85rem', whiteSpace: 'normal' }}>
             Invitation Required
@@ -94,10 +94,10 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
     <div className="auth-center">
       <div className="auth-card">
         <img
-          src="/draftingroom5-mark.png"
+          src="/draftingroom5-icon.svg"
           alt="DraftingRoom5"
           className="brand-mark"
-          style={{ width: 64, height: 64, borderRadius: 18 }}
+          style={{ width: 72, height: 72 }}
         />
         <div className="eyebrow">PRIVATE FAMILY GENEALOGY</div>
         <h1 className="brand-title" style={{ fontSize: '2rem', whiteSpace: 'normal' }}>

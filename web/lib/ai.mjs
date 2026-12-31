@@ -248,7 +248,13 @@ function buildFallbackStory(candidate, dateIso, ownerId, homePersonId) {
   const p = candidate.person;
   const relPrefix = candidate.relationshipLabel ? `Your ${candidate.relationshipLabel.toLowerCase()}, ` : '';
   const bestNote = candidate.notes
-    .map((n) => (n || '').trim().replace(/\s+/g, ' '))
+    .map((n) =>
+      (n || '')
+        .replace(/<\s*https?:\/\/[^>]+>/gi, '')
+        .replace(/https?:\/\/\S+/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    )
     .find((n) => n.length >= 40);
   let summary;
   if (bestNote) {
