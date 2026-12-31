@@ -2256,6 +2256,26 @@ private fun ProposalCard(
                             if (line != null) add(line)
                         }
                     }
+                    obj?.optJSONArray("relatedPersonFixes")?.let { relFixes ->
+                        for (i in 0 until relFixes.length().coerceAtMost(4)) {
+                            val rf = relFixes.optJSONObject(i) ?: continue
+                            val relLabel = rf.optString("relationship").trim().ifBlank { "Relative" }
+                            val relName = rf.optString("personName").trim().ifBlank { rf.optString("personId").trim() }
+                            if (relName.isBlank()) continue
+                            val edits = buildList {
+                                if (rf.optBoolean("clearBirthDate", false)) add("remove birth date")
+                                rf.optString("birthDate").trim().takeIf { it.isNotBlank() }?.let { add("birth → $it") }
+                                if (rf.optBoolean("clearBirthPlace", false)) add("clear birthplace")
+                                rf.optString("birthPlace").trim().takeIf { it.isNotBlank() }?.let { add("birthplace → $it") }
+                                if (rf.optBoolean("clearDeathDate", false)) add("remove death date")
+                                rf.optString("deathDate").trim().takeIf { it.isNotBlank() }?.let { add("death → $it") }
+                                rf.optString("deathPlace").trim().takeIf { it.isNotBlank() }?.let { add("death place → $it") }
+                            }
+                            if (edits.isNotEmpty()) {
+                                add("+ Fix $relLabel $relName: ${edits.joinToString(", ")}")
+                            }
+                        }
+                    }
                     obj?.optString("givenName")?.takeIf { it.isNotBlank() }?.let { add("+ Given name: $it") }
                     obj?.optString("surname")?.takeIf { it.isNotBlank() }?.let { add("+ Surname: $it") }
                     obj?.optString("aka")?.takeIf { it.isNotBlank() }?.let { add("+ Also known as: $it") }
@@ -2591,8 +2611,9 @@ private fun ResolveConflictDialog(
             val detail = db.getPersonDetail(proposal.personId)
             val p = detail?.person ?: db.getPerson(proposal.personId)
             val parents = detail?.parents.orEmpty()
+            val parentDetails = parents.mapNotNull { db.getPersonDetail(it.id) }
             val homeName = runCatching { db.getHomePersonDisplayName() }.getOrNull()
-            Triple(p, homeName, p?.let { buildConflictResolutionOptions(it, proposal, parents) }.orEmpty())
+            Triple(p, homeName, p?.let { buildConflictResolutionOptions(it, proposal, parents, parentDetails) }.orEmpty())
         }
         val (p, homeName, builtOptions) = loaded
         person = p
@@ -2752,6 +2773,7 @@ private fun ResolveConflictDialog(
                         val dDate = if (customMode) customDeathDate.trim().takeIf { it.isNotBlank() } else chosenOption?.deathDate
                         val clearD = if (customMode) customDeathDate.trim().isBlank() else (chosenOption?.clearDeathDate == true)
                         val unlinkPid = if (customMode) null else chosenOption?.unlinkParentId
+                        val targetPid = if (customMode) null else chosenOption?.targetPersonId
                         val summaryLabel = if (customMode) "Updated dates manually" else chosenOption!!.label
                         withContext(Dispatchers.IO) {
                             db.resolveConflictProposal(
@@ -2764,10 +2786,16 @@ private fun ResolveConflictDialog(
                                 attribution = attribution,
                                 resolutionSummary = summaryLabel,
                                 unlinkParentId = unlinkPid,
+                                targetPersonId = targetPid,
                             )
                         }
                         saving = false
-                        onResolved("$summaryLabel for ${p.fullName} (attributed to ${attribution.displayLabel}).")
+                        val affectedName = if (!customMode) {
+                            chosenOption?.targetPersonName?.takeIf { it.isNotBlank() } ?: p.fullName
+                        } else {
+                            p.fullName
+                        }
+                        onResolved("$summaryLabel for $affectedName (attributed to ${attribution.displayLabel}).")
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = GenMint, contentColor = GenBackground),
