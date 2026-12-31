@@ -1265,15 +1265,35 @@ private fun ArchivedSourceReaderDialog(
     onOpenOriginalUrl: (String) -> Unit,
     onUnlink: () -> Unit,
 ) {
-    val archivedText by produceState<String?>(initialValue = null, source.localArchivePath) {
+    val archivedContent by produceState<Pair<Boolean, String>?>(initialValue = null, source.localArchivePath) {
         value = withContext(Dispatchers.IO) {
             val path = source.localArchivePath
             if (path.isNotBlank()) {
                 val f = java.io.File(path)
-                if (f.isFile && (path.endsWith(".txt", ignoreCase = true) || source.mimeType.startsWith("text/"))) {
-                    runCatching { f.readText(Charsets.UTF_8).take(16_000) }.getOrNull()
-                } else if (f.isFile) {
-                    "Saved offline file: ${f.name} (${f.length() / 1024} KB)"
+                if (f.isFile) {
+                    val isHtml = path.endsWith(".html", ignoreCase = true) ||
+                        path.endsWith(".htm", ignoreCase = true) ||
+                        source.mimeType.equals("text/html", ignoreCase = true)
+                    if (isHtml) {
+                        val html = runCatching { f.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+                        if (html.isNotBlank()) true to html else null
+                    } else if (path.endsWith(".txt", ignoreCase = true) || source.mimeType.startsWith("text/")) {
+                        val raw = runCatching { f.readText(Charsets.UTF_8).take(24_000) }.getOrNull().orEmpty()
+                        if (raw.isNotBlank()) {
+                            val sep = raw.indexOf("----------------------------------------")
+                            val body = if (sep >= 0) raw.substring(sep + 40).trim() else raw
+                            val html = GenealogyExternalArchives.buildReadableHtmlArchive(
+                                title = source.title.ifBlank { "Archived Source" },
+                                originalUrl = source.url,
+                                capturedAtIso = "",
+                                structuredLines = emptyList(),
+                                bodyText = body,
+                            )
+                            true to html
+                        } else null
+                    } else {
+                        false to "Saved offline file: ${f.name} (${f.length() / 1024} KB)"
+                    }
                 } else null
             } else null
         }
@@ -1294,14 +1314,55 @@ private fun ArchivedSourceReaderDialog(
             }
         },
         text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                val body = archivedText?.takeIf { it.isNotBlank() }
-                    ?: source.excerpt.takeIf { it.isNotBlank() }
-                    ?: "Source linked to this profile."
-                Text(body, style = MaterialTheme.typography.bodySmall, lineHeight = 19.sp)
+            val loaded = archivedContent
+            if (loaded != null && loaded.first) {
+                val htmlDoc = loaded.second
+                androidx.compose.ui.viewinterop.AndroidView(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .border(1.dp, GenBorder.copy(alpha = 0.6f), RoundedCornerShape(12.dp)),
+                    factory = { ctx ->
+                        android.webkit.WebView(ctx).apply {
+                            settings.javaScriptEnabled = false
+                            settings.blockNetworkLoads = true
+                            settings.loadsImagesAutomatically = false
+                            settings.builtInZoomControls = true
+                            settings.displayZoomControls = false
+                            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                            loadDataWithBaseURL(
+                                source.url.takeIf { it.startsWith("http") } ?: "about:blank",
+                                htmlDoc,
+                                "text/html",
+                                "UTF-8",
+                                null,
+                            )
+                        }
+                    },
+                    update = { webView ->
+                        if (webView.tag != htmlDoc.hashCode()) {
+                            webView.tag = htmlDoc.hashCode()
+                            webView.loadDataWithBaseURL(
+                                source.url.takeIf { it.startsWith("http") } ?: "about:blank",
+                                htmlDoc,
+                                "text/html",
+                                "UTF-8",
+                                null,
+                            )
+                        }
+                    },
+                )
+            } else {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val body = loaded?.second?.takeIf { it.isNotBlank() }
+                        ?: source.excerpt.takeIf { it.isNotBlank() }
+                        ?: "Source linked to this profile."
+                    Text(body, style = MaterialTheme.typography.bodySmall, lineHeight = 19.sp)
+                }
             }
         },
         confirmButton = {

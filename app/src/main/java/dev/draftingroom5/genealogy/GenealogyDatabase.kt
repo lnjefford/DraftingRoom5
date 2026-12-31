@@ -454,6 +454,11 @@ internal class GenealogyDatabase private constructor(context: Context) {
             listOf("people", "people_fts", "families", "family_children", "events", "notes", "media", "sources", "person_sources", "proposals", "researched", "daily_stories")
                 .forEach { database.execSQL("DELETE FROM $it") }
 
+            // Purge stale archived source/media files before extracting the imported backup so old broken captures never persist
+            listOf(capturedSourcesDir, capturedMediaDir, stagedSourcesDir).forEach { dir ->
+                dir.listFiles()?.forEach { f -> if (f.isFile) runCatching { f.delete() } }
+            }
+
             val summary = GedcomCodec.importAuto(
                 inputStream = inputStream,
                 extractedMediaDir = capturedMediaDir,
@@ -1642,9 +1647,12 @@ internal class GenealogyDatabase private constructor(context: Context) {
 
         // 1. Save & archive verified external source first so events and vitals can reference its source ID
         var savedSource: GenealogySourceRecord? = null
-        val hasExternalSource = !isCleanupProposal && (sourceUrl.startsWith("http") || archivePath.isNotBlank())
+        val isUsableExternalUrl = sourceUrl.startsWith("http") &&
+            !GenealogyExternalArchives.isBareHomepageUrl(sourceUrl) &&
+            !GenealogyExternalArchives.isUnresolvedProxyUrl(sourceUrl)
+        val hasExternalSource = !isCleanupProposal && (isUsableExternalUrl || archivePath.isNotBlank())
         if (hasExternalSource) {
-            // Validate existing archive file (reject broken browser/JS/login-wall captures) and promote from staged_sources
+            // Validate existing archive file (reject broken browser/JS/login-wall/bot-block captures) and promote from staged_sources
             if (archivePath.isNotBlank()) {
                 val existingFile = File(archivePath)
                 val isBrokenTxt = existingFile.isFile &&
@@ -1688,9 +1696,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     }
                 }
                 val captureStatus = if (captureBlockedReason.isNotBlank()) {
-                    "Verified research summary ($captureBlockedReason — open original URL in browser for full record)"
+                    "Web reference only ($captureBlockedReason — open original URL in browser to verify)"
                 } else {
-                    "Verified research summary (open original URL in browser for full record)"
+                    "Web reference only (open original URL in browser to verify)"
                 }
                 val fallbackFile = GenealogyExternalArchives.writeFallbackSourceArchive(
                     title = sourceTitle.ifBlank { proposal.headline },
@@ -1725,6 +1733,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 )
                 archivePath = fallbackFile.absolutePath
             }
+            val finalMime = if (archivePath.isNotBlank()) {
+                GedcomCodec.guessMimeTypeForFileName(File(archivePath).name)
+            } else sourceMime
             savedSource = upsertSource(
                 GenealogySourceRecord(
                     id = "",
@@ -1733,7 +1744,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         ?: sourceTitle,
                     url = sourceUrl,
                     localArchivePath = archivePath,
-                    mimeType = sourceMime,
+                    mimeType = finalMime,
                     excerpt = sourceExcerpt,
                     capturedAtMillis = System.currentTimeMillis(),
                 ),
@@ -4040,6 +4051,37 @@ internal class GenealogyDatabase private constructor(context: Context) {
         return resolver.openInputStream(fileUri)?.use { stream ->
             importGedcom(stream, sourceFileName = chosen.first, notifyBackup = false, onProgress = onProgress)
         }
+    }
+
+    /**
+     * Reloads the local genealogy database directly from the user's linked Google Drive Archive folder
+     * (or linked single .gdz file), replacing local data and purging stale local captures while keeping
+     * their home person selection intact when present.
+     */
+    fun reloadFromLinkedArchiveTarget(
+        onProgress: (people: Int, families: Int) -> Unit = { _, _ -> },
+    ): Result<GedcomImportSummary> = runCatching {
+        val savedHomeId = getMeta("home_person_id")?.takeIf { it.isNotBlank() }
+        val folderUriStr = getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() }
+        val fileUriStr = getMeta("backup_file_uri")?.takeIf { it.isNotBlank() }
+        check(folderUriStr != null || fileUriStr != null) { "Link your Google Drive Archive folder first." }
+
+        val summary = when {
+            folderUriStr != null -> {
+                importFromSafFolderIfPresent(Uri.parse(folderUriStr), onProgress = onProgress)
+                    ?: error("No DraftingRoom5-Genealogy-Backup.gdz or .ged file found in your Archive folder.")
+            }
+            else -> {
+                val uri = Uri.parse(fileUriStr!!)
+                appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    importGedcom(stream, sourceFileName = "Google Drive Backup (.gdz)", notifyBackup = false, onProgress = onProgress)
+                } ?: error("Could not read linked Google Drive backup file.")
+            }
+        }
+        if (savedHomeId != null && getPerson(savedHomeId) != null) {
+            setMeta("home_person_id", savedHomeId)
+        }
+        summary
     }
 
     /** Restores the local genealogy database from a GEDCOM 7.0 (.gdz) recovery archive. */

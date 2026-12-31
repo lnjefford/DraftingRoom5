@@ -258,6 +258,18 @@ internal object GenealogyExternalArchives {
     ): ArchivedWebResource? = withContext(Dispatchers.IO) {
         val parsed = runCatching { URL(resourceUrl) }.getOrNull() ?: return@withContext null
         if (parsed.protocol != "https" && parsed.protocol != "http") return@withContext null
+        if (isBareHomepageUrl(resourceUrl)) {
+            return@withContext ArchivedWebResource(
+                originalUrl = resourceUrl,
+                finalUrl = resourceUrl,
+                title = deriveFriendlySourceTitle("", resourceUrl),
+                mimeType = "text/plain",
+                localFile = null,
+                extractedText = "",
+                candidateImageUrls = emptyList(),
+                captureBlockedReason = "URL points to a site homepage rather than a specific record",
+            )
+        }
 
         val capturedAtIso = java.time.Instant.now().toString()
         val safeStem = fileStem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(56).ifBlank { "source_${System.currentTimeMillis()}" }
@@ -270,6 +282,18 @@ internal object GenealogyExternalArchives {
 
         // 2. If a grounding redirect resolved to WikiTree/Wikipedia/LOC, use their structured API
         if (fetched.finalUrl != resourceUrl) {
+            if (isBareHomepageUrl(fetched.finalUrl)) {
+                return@withContext ArchivedWebResource(
+                    originalUrl = resourceUrl,
+                    finalUrl = fetched.finalUrl,
+                    title = deriveFriendlySourceTitle("", fetched.finalUrl),
+                    mimeType = "text/plain",
+                    localFile = null,
+                    extractedText = "",
+                    candidateImageUrls = emptyList(),
+                    captureBlockedReason = "Link redirected to a site homepage rather than a specific record",
+                )
+            }
             tryFetchStructuredPublicApi(resourceUrl, fetched.finalUrl, destDir, safeStem, capturedAtIso)?.let { return@withContext it }
         }
 
@@ -352,26 +376,25 @@ internal object GenealogyExternalArchives {
                     )
                 }
                 val images = (structured.imageUrls + extractCandidateImages(html, fetched.finalUrl)).distinct().take(4)
-                val snapshot = buildString {
-                    appendLine("TITLE: $title")
-                    appendLine("URL: ${fetched.finalUrl}")
-                    if (fetched.finalUrl != resourceUrl && !resourceUrl.contains("vertexaisearch.cloud.google.com", ignoreCase = true)) {
-                        appendLine("REDIRECT_URL: $resourceUrl")
-                    }
-                    appendLine("CAPTURED_AT: $capturedAtIso")
-                    appendLine("----------------------------------------")
-                    appendLine()
-                    append(combinedText.take(40_000))
-                }
-                val out = File(destDir, "$safeStem.txt")
-                out.writeText(snapshot, Charsets.UTF_8)
+                val cleanedDisplayText = cleanSourceBoilerplateLines(combinedText).joinToString("\n").ifBlank { combinedText }
+                val htmlArchive = buildReadableHtmlArchive(
+                    title = title,
+                    originalUrl = fetched.finalUrl,
+                    capturedAtIso = capturedAtIso,
+                    structuredLines = structured.summaryLines,
+                    bodyText = cleanedDisplayText.take(40_000),
+                    captureStatus = "Archived offline copy from original web record",
+                    imageUrl = images.firstOrNull(),
+                )
+                val out = File(destDir, "$safeStem.html")
+                out.writeText(htmlArchive, Charsets.UTF_8)
                 ArchivedWebResource(
                     originalUrl = resourceUrl,
                     finalUrl = fetched.finalUrl,
                     title = title,
-                    mimeType = "text/plain",
+                    mimeType = "text/html",
                     localFile = out,
-                    extractedText = combinedText.take(18_000),
+                    extractedText = cleanedDisplayText.take(18_000),
                     candidateImageUrls = images,
                 )
             }
@@ -398,21 +421,25 @@ internal object GenealogyExternalArchives {
                 val jsonText = runCatching { httpGetText(apiUrl, 512_000) }.getOrNull() ?: return null
                 val parsedPerson = parseWikiTreePersonApi(jsonText, wikiId) ?: return null
                 destDir.mkdirs()
-                val out = File(destDir, "$safeStem.txt")
-                val snapshot = buildString {
-                    appendLine("TITLE: ${parsedPerson.title}")
-                    appendLine("URL: $canonicalUrl")
-                    appendLine("CAPTURED_AT: $capturedAtIso")
-                    appendLine("----------------------------------------")
-                    appendLine()
-                    append(parsedPerson.body.take(40_000))
-                }
-                out.writeText(snapshot, Charsets.UTF_8)
+                val out = File(destDir, "$safeStem.html")
+                val bodyLines = parsedPerson.body.lines()
+                val keyFactLines = bodyLines.takeWhile { it.isNotBlank() }
+                val bioText = bodyLines.dropWhile { it.isNotBlank() }.joinToString("\n").trim()
+                val htmlArchive = buildReadableHtmlArchive(
+                    title = parsedPerson.title,
+                    originalUrl = canonicalUrl,
+                    capturedAtIso = capturedAtIso,
+                    structuredLines = keyFactLines,
+                    bodyText = bioText.ifBlank { parsedPerson.body }.take(40_000),
+                    captureStatus = "Archived offline copy from WikiTree public API",
+                    imageUrl = parsedPerson.imageUrls.firstOrNull(),
+                )
+                out.writeText(htmlArchive, Charsets.UTF_8)
                 return ArchivedWebResource(
                     originalUrl = originalUrl,
                     finalUrl = canonicalUrl,
                     title = parsedPerson.title,
-                    mimeType = "text/plain",
+                    mimeType = "text/html",
                     localFile = out,
                     extractedText = parsedPerson.body.take(18_000),
                     candidateImageUrls = parsedPerson.imageUrls,
@@ -428,21 +455,22 @@ internal object GenealogyExternalArchives {
                 val jsonText = runCatching { httpGetText(apiUrl, 512_000) }.getOrNull() ?: return null
                 val parsedWiki = parseWikipediaExtractApi(jsonText) ?: return null
                 destDir.mkdirs()
-                val out = File(destDir, "$safeStem.txt")
-                val snapshot = buildString {
-                    appendLine("TITLE: ${parsedWiki.title}")
-                    appendLine("URL: $canonicalUrl")
-                    appendLine("CAPTURED_AT: $capturedAtIso")
-                    appendLine("----------------------------------------")
-                    appendLine()
-                    append(parsedWiki.body.take(40_000))
-                }
-                out.writeText(snapshot, Charsets.UTF_8)
+                val out = File(destDir, "$safeStem.html")
+                val htmlArchive = buildReadableHtmlArchive(
+                    title = parsedWiki.title,
+                    originalUrl = canonicalUrl,
+                    capturedAtIso = capturedAtIso,
+                    structuredLines = emptyList(),
+                    bodyText = parsedWiki.body.take(40_000),
+                    captureStatus = "Archived offline copy from Wikipedia",
+                    imageUrl = parsedWiki.imageUrls.firstOrNull(),
+                )
+                out.writeText(htmlArchive, Charsets.UTF_8)
                 return ArchivedWebResource(
                     originalUrl = originalUrl,
                     finalUrl = canonicalUrl,
                     title = parsedWiki.title,
-                    mimeType = "text/plain",
+                    mimeType = "text/html",
                     localFile = out,
                     extractedText = parsedWiki.body.take(18_000),
                     candidateImageUrls = parsedWiki.imageUrls,
@@ -509,7 +537,238 @@ internal object GenealogyExternalArchives {
         return null
     }
 
-    /** Writes a permanent offline text record when a remote site blocks direct download (e.g. login wall/paywall/JS shell). */
+    private val SOURCE_BOILERPLATE_EXACT = setOf(
+        "skip to main content",
+        "register",
+        "sign in",
+        "log in",
+        "remove ads",
+        "add photos",
+        "request photo",
+        "show map",
+        "share",
+        "save to",
+        "suggest",
+        "toggle dropdown",
+        "suggest edits",
+        "report duplicate",
+        "read more",
+        "loading...",
+        "find a grave",
+        "flower delivery",
+        "plant memorial tree",
+        "gravestone cleaning",
+        "sponsor this memorial",
+        "records on ancestry",
+        "by ancestry®",
+        "source hide citation",
+        "view source",
+        "reclaim management dismiss",
+        "yes, fulfill request",
+        "no, this is not a grave photo",
+        "memorial",
+    )
+
+    private val SOURCE_BOILERPLATE_SUBSTRINGS = listOf(
+        "unlock ad-free browsing",
+        "memorial updated successfully",
+        "yeah, no more ads!",
+        "your suggestions have been submitted",
+        "your edit to family members involves a famous memorial",
+        "memorial transferred successfully",
+        "your edit did not contain any changes",
+        "your suggested merge has been submitted",
+        "managed by find a grave",
+        "previous manager",
+        "would you like to reclaim management",
+        "you are now the manager of this memorial",
+        "thanks for helping with find a grave",
+        "you may request to transfer up to",
+        "you are nearing the transfer limit",
+        "photo request sent successfully",
+        "photo request successfully deleted",
+        "failed to delete photo request",
+        "memorial transfer successful",
+        "as manager of this memorial you can add or update",
+        "the photo request has been fulfilled or deleted",
+        "photo requests are not allowed for this cemetery",
+        "sponsor this memorial with an exclusive premium layout",
+        "fulfill photo request for",
+        "photo request fulfilled",
+        "an email has been sent to the person who requested",
+        "there is an open photo request for this memorial",
+        "are you adding a grave photo that will fulfill",
+        "a photo has been added for this memorial and is waiting",
+        "drag images here or select from",
+        "tribute notifications",
+        "stay up-to-date on",
+        "= 1200\">",
+    )
+
+    /** Strips website navigation, ad prompts, and interactive form clutter from captured source text. */
+    internal fun cleanSourceBoilerplateLines(rawText: String): List<String> {
+        val out = mutableListOf<String>()
+        var lastLower = ""
+        for (rawLine in rawText.lines()) {
+            val line = rawLine.replace(Regex("[ \\t]+"), " ").trim()
+            if (line.isBlank()) {
+                if (out.isNotEmpty() && out.last().isNotEmpty()) out.add("")
+                continue
+            }
+            val lower = line.lowercase(Locale.ROOT)
+            if (lower in SOURCE_BOILERPLATE_EXACT) continue
+            if (SOURCE_BOILERPLATE_SUBSTRINGS.any { lower.contains(it) }) continue
+            if (lower == lastLower && line.length < 140) continue
+            out.add(line)
+            lastLower = lower
+        }
+        while (out.isNotEmpty() && out.last().isEmpty()) out.removeAt(out.lastIndex)
+        return out
+    }
+
+    private fun escapeHtml(text: String): String = text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+
+    /**
+     * Generates a self-contained, styled Reader-Mode HTML5 document that renders cleanly inside
+     * DraftingRoom5, Google Drive, and any mobile or desktop browser with zero external dependencies.
+     */
+    internal fun buildReadableHtmlArchive(
+        title: String,
+        originalUrl: String,
+        capturedAtIso: String,
+        structuredLines: List<String>,
+        bodyText: String,
+        captureStatus: String? = null,
+        imageUrl: String? = null,
+    ): String {
+        val safeTitle = escapeHtml(title.ifBlank { "Archived Source" })
+        val safeUrl = escapeHtml(originalUrl)
+        val prettyDate = capturedAtIso.substringBefore('T').ifBlank { capturedAtIso }
+
+        val factRows = structuredLines
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(18)
+
+        val cleanedLines = cleanSourceBoilerplateLines(bodyText)
+        val sectionHeadings = setOf(
+            "birth", "death", "burial", "gravesite details", "family members",
+            "parents", "spouse", "spouses", "siblings", "children", "bio", "biography",
+            "sources", "citation", "linked people", "citation notes", "recorded summary",
+        )
+
+        val bodyHtml = buildString {
+            val paragraphBuf = mutableListOf<String>()
+            fun flushParagraph() {
+                if (paragraphBuf.isEmpty()) return
+                val joined = paragraphBuf.joinToString(" ").trim()
+                if (joined.isNotBlank()) {
+                    appendLine("      <p>${escapeHtml(joined)}</p>")
+                }
+                paragraphBuf.clear()
+            }
+            for (line in cleanedLines) {
+                if (line.isBlank()) {
+                    flushParagraph()
+                    continue
+                }
+                val lower = line.lowercase(Locale.ROOT)
+                when {
+                    lower in sectionHeadings -> {
+                        flushParagraph()
+                        appendLine("      <h2>${escapeHtml(line)}</h2>")
+                    }
+                    line.startsWith("- ") || line.startsWith("• ") -> {
+                        flushParagraph()
+                        appendLine("      <div class=\"bullet\">${escapeHtml(line.removePrefix("- ").removePrefix("• ").trim())}</div>")
+                    }
+                    line.length <= 72 && (Regex("""\b\d{4}\s*[–-]\s*\d{4}\b""").containsMatchIn(line) || line.contains(':')) -> {
+                        flushParagraph()
+                        appendLine("      <div class=\"fact-line\">${escapeHtml(line)}</div>")
+                    }
+                    else -> {
+                        if (paragraphBuf.size >= 3 || paragraphBuf.sumOf { it.length } > 360) {
+                            flushParagraph()
+                        }
+                        paragraphBuf.add(line)
+                    }
+                }
+            }
+            flushParagraph()
+        }
+
+        return buildString {
+            appendLine("<!DOCTYPE html>")
+            appendLine("<html lang=\"en\">")
+            appendLine("<head>")
+            appendLine("  <meta charset=\"utf-8\">")
+            appendLine("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+            appendLine("  <title>$safeTitle</title>")
+            appendLine("  <style>")
+            appendLine("    :root { --bg:#faf7f0; --card:#ffffff; --ink:#1f1c18; --muted:#6b6358; --accent:#8b5e34; --border:#e6dfd3; --fact:#f4efe6; }")
+            appendLine("    @media (prefers-color-scheme: dark) { :root { --bg:#121316; --card:#1b1d22; --ink:#f2ede4; --muted:#a59e92; --accent:#d8b26e; --border:#2d3038; --fact:#22252c; } }")
+            appendLine("    * { box-sizing:border-box; }")
+            appendLine("    body { margin:0; padding:18px 14px 36px; background:var(--bg); color:var(--ink); font-family:Georgia,'Times New Roman',serif; line-height:1.65; }")
+            appendLine("    .sheet { max-width:740px; margin:0 auto; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:22px 22px 28px; box-shadow:0 4px 18px rgba(0,0,0,0.06); }")
+            appendLine("    .eyebrow { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; font-size:11px; letter-spacing:1.2px; text-transform:uppercase; color:var(--accent); font-weight:700; margin-bottom:6px; }")
+            appendLine("    h1 { margin:0 0 10px; font-size:24px; line-height:1.25; font-weight:700; }")
+            appendLine("    .meta { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; font-size:12.5px; color:var(--muted); display:flex; flex-wrap:wrap; gap:8px 14px; padding-bottom:14px; border-bottom:1px solid var(--border); margin-bottom:16px; }")
+            appendLine("    .meta a { color:var(--accent); text-decoration:none; word-break:break-all; }")
+            appendLine("    .meta a:hover { text-decoration:underline; }")
+            appendLine("    .status { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; font-size:12px; background:var(--fact); border-left:3px solid var(--accent); padding:8px 12px; border-radius:6px; color:var(--muted); margin-bottom:16px; }")
+            appendLine("    .facts { background:var(--fact); border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin-bottom:18px; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; font-size:13.5px; }")
+            appendLine("    .facts-title { font-size:11px; letter-spacing:1px; text-transform:uppercase; color:var(--accent); font-weight:700; margin-bottom:8px; }")
+            appendLine("    .facts ul { margin:0; padding-left:18px; }")
+            appendLine("    .facts li { margin:4px 0; }")
+            appendLine("    h2 { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; font-size:13px; letter-spacing:0.8px; text-transform:uppercase; color:var(--accent); margin:20px 0 6px; padding-top:10px; border-top:1px solid var(--border); }")
+            appendLine("    p { margin:0 0 12px; font-size:15.5px; }")
+            appendLine("    .fact-line { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; font-size:14px; margin:3px 0; }")
+            appendLine("    .bullet { padding-left:14px; position:relative; margin:4px 0; font-size:15px; }")
+            appendLine("    .bullet:before { content:'•'; position:absolute; left:0; color:var(--accent); }")
+            appendLine("    .footer { margin-top:24px; padding-top:12px; border-top:1px solid var(--border); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; font-size:11.5px; color:var(--muted); }")
+            appendLine("  </style>")
+            appendLine("</head>")
+            appendLine("<body>")
+            appendLine("  <article class=\"sheet\">")
+            appendLine("    <div class=\"eyebrow\">Archived Genealogical Source</div>")
+            appendLine("    <h1>$safeTitle</h1>")
+            appendLine("    <div class=\"meta\">")
+            if (prettyDate.isNotBlank()) appendLine("      <span>Captured: ${escapeHtml(prettyDate)}</span>")
+            if (originalUrl.startsWith("http")) {
+                appendLine("      <span>Original: <a href=\"$safeUrl\" target=\"_blank\" rel=\"noopener\">$safeUrl</a></span>")
+            }
+            if (!imageUrl.isNullOrBlank() && imageUrl.startsWith("https://")) {
+                appendLine("      <span>Image: <a href=\"${escapeHtml(imageUrl)}\" target=\"_blank\" rel=\"noopener\">View original photo</a></span>")
+            }
+            appendLine("    </div>")
+            if (!captureStatus.isNullOrBlank()) {
+                appendLine("    <div class=\"status\">${escapeHtml(captureStatus)}</div>")
+            }
+            if (factRows.isNotEmpty()) {
+                appendLine("    <section class=\"facts\">")
+                appendLine("      <div class=\"facts-title\">Extracted Key Facts</div>")
+                appendLine("      <ul>")
+                factRows.forEach { row -> appendLine("        <li>${escapeHtml(row)}</li>") }
+                appendLine("      </ul>")
+                appendLine("    </section>")
+            }
+            appendLine("    <section class=\"content\">")
+            append(bodyHtml)
+            appendLine("    </section>")
+            appendLine("    <footer class=\"footer\">Saved offline by DraftingRoom5 Genealogy Archive.</footer>")
+            appendLine("  </article>")
+            appendLine("</body>")
+            appendLine("</html>")
+        }
+    }
+
+    /** Writes a permanent offline Reader-Mode HTML record when a remote site blocks direct download. */
     fun writeFallbackSourceArchive(
         title: String,
         originalUrl: String,
@@ -520,18 +779,17 @@ internal object GenealogyExternalArchives {
     ): File {
         destDir.mkdirs()
         val safeStem = fileStem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(56).ifBlank { "source_${System.currentTimeMillis()}" }
-        val out = File(destDir, "$safeStem.txt")
+        val out = File(destDir, "$safeStem.html")
         val resolvedTitle = deriveFriendlySourceTitle(title, originalUrl)
-        val content = buildString {
-            appendLine("TITLE: $resolvedTitle")
-            if (originalUrl.isNotBlank()) appendLine("URL: $originalUrl")
-            if (!captureStatus.isNullOrBlank()) appendLine("CAPTURE_STATUS: $captureStatus")
-            appendLine("CAPTURED_AT: ${java.time.Instant.now()}")
-            appendLine("----------------------------------------")
-            appendLine()
-            append(summaryText.trim())
-        }
-        out.writeText(content, Charsets.UTF_8)
+        val html = buildReadableHtmlArchive(
+            title = resolvedTitle,
+            originalUrl = originalUrl,
+            capturedAtIso = java.time.Instant.now().toString(),
+            structuredLines = emptyList(),
+            bodyText = summaryText.trim(),
+            captureStatus = captureStatus ?: "Web reference only — open original URL in browser to verify",
+        )
+        out.writeText(html, Charsets.UTF_8)
         return out
     }
 
@@ -605,11 +863,17 @@ internal object GenealogyExternalArchives {
             "just a moment...",
             "just a moment",
             "attention required!",
+            "attention required",
+            "pardon our interruption",
+            "robot or human?",
+            "access to this page has been denied",
             "error",
             "403 forbidden",
             "404 not found",
             "page not found",
-        )
+        ) || clean.startsWith("pardon our interruption") ||
+            clean.startsWith("access to this page has been denied") ||
+            clean.startsWith("attention required")
     }
 
     internal fun deriveFriendlySourceTitle(rawTitle: String, url: String): String {
@@ -852,20 +1116,29 @@ internal object GenealogyExternalArchives {
             return "Page requires JavaScript rendering"
         }
 
-        val botAndErrorBlockers = listOf(
-            "just a moment...",
+        val unconditionalBotBlockers = listOf(
+            "pardon our interruption",
+            "super-human speed",
+            "ghostery or noscript",
+            "access to this page has been denied",
             "checking your browser before accessing",
             "verify you are human",
-            "pardon our interruption",
             "attention required! | cloudflare",
             "enable javascript and cookies to continue",
+            "unusual traffic from your computer",
+        )
+        if (unconditionalBotBlockers.any { combined.contains(it) }) {
+            return "Site blocked automated download"
+        }
+
+        val botAndErrorBlockers = listOf(
+            "just a moment...",
             "access denied",
             "request blocked",
             "403 forbidden",
             "404 not found",
             "the page you requested could not be found",
             "temporarily unavailable",
-            "unusual traffic from your computer",
         )
         if (botAndErrorBlockers.any { combined.contains(it) } && nonTitleText.length < 900) {
             return "Site blocked automated download"
@@ -893,13 +1166,45 @@ internal object GenealogyExternalArchives {
         return null
     }
 
-    /** Inspects an existing saved .txt source file and returns a reason string if it is a broken boilerplate capture. */
+    /** Returns true when a URL points only to a domain root/homepage (no record path and no query params). */
+    internal fun isBareHomepageUrl(url: String): Boolean {
+        val parsed = runCatching { URL(url.trim()) }.getOrNull() ?: return true
+        val path = parsed.path.orEmpty().trim()
+        val query = parsed.query.orEmpty().trim()
+        if (query.isNotBlank()) return false
+        val normalizedPath = path.trim('/')
+        return normalizedPath.isEmpty() ||
+            normalizedPath.equals("index.html", ignoreCase = true) ||
+            normalizedPath.equals("index.htm", ignoreCase = true) ||
+            normalizedPath.equals("index.php", ignoreCase = true) ||
+            normalizedPath.equals("home", ignoreCase = true) ||
+            normalizedPath.equals("en", ignoreCase = true)
+    }
+
+    /** Returns true when a URL is an unresolved Google Search grounding redirect proxy rather than a real canonical site. */
+    internal fun isUnresolvedProxyUrl(url: String): Boolean =
+        url.contains("vertexaisearch.cloud.google.com", ignoreCase = true)
+
+    /** Inspects an existing saved .html or .txt source file and returns a reason string if it is a broken boilerplate capture. */
     internal fun inspectArchivedTextFileForBrokenCapture(fileText: String): String? {
         if (fileText.isBlank()) return "Empty archive file"
+        val trimmed = fileText.trimStart()
+        if (trimmed.startsWith("<!DOCTYPE html", ignoreCase = true) || trimmed.startsWith("<html", ignoreCase = true)) {
+            val title = extractHtmlTitle(fileText)
+            val body = extractCleanHtmlText(fileText)
+            val lower = "$title\n$body".lowercase(Locale.ROOT)
+            if (lower.contains("browser is not fully supported") ||
+                lower.contains("pardon our interruption") ||
+                lower.contains("super-human speed")
+            ) {
+                return "Broken boilerplate HTML archive"
+            }
+            return if (body.length < 40) "Empty HTML archive" else null
+        }
         val separatorIdx = fileText.indexOf("----------------------------------------")
         val header = if (separatorIdx >= 0) fileText.substring(0, separatorIdx) else ""
         val body = if (separatorIdx >= 0) fileText.substring(separatorIdx + 40).trim() else fileText.trim()
-        // Already a cleanly written verified fallback summary (unless broken text somehow leaked into it)
+        // Already a cleanly written fallback summary (unless broken boilerplate leaked into it)
         val hasCaptureStatus = header.contains("CAPTURE_STATUS:", ignoreCase = true)
         val title = header.lines().firstOrNull { it.startsWith("TITLE:", ignoreCase = true) }
             ?.substringAfter(':')?.trim().orEmpty()
@@ -907,8 +1212,13 @@ internal object GenealogyExternalArchives {
             ?.substringAfter(':')?.trim().orEmpty()
         val reason = isUnusableWebCapture(title, body, url)
         if (hasCaptureStatus && reason == null) return null
-        if (hasCaptureStatus && !body.lowercase(Locale.ROOT).contains("browser is not fully supported") &&
-            !body.lowercase(Locale.ROOT).contains("enable javascript") && body.length >= 50
+        val lowerBody = "$title\n$body".lowercase(Locale.ROOT)
+        if (hasCaptureStatus &&
+            !lowerBody.contains("browser is not fully supported") &&
+            !lowerBody.contains("enable javascript") &&
+            !lowerBody.contains("pardon our interruption") &&
+            !lowerBody.contains("super-human speed") &&
+            body.length >= 50
         ) {
             return null
         }
@@ -938,13 +1248,15 @@ internal object GenealogyExternalArchives {
     }
 
     /**
-     * Returns true ONLY if candidateUrl was genuinely returned by an open archive API or Google Search grounding
+     * Returns true ONLY if candidateUrl is a specific record URL (not a bare homepage or unresolved proxy)
+     * that was genuinely returned by an open archive API or Google Search grounding
      * (matching either normalized URL or canonical record ID such as Find A Grave memorial # / FamilySearch PID).
      * Prevents LLM-hallucinated memorial numbers or profile IDs from ever being blindly linked.
      */
     internal fun isUrlBackedByVerifiedSources(candidateUrl: String, verifiedUrls: Collection<String>): Boolean {
         val cleanCandidate = candidateUrl.trim()
         if (!cleanCandidate.startsWith("http")) return false
+        if (isBareHomepageUrl(cleanCandidate) || isUnresolvedProxyUrl(cleanCandidate)) return false
         val candidateKey = extractRecordIdentityKey(cleanCandidate)
         for (verified in verifiedUrls) {
             val cleanVerified = verified.trim()
@@ -956,13 +1268,16 @@ internal object GenealogyExternalArchives {
 
     /**
      * Verifies that a fetched/redirected web resource actually belongs to the target person (or immediate family)
-     * rather than a 404 dead page or a different person's memorial/profile caused by a hallucinated ID.
+     * rather than a 404 dead page, bare homepage, or a different person's memorial/profile caused by a hallucinated ID.
      */
     internal fun doesArchivedResourceMatchPerson(
         archived: ArchivedWebResource,
         person: GenealogyPerson,
         familySurnames: Set<String> = emptySet(),
     ): Boolean {
+        if (isBareHomepageUrl(archived.finalUrl) || isUnresolvedProxyUrl(archived.finalUrl)) {
+            return false
+        }
         if (archived.captureBlockedReason?.startsWith("Page not found", ignoreCase = true) == true) {
             return false
         }
@@ -995,6 +1310,197 @@ internal object GenealogyExternalArchives {
             }
         }
         return true
+    }
+
+    internal data class ClaimVerificationResult(
+        val cleanedChanges: JSONObject,
+        val verifiedCount: Int,
+        val strippedClaims: List<String>,
+        val verifiedQuote: String,
+    )
+
+    private val PLACE_STOP_WORDS = setOf(
+        "county", "township", "parish", "city", "town", "village", "cemetery", "memorial",
+        "hospital", "church", "baptist", "methodist", "united", "states", "usa", "america",
+        "north", "south", "east", "west", "new", "old", "saint", "fort", "mount", "lake",
+    )
+
+    /**
+     * Deterministically cross-checks every proposed external fact (dates, places, discrete events,
+     * added parents/relatives) against the ACTUAL downloaded source text so AI can never hallucinate
+     * dates, cemeteries, census entries, or parents that do not appear in the downloaded record.
+     */
+    internal fun verifyProposalClaimsAgainstSourceText(
+        changes: JSONObject,
+        sourceText: String,
+        sourceTitle: String = "",
+    ): ClaimVerificationResult {
+        val haystackRaw = "$sourceTitle\n$sourceText"
+        val haystackLower = haystackRaw.lowercase(Locale.ROOT)
+        val cleaned = JSONObject(changes.toString())
+        val stripped = mutableListOf<String>()
+        var verifiedCount = 0
+
+        fun extractYears(value: String): List<String> =
+            Regex("""\b(1\d{3}|20[0-2]\d)\b""").findAll(value).map { it.groupValues[1] }.distinct().toList()
+
+        fun isDateSupported(dateVal: String): Boolean {
+            val years = extractYears(dateVal)
+            if (years.isEmpty()) return false
+            return years.all { year -> Regex("""(?<!\d)$year(?!\d)""").containsMatchIn(haystackLower) }
+        }
+
+        fun isPlaceSupported(placeVal: String): Boolean {
+            val tokens = placeVal.split(Regex("[^A-Za-z]+"))
+                .map { it.lowercase(Locale.ROOT) }
+                .filter { it.length >= 4 && it !in PLACE_STOP_WORDS }
+                .distinct()
+            if (tokens.isEmpty()) return true
+            return tokens.any { tok -> haystackLower.contains(tok) }
+        }
+
+        fun isRelativeNameSupported(given: String, surname: String, fallbackFullName: String = ""): Boolean {
+            val gTokens = given.split(Regex("[^A-Za-z]+"))
+                .map { it.lowercase(Locale.ROOT) }
+                .filter { it.length >= 3 }
+            val sToken = surname.trim().lowercase(Locale.ROOT).takeIf { it.length >= 3 }
+            if (gTokens.isEmpty() && sToken == null) {
+                val fTokens = fallbackFullName.split(Regex("[^A-Za-z]+"))
+                    .map { it.lowercase(Locale.ROOT) }
+                    .filter { it.length >= 3 }
+                return fTokens.isNotEmpty() && fTokens.all { haystackLower.contains(it) }
+            }
+            val surnameOk = sToken == null || haystackLower.contains(sToken)
+            val givenOk = gTokens.isEmpty() || gTokens.any { haystackLower.contains(it) }
+            return surnameOk && givenOk
+        }
+
+        // 1. Check vital dates
+        listOf("birthDate", "deathDate", "burialDate", "marriageDate").forEach { key ->
+            val v = cleaned.optString(key).trim()
+            if (v.isNotBlank()) {
+                if (isDateSupported(v)) {
+                    verifiedCount++
+                } else {
+                    cleaned.remove(key)
+                    stripped.add("$key '$v' not found in source")
+                }
+            }
+        }
+
+        // 2. Check vital places
+        listOf("birthPlace", "deathPlace", "burialPlace", "marriagePlace").forEach { key ->
+            val v = cleaned.optString(key).trim()
+            if (v.isNotBlank()) {
+                if (isPlaceSupported(v)) {
+                    verifiedCount++
+                } else {
+                    cleaned.remove(key)
+                    stripped.add("$key '$v' not found in source")
+                }
+            }
+        }
+
+        // 3. Check discrete events (must match event year when present, or place/description tokens)
+        cleaned.optJSONArray("events")?.let { evArr ->
+            val keptEvents = JSONArray()
+            for (i in 0 until evArr.length()) {
+                val ev = evArr.optJSONObject(i) ?: continue
+                val dateRaw = ev.optString("dateRaw").trim()
+                val place = ev.optString("place").trim()
+                val desc = ev.optString("description").trim()
+                val label = ev.optString("label").trim()
+                val years = extractYears(dateRaw)
+                val yearOk = years.isEmpty() || years.all { y -> Regex("""(?<!\d)$y(?!\d)""").containsMatchIn(haystackLower) }
+                val placeOk = place.isBlank() || isPlaceSupported(place)
+                val descTokens = desc.split(Regex("[^A-Za-z0-9]+")).map { it.lowercase(Locale.ROOT) }
+                    .filter { it.length >= 5 && it !in PLACE_STOP_WORDS }.distinct()
+                val hasDirectEvidence = (years.isNotEmpty() && yearOk) ||
+                    (place.isNotBlank() && placeOk) ||
+                    descTokens.any { haystackLower.contains(it) }
+                if (yearOk && placeOk && hasDirectEvidence) {
+                    keptEvents.put(ev)
+                    verifiedCount++
+                } else {
+                    stripped.add("Event '$label $dateRaw' not confirmed in source")
+                }
+            }
+            if (keptEvents.length() > 0) cleaned.put("events", keptEvents) else cleaned.remove("events")
+        }
+
+        // 4. Check connectionFixes (all ADD_*/LINK_* relative additions MUST appear in the downloaded source)
+        cleaned.optJSONArray("connectionFixes")?.let { fixArr ->
+            val keptFixes = JSONArray()
+            for (i in 0 until fixArr.length()) {
+                val fix = fixArr.optJSONObject(i) ?: continue
+                val action = fix.optString("action").trim().uppercase(Locale.ROOT)
+                if (action.startsWith("UNLINK_")) {
+                    keptFixes.put(fix)
+                    verifiedCount++
+                    continue
+                }
+                val given = fix.optString("givenName").trim()
+                val surname = fix.optString("surname").trim()
+                val relName = fix.optString("relatedPersonName").trim()
+                val bDate = fix.optString("birthDate").trim()
+                val dDate = fix.optString("deathDate").trim()
+                val nameOk = isRelativeNameSupported(given, surname, relName)
+                if (!nameOk) {
+                    stripped.add("$action '${listOf(given, surname).filter { it.isNotBlank() }.joinToString(" ").ifBlank { relName }}' not found in source")
+                    continue
+                }
+                val sanitizedFix = JSONObject(fix.toString())
+                if (bDate.isNotBlank() && !isDateSupported(bDate)) sanitizedFix.remove("birthDate")
+                if (dDate.isNotBlank() && !isDateSupported(dDate)) sanitizedFix.remove("deathDate")
+                keptFixes.put(sanitizedFix)
+                verifiedCount++
+            }
+            if (keptFixes.length() > 0) cleaned.put("connectionFixes", keptFixes) else cleaned.remove("connectionFixes")
+        }
+
+        // 5. Check newRelative from source mining
+        cleaned.optJSONObject("newRelative")?.let { nr ->
+            val given = nr.optString("givenName").trim()
+            val surname = nr.optString("surname").trim()
+            if (!isRelativeNameSupported(given, surname)) {
+                cleaned.remove("newRelative")
+                stripped.add("New relative '$given $surname' not found in source")
+            } else {
+                val bDate = nr.optString("birthDate").trim()
+                val dDate = nr.optString("deathDate").trim()
+                if (bDate.isNotBlank() && !isDateSupported(bDate)) nr.remove("birthDate")
+                if (dDate.isNotBlank() && !isDateSupported(dDate)) nr.remove("deathDate")
+                verifiedCount++
+            }
+        }
+
+        // Extract a compact, readable verified quote from the actual downloaded text for user inspection
+        val quoteLines = sourceText.lines()
+            .map { it.trim() }
+            .filter { line ->
+                line.length in 24..220 &&
+                    !line.startsWith("Skip to", ignoreCase = true) &&
+                    !line.startsWith("Register", ignoreCase = true) &&
+                    !line.startsWith("Sign In", ignoreCase = true) &&
+                    !line.contains("Remove Ads", ignoreCase = true) &&
+                    !line.contains("Sponsor this", ignoreCase = true) &&
+                    (Regex("""\b(1\d{3}|20[0-2]\d)\b""").containsMatchIn(line) ||
+                        line.contains("born", ignoreCase = true) ||
+                        line.contains("died", ignoreCase = true) ||
+                        line.contains("burial", ignoreCase = true) ||
+                        line.contains("cemetery", ignoreCase = true) ||
+                        line.contains("son of", ignoreCase = true) ||
+                        line.contains("daughter of", ignoreCase = true))
+            }
+            .take(3)
+        val verifiedQuote = quoteLines.joinToString(" · ").take(320)
+
+        return ClaimVerificationResult(
+            cleanedChanges = cleaned,
+            verifiedCount = verifiedCount,
+            strippedClaims = stripped,
+            verifiedQuote = verifiedQuote,
+        )
     }
 
     internal fun extractHtmlTitle(html: String): String {

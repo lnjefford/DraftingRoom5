@@ -208,7 +208,9 @@ internal object GenealogyAiResearchEngine {
             }
         }
 
-        // Download & archive verified external resources locally, and mine them across the entire family network
+        // Download & archive verified external resources locally, cross-check every external claim
+        // against downloaded source text, and mine verified documents across the family network
+        val existingContextText = buildExistingPersonTextForVerification(detail)
         val enriched = archiveAndMineSources(
             db = db,
             apiKey = apiKey,
@@ -216,6 +218,9 @@ internal object GenealogyAiResearchEngine {
             proposals = evaluated,
             groundingCitations = groundingUrls,
             allowedUrls = findings.map { it.url },
+            openArchiveFindings = findings,
+            existingContextText = existingContextText,
+            isUserDirected = false,
         )
 
         val added = saveEvidenceProposals(db, detail.person, enriched)
@@ -223,13 +228,43 @@ internal object GenealogyAiResearchEngine {
         ResearchRunReport(1, 0, added, usedGemini = apiKey != null)
     }
 
+    private val NON_MUTATION_KEYS = setOf(
+        "resolutions",
+        "connectionWarnings",
+        "verificationLevel",
+        "verifiedQuote",
+        "strippedUnverifiedCount",
+        "resolvedSourceUrl",
+        "sourceArchivePath",
+        "sourceTitle",
+        "sourceMimeType",
+        "sourceExcerpt",
+        "sourceCaptureBlockedReason",
+        "linkedPersonIds",
+        "mediaTitle",
+    )
+
     private fun hasActionableMutation(changes: JSONObject): Boolean {
         val keys = changes.keys()
         while (keys.hasNext()) {
             val k = keys.next()
-            if (k != "resolutions" && k != "connectionWarnings") return true
+            if (k !in NON_MUTATION_KEYS) return true
         }
         return false
+    }
+
+    private fun buildExistingPersonTextForVerification(detail: GenealogyPersonDetail): String = buildString {
+        val p = detail.person
+        appendLine("${p.fullName} ${p.aka} ${p.birthDate} ${p.birthPlace} ${p.deathDate} ${p.deathPlace} ${p.burialDate} ${p.burialPlace}")
+        detail.events.forEach { ev ->
+            appendLine("${ev.label} ${ev.dateRaw} ${ev.place} ${ev.description} ${ev.attribution}")
+        }
+        detail.notes.forEach { n ->
+            appendLine(n.text)
+        }
+        detail.spouseGroups.forEach { sg ->
+            appendLine("${sg.family.marriageDate} ${sg.family.marriagePlace} ${sg.spouse?.fullName.orEmpty()}")
+        }
     }
 
     /**
@@ -265,6 +300,7 @@ internal object GenealogyAiResearchEngine {
 
         val (proposals, citations) = result.getOrDefault(emptyList<AiValidationProposal>() to emptyList())
         val actionable = proposals.filter { it.confidence >= 65 && hasActionableMutation(it.proposedChanges) }
+        val existingContextText = buildExistingPersonTextForVerification(detail)
         val enriched = archiveAndMineSources(
             db = db,
             apiKey = apiKey,
@@ -272,6 +308,9 @@ internal object GenealogyAiResearchEngine {
             proposals = actionable,
             groundingCitations = citations,
             allowedUrls = findings.map { it.url } + listOf(proposal.sourceUrl).filter { it.startsWith("http") },
+            openArchiveFindings = findings,
+            existingContextText = existingContextText,
+            isUserDirected = cleanDirection.isNotBlank(),
         )
         val added = saveEvidenceProposals(db, detail.person, enriched)
         db.markResearched(detail.person.id)
@@ -386,11 +425,14 @@ internal object GenealogyAiResearchEngine {
         var sourceMime = existingObj?.optString("sourceMimeType").orEmpty().ifBlank { "text/plain" }
         var sourceExcerpt = existingObj?.optString("sourceExcerpt").orEmpty().ifBlank { v.reasoning }
         var captureBlockedReason = existingObj?.optString("sourceCaptureBlockedReason").orEmpty()
+        var verificationLevel = if (cleanDirection.isNotBlank()) "USER_DIRECTED" else "INTERNAL_CLEANUP"
+        var verifiedQuote = ""
+        var downloadedDupText = ""
         if (v.sourceUrl.startsWith("http") && (archivePath.isBlank() || v.sourceUrl != proposal.sourceUrl)) {
             val groundedFirst = dupCitations.firstOrNull { (_, u) -> u.startsWith("http") }?.second
             val isBacked = GenealogyExternalArchives.isUrlBackedByVerifiedSources(v.sourceUrl, verifiedDupUrls)
             val fetchTarget = if (isBacked || dupCitations.isNotEmpty()) v.sourceUrl else groundedFirst.orEmpty()
-            val archived = if (fetchTarget.startsWith("http")) {
+            val archived = if (fetchTarget.startsWith("http") && !GenealogyExternalArchives.isBareHomepageUrl(fetchTarget)) {
                 withTimeoutOrNull(12_000L) {
                     GenealogyExternalArchives.downloadAndArchiveResource(
                         resourceUrl = fetchTarget,
@@ -415,30 +457,54 @@ internal object GenealogyAiResearchEngine {
                 person = detailA.person,
                 familySurnames = dupFamilySurnames,
             )
-            if (archived != null && resolvedBacked && matchesSubject) {
+            if (archived != null && resolvedBacked && matchesSubject && archived.localFile != null && archived.captureBlockedReason == null) {
                 resolvedUrl = archived.finalUrl
                 sourceTitle = if (v.sourceName.isNotBlank() && !GenealogyExternalArchives.isGenericSiteTitle(v.sourceName)) {
                     v.sourceName
                 } else {
                     GenealogyExternalArchives.deriveFriendlySourceTitle(archived.title, archived.finalUrl)
                 }
-                if (archived.localFile != null) {
-                    archivePath = archived.localFile.absolutePath
-                    sourceMime = archived.mimeType
-                    captureBlockedReason = ""
-                    if (archived.extractedText.isNotBlank()) sourceExcerpt = archived.extractedText.take(900)
-                } else {
-                    archivePath = ""
-                    captureBlockedReason = archived.captureBlockedReason.orEmpty()
-                }
+                archivePath = archived.localFile.absolutePath
+                sourceMime = archived.mimeType
+                captureBlockedReason = ""
+                downloadedDupText = archived.extractedText
+                if (archived.extractedText.isNotBlank()) sourceExcerpt = archived.extractedText.take(900)
+                if (cleanDirection.isBlank()) verificationLevel = "VERIFIED_SOURCE"
             } else {
                 archived?.localFile?.let { runCatching { it.delete() } }
+                if (resolvedUrl == v.sourceUrl || GenealogyExternalArchives.isBareHomepageUrl(resolvedUrl) || GenealogyExternalArchives.isUnresolvedProxyUrl(resolvedUrl)) {
+                    resolvedUrl = ""
+                }
+                archivePath = ""
+            }
+        }
+        val combinedDupVerifyText = buildString {
+            appendLine(buildExistingPersonTextForVerification(detailA))
+            appendLine(buildExistingPersonTextForVerification(detailB))
+            if (downloadedDupText.isNotBlank()) appendLine(downloadedDupText)
+        }
+        val verifiedPatchA = v.profileAChanges?.takeIf { it.length() > 0 }?.let { raw ->
+            if (cleanDirection.isNotBlank()) raw
+            else {
+                val res = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(raw, combinedDupVerifyText, sourceTitle)
+                if (res.verifiedQuote.isNotBlank() && verifiedQuote.isBlank()) verifiedQuote = res.verifiedQuote
+                res.cleanedChanges.takeIf { it.length() > 0 }
+            }
+        }
+        val verifiedPatchB = v.profileBChanges?.takeIf { it.length() > 0 }?.let { raw ->
+            if (cleanDirection.isNotBlank()) raw
+            else {
+                val res = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(raw, combinedDupVerifyText, sourceTitle)
+                if (res.verifiedQuote.isNotBlank() && verifiedQuote.isBlank()) verifiedQuote = res.verifiedQuote
+                res.cleanedChanges.takeIf { it.length() > 0 }
             }
         }
         val changesJson = JSONObject().apply {
             put("verdict", v.verdict.uppercase())
-            v.profileAChanges?.takeIf { it.length() > 0 }?.let { put("profileAChanges", it) }
-            v.profileBChanges?.takeIf { it.length() > 0 }?.let { put("profileBChanges", it) }
+            put("verificationLevel", verificationLevel)
+            if (verifiedQuote.isNotBlank()) put("verifiedQuote", verifiedQuote)
+            verifiedPatchA?.let { put("profileAChanges", it) }
+            verifiedPatchB?.let { put("profileBChanges", it) }
             if (resolvedUrl.isNotBlank()) put("resolvedSourceUrl", resolvedUrl)
             if (archivePath.isNotBlank()) put("sourceArchivePath", archivePath)
             if (sourceTitle.isNotBlank()) put("sourceTitle", sourceTitle)
@@ -455,7 +521,7 @@ internal object GenealogyAiResearchEngine {
             sourceUrl = resolvedUrl,
             proposedChangesJson = changesJson.toString(),
         )
-        val hasCleanup = (v.profileAChanges?.length() ?: 0) > 0 || (v.profileBChanges?.length() ?: 0) > 0
+        val hasCleanup = (verifiedPatchA?.length() ?: 0) > 0 || (verifiedPatchB?.length() ?: 0) > 0
         val summarySuffix = if (v.verdict.equals("DISTINCT", ignoreCase = true) && hasCleanup) " — cleanup fixes ready." else "."
         val prefix = if (cleanDirection.isNotBlank()) "Updated proposal for" else "AI verdict for"
         ResearchRunReport(
@@ -516,6 +582,8 @@ internal object GenealogyAiResearchEngine {
             proposals = listOf(revised),
             groundingCitations = citations,
             allowedUrls = listOf(proposal.sourceUrl).filter { it.startsWith("http") },
+            existingContextText = buildExistingPersonTextForVerification(detail),
+            isUserDirected = true,
         )
         val updatedProposal = enrichedList.firstOrNull() ?: revised
         val existingObj = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
@@ -1499,9 +1567,15 @@ internal object GenealogyAiResearchEngine {
         extractAllGroundingCitations(root).firstOrNull()
 
     /**
-     * Verifies cited URLs against Google Search grounding and open archive APIs (blocking LLM-hallucinated
-     * memorial IDs / profile URLs and wrong-person redirects), downloads usable web sources into staging,
-     * and runs a deep AI extraction pass over verified documents against the extended family network.
+     * Strict Zero-Hallucination Gate:
+     * 1. Verifies cited URLs against Google Search grounding and open archive APIs (blocking bare homepages,
+     *    unresolved proxy links, hallucinated memorial IDs / profile URLs, and wrong-person redirects).
+     * 2. Downloads real readable web sources into staging (rejecting bot blocks like "Pardon Our Interruption",
+     *    login walls, and JS-only shells).
+     * 3. Deterministically cross-checks every proposed external date, place, event, and new relative against
+     *    the ACTUAL downloaded document text (plus existing tree notes for note-to-event moves), stripping any
+     *    claim not supported in the verified source and dropping proposals backed only by unreadable/unverified pages.
+     * 4. Mines verified downloaded documents across the extended family network.
      */
     private suspend fun archiveAndMineSources(
         db: GenealogyDatabase,
@@ -1510,17 +1584,20 @@ internal object GenealogyAiResearchEngine {
         proposals: List<AiValidationProposal>,
         groundingCitations: List<Pair<String, String>>,
         allowedUrls: List<String> = emptyList(),
+        openArchiveFindings: List<ArchiveFinding> = emptyList(),
+        existingContextText: String = "",
+        isUserDirected: Boolean = false,
     ): List<AiValidationProposal> {
-        val hasAnySourceUrl = proposals.any { it.sourceUrl.startsWith("http") } || groundingCitations.isNotEmpty()
-        if (!hasAnySourceUrl) return proposals
+        if (proposals.isEmpty()) return emptyList()
 
         val familyNetwork = db.getExtendedFamilyNetwork(centerPerson.id, maxMembers = 45)
         val familySurnames = familyNetwork.mapNotNull { m ->
             m.person.surname.trim().takeIf { it.length >= 2 }
         }.toSet()
 
+        val findingsByUrl = openArchiveFindings.associateBy { it.url.trim().lowercase(Locale.ROOT) }
         val verifiedUrls = LinkedHashSet<String>().apply {
-            allowedUrls.filter { it.startsWith("http") }.let(::addAll)
+            allowedUrls.filter { it.startsWith("http") && !GenealogyExternalArchives.isBareHomepageUrl(it) }.let(::addAll)
             groundingCitations.forEach { (_, u) -> if (u.startsWith("http")) add(u) }
         }
 
@@ -1531,6 +1608,7 @@ internal object GenealogyAiResearchEngine {
         var fetchIdx = 0
 
         suspend fun fetchAndIndex(rawUrl: String, hintName: String): GenealogyExternalArchives.ArchivedWebResource? {
+            if (GenealogyExternalArchives.isBareHomepageUrl(rawUrl)) return null
             archivedByOriginalUrl[rawUrl]?.let { return it }
             val key = GenealogyExternalArchives.extractRecordIdentityKey(rawUrl)
             if (key != null) archivedByIdentityKey[key]?.let { return it }
@@ -1559,19 +1637,21 @@ internal object GenealogyAiResearchEngine {
             return archived
         }
 
-        // 1. Resolve Google Search grounding URLs first so canonical URLs (Find A Grave IDs, FamilySearch PIDs, etc.)
+        // 1. Resolve Google Search grounding URLs first so canonical URLs (Find A Grave IDs, WikiTree, obituaries)
         //    are added to verifiedUrls before checking proposal URLs.
         groundingCitations.map { it.second }.filter { it.startsWith("http") }.distinct().take(3).forEach { rawUrl ->
             val archived = fetchAndIndex(rawUrl, "")
-            if (archived != null) {
+            if (archived != null && !GenealogyExternalArchives.isBareHomepageUrl(archived.finalUrl) &&
+                !GenealogyExternalArchives.isUnresolvedProxyUrl(archived.finalUrl)
+            ) {
                 verifiedUrls.add(archived.finalUrl)
             }
         }
 
         // 2. Fetch proposal-cited URLs ONLY when backed by verified sources or when search grounding actually ran
-        //    (never fetch or trust a URL invented by an ungrounded fallback call).
         val proposalUrls = proposals.mapNotNull { p ->
             if (p.sourceUrl.startsWith("http") &&
+                !GenealogyExternalArchives.isBareHomepageUrl(p.sourceUrl) &&
                 !p.sourceName.equals("Record Cleanup", ignoreCase = true) &&
                 !p.sourceName.equals("Local Typo Audit", ignoreCase = true)
             ) p.sourceUrl to p.sourceName else null
@@ -1584,69 +1664,177 @@ internal object GenealogyAiResearchEngine {
             }
         }
 
-        // 3. Validate each proposal's sourceUrl: drop hallucinated IDs, 404s, and mismatched-person redirects.
-        val updatedPrimary = proposals.map { p ->
-            if (!p.sourceUrl.startsWith("http") ||
-                p.sourceName.equals("Record Cleanup", ignoreCase = true) ||
-                p.sourceName.equals("Local Typo Audit", ignoreCase = true)
-            ) {
-                return@map p
+        fun isPureInternalCleanupSource(p: AiValidationProposal): Boolean =
+            p.sourceName.equals("Local Typo Audit", ignoreCase = true) ||
+                p.sourceName.equals("Record Cleanup", ignoreCase = true)
+
+        // 3. Enforce strict claim-to-source verification on every proposal
+        val updatedPrimary = proposals.mapNotNull { p ->
+            if (isPureInternalCleanupSource(p)) {
+                val tagged = JSONObject(p.proposedChanges.toString()).put("verificationLevel", "INTERNAL_CLEANUP")
+                return@mapNotNull p.copy(sourceUrl = "", proposedChanges = tagged)
             }
 
-            val archived = archivedByOriginalUrl[p.sourceUrl]
-                ?: GenealogyExternalArchives.extractRecordIdentityKey(p.sourceUrl)?.let { archivedByIdentityKey[it] }
-            val isBacked = GenealogyExternalArchives.isUrlBackedByVerifiedSources(p.sourceUrl, verifiedUrls) ||
-                (archived != null && GenealogyExternalArchives.isUrlBackedByVerifiedSources(archived.finalUrl, verifiedUrls))
-            val hasLiveDownloadedContent = archived?.localFile != null && archived.captureBlockedReason == null
-            val matchesSubject = archived == null || GenealogyExternalArchives.doesArchivedResourceMatchPerson(
+            val archived = if (p.sourceUrl.startsWith("http")) {
+                archivedByOriginalUrl[p.sourceUrl]
+                    ?: GenealogyExternalArchives.extractRecordIdentityKey(p.sourceUrl)?.let { archivedByIdentityKey[it] }
+            } else null
+
+            val isBacked = p.sourceUrl.startsWith("http") && (
+                GenealogyExternalArchives.isUrlBackedByVerifiedSources(p.sourceUrl, verifiedUrls) ||
+                    (archived != null && GenealogyExternalArchives.isUrlBackedByVerifiedSources(archived.finalUrl, verifiedUrls))
+                )
+            val hasLiveDownloadedContent = archived?.localFile != null &&
+                archived.captureBlockedReason == null &&
+                archived.extractedText.isNotBlank() &&
+                !GenealogyExternalArchives.isBareHomepageUrl(archived.finalUrl) &&
+                !GenealogyExternalArchives.isUnresolvedProxyUrl(archived.finalUrl)
+            val matchesSubject = archived != null && GenealogyExternalArchives.doesArchivedResourceMatchPerson(
                 archived = archived,
                 person = centerPerson,
                 familySurnames = familySurnames,
             )
 
-            // Reject if NOT backed by Google Search/open-archive API AND could not be live-verified with readable content,
-            // OR if the resolved page/slug doesn't match this person/family (e.g. hallucinated Find A Grave memorial ID).
-            val urlAllowed = matchesSubject && (isBacked || hasLiveDownloadedContent)
-            if (!urlAllowed) {
-                archived?.localFile?.let { runCatching { it.delete() } }
-                val strippedChanges = JSONObject(p.proposedChanges.toString()).apply {
-                    remove("resolvedSourceUrl")
-                    remove("sourceArchivePath")
-                    remove("sourceCaptureBlockedReason")
+            // Case A: User explicitly directed this tweak via Direct AI
+            if (isUserDirected) {
+                val merged = JSONObject(p.proposedChanges.toString()).apply {
+                    put("verificationLevel", "USER_DIRECTED")
                 }
-                val fallbackName = if (GenealogyExternalArchives.isGenericSiteTitle(p.sourceName)) "Gemini Research" else p.sourceName
-                return@map p.copy(
-                    sourceUrl = "",
-                    sourceName = fallbackName,
-                    proposedChanges = strippedChanges,
-                )
+                if (archived != null && hasLiveDownloadedContent && matchesSubject) {
+                    val chosenTitle = if (p.sourceName.isNotBlank() && !GenealogyExternalArchives.isGenericSiteTitle(p.sourceName)) {
+                        p.sourceName
+                    } else {
+                        GenealogyExternalArchives.deriveFriendlySourceTitle(archived.title, archived.finalUrl)
+                    }
+                    merged.put("resolvedSourceUrl", archived.finalUrl)
+                    merged.put("sourceTitle", chosenTitle)
+                    merged.put("sourceMimeType", archived.mimeType)
+                    merged.put("sourceArchivePath", archived.localFile.absolutePath)
+                    merged.put("sourceExcerpt", archived.extractedText.take(900))
+                    return@mapNotNull p.copy(sourceUrl = archived.finalUrl, sourceName = chosenTitle, proposedChanges = merged)
+                } else {
+                    archived?.localFile?.let { runCatching { it.delete() } }
+                    merged.remove("resolvedSourceUrl")
+                    merged.remove("sourceArchivePath")
+                    merged.remove("sourceCaptureBlockedReason")
+                    return@mapNotNull p.copy(sourceUrl = "", proposedChanges = merged)
+                }
             }
 
-            if (archived != null) {
+            // Case B: Live downloaded, readable, person-matched primary source document
+            if (archived != null && hasLiveDownloadedContent && matchesSubject && (isBacked || groundingCitations.isNotEmpty())) {
                 val chosenTitle = if (p.sourceName.isNotBlank() && !GenealogyExternalArchives.isGenericSiteTitle(p.sourceName)) {
                     p.sourceName
                 } else {
                     GenealogyExternalArchives.deriveFriendlySourceTitle(archived.title, archived.finalUrl)
                 }
-                val mergedChanges = JSONObject(p.proposedChanges.toString()).apply {
+                val combinedSourceText = buildString {
+                    appendLine(archived.extractedText)
+                    if (existingContextText.isNotBlank()) appendLine(existingContextText)
+                }
+                val check = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(
+                    changes = p.proposedChanges,
+                    sourceText = combinedSourceText,
+                    sourceTitle = archived.title,
+                )
+                if (!hasActionableMutation(check.cleanedChanges)) {
+                    // Nothing proposed was actually verified in the downloaded document
+                    return@mapNotNull null
+                }
+                val mergedChanges = check.cleanedChanges.apply {
+                    put("verificationLevel", "VERIFIED_SOURCE")
+                    if (check.verifiedQuote.isNotBlank()) put("verifiedQuote", check.verifiedQuote)
+                    if (check.strippedClaims.isNotEmpty()) put("strippedUnverifiedCount", check.strippedClaims.size)
                     put("resolvedSourceUrl", archived.finalUrl)
                     put("sourceTitle", chosenTitle)
                     put("sourceMimeType", archived.mimeType)
-                    if (archived.localFile != null) {
-                        put("sourceArchivePath", archived.localFile.absolutePath)
-                        if (archived.extractedText.isNotBlank()) {
-                            put("sourceExcerpt", archived.extractedText.take(900))
-                        }
-                    } else if (!archived.captureBlockedReason.isNullOrBlank()) {
-                        put("sourceCaptureBlockedReason", archived.captureBlockedReason)
-                    }
+                    put("sourceArchivePath", archived.localFile.absolutePath)
+                    put("sourceExcerpt", archived.extractedText.take(900))
                 }
-                p.copy(
+                return@mapNotNull p.copy(
                     sourceUrl = archived.finalUrl,
                     sourceName = chosenTitle,
                     proposedChanges = mergedChanges,
                 )
-            } else p
+            }
+
+            // Case C: Structured Open Archive API finding (WikiTree / Wikipedia / Library of Congress / Internet Archive)
+            // when live HTML fetch timed out or was rate-limited, verify strictly against the structured API snippet.
+            val matchedApiFinding = findingsByUrl[p.sourceUrl.trim().lowercase(Locale.ROOT)]
+            if (matchedApiFinding != null && !GenealogyExternalArchives.isBareHomepageUrl(matchedApiFinding.url)) {
+                val apiText = buildString {
+                    appendLine(matchedApiFinding.title)
+                    appendLine(matchedApiFinding.snippet)
+                    matchedApiFinding.birthDate?.let { appendLine("Birth Date: $it") }
+                    matchedApiFinding.birthPlace?.let { appendLine("Birth Place: $it") }
+                    matchedApiFinding.deathDate?.let { appendLine("Death Date: $it") }
+                    matchedApiFinding.deathPlace?.let { appendLine("Death Place: $it") }
+                    if (existingContextText.isNotBlank()) appendLine(existingContextText)
+                }
+                val check = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(
+                    changes = p.proposedChanges,
+                    sourceText = apiText,
+                    sourceTitle = matchedApiFinding.title,
+                )
+                if (hasActionableMutation(check.cleanedChanges)) {
+                    val mergedChanges = check.cleanedChanges.apply {
+                        put("verificationLevel", "VERIFIED_SOURCE")
+                        if (matchedApiFinding.snippet.isNotBlank()) put("verifiedQuote", matchedApiFinding.snippet.take(280))
+                        put("resolvedSourceUrl", matchedApiFinding.url)
+                        put("sourceTitle", "${matchedApiFinding.sourceName}: ${matchedApiFinding.title}")
+                        put("sourceExcerpt", matchedApiFinding.snippet.take(900))
+                    }
+                    return@mapNotNull p.copy(
+                        sourceUrl = matchedApiFinding.url,
+                        sourceName = "${matchedApiFinding.sourceName}: ${matchedApiFinding.title}".take(100),
+                        proposedChanges = mergedChanges,
+                    )
+                }
+            }
+
+            // Case D: Unreadable / bot-blocked / bare-homepage / hallucinated / unverified source!
+            // NEVER allow AI to inject unverified external vital dates, places, events, or new relatives.
+            // Only keep changes strictly supported by existing tree notes/events or pure internal cleanup
+            // (e.g. note formatting, note-to-event moves, clearing impossible dates, or unlinking conflicts).
+            archived?.localFile?.let { runCatching { it.delete() } }
+            val internalCheck = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(
+                changes = p.proposedChanges,
+                sourceText = existingContextText,
+                sourceTitle = centerPerson.fullName,
+            )
+            val scrubbed = internalCheck.cleanedChanges.apply {
+                remove("resolvedSourceUrl")
+                remove("sourceArchivePath")
+                remove("sourceTitle")
+                remove("sourceMimeType")
+                remove("sourceExcerpt")
+                remove("sourceCaptureBlockedReason")
+                // Never add new relatives without a live downloaded primary source
+                remove("newRelative")
+                optJSONArray("connectionFixes")?.let { arr ->
+                    val unlinksOnly = JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val fix = arr.optJSONObject(i) ?: continue
+                        if (fix.optString("action").trim().uppercase(Locale.ROOT).startsWith("UNLINK_")) {
+                            unlinksOnly.put(fix)
+                        }
+                    }
+                    if (unlinksOnly.length() > 0) put("connectionFixes", unlinksOnly) else remove("connectionFixes")
+                }
+            }
+            val hasInternalCleanup = hasActionableMutation(scrubbed)
+            val hasConflictResolutions = (scrubbed.optJSONArray("resolutions")?.length() ?: 0) > 0 ||
+                (scrubbed.optJSONArray("connectionWarnings")?.length() ?: 0) > 0
+            if (!hasInternalCleanup && !hasConflictResolutions) {
+                return@mapNotNull null
+            }
+            scrubbed.put("verificationLevel", "INTERNAL_CLEANUP")
+            p.copy(
+                sourceUrl = "",
+                sourceName = if (hasInternalCleanup) "Record Cleanup" else "AI Audit",
+                imageUrl = null,
+                proposedChanges = scrubbed,
+            )
         }.toMutableList()
 
         if (apiKey.isNullOrBlank() || familyNetwork.isEmpty()) return updatedPrimary
@@ -1859,15 +2047,25 @@ internal object GenealogyAiResearchEngine {
                 if (confidence < 65) continue
                 val headline = item.optString("headline").trim().ifBlank { "Update from ${archived.title}" }
                 val reasoning = item.optString("reasoning").trim().ifBlank { "Verified from archived source: ${archived.title}" }
-                val changes = JSONObject()
+                val rawChanges = JSONObject()
                 listOf(
                     "aka", "birthDate", "birthPlace", "deathDate", "deathPlace",
                     "burialDate", "burialPlace", "marriageDate", "marriagePlace",
-                ).forEach { key -> item.optString(key).trim().takeIf { it.isNotBlank() }?.let { changes.put(key, it) } }
+                ).forEach { key -> item.optString(key).trim().takeIf { it.isNotBlank() }?.let { rawChanges.put(key, it) } }
                 val cleanEvents = sanitizeEventsJsonArray(item.optJSONArray("events"))
-                if (cleanEvents.length() > 0) changes.put("events", cleanEvents)
-                attachArchiveMeta(changes)
+                if (cleanEvents.length() > 0) rawChanges.put("events", cleanEvents)
+                val check = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(
+                    changes = rawChanges,
+                    sourceText = archived.extractedText,
+                    sourceTitle = archived.title,
+                )
                 val imgUrl = item.optString("imageUrl").trim().takeIf { it.startsWith("https://") }
+                if (!hasActionableMutation(check.cleanedChanges) && imgUrl == null) continue
+                val changes = check.cleanedChanges.apply {
+                    put("verificationLevel", "VERIFIED_SOURCE")
+                    if (check.verifiedQuote.isNotBlank()) put("verifiedQuote", check.verifiedQuote)
+                    attachArchiveMeta(this)
+                }
                 proposals.add(
                     AiValidationProposal(
                         headline = headline,
@@ -1913,10 +2111,20 @@ internal object GenealogyAiResearchEngine {
                         item.optString(k).trim().takeIf { it.isNotBlank() }?.let { put(k, it) }
                     }
                 }
-                val changes = JSONObject().apply {
+                val rawChanges = JSONObject().apply {
                     put("newRelative", newRelObj)
                 }
-                attachArchiveMeta(changes)
+                val check = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(
+                    changes = rawChanges,
+                    sourceText = archived.extractedText,
+                    sourceTitle = archived.title,
+                )
+                if (!check.cleanedChanges.has("newRelative")) continue
+                val changes = check.cleanedChanges.apply {
+                    put("verificationLevel", "VERIFIED_SOURCE")
+                    if (check.verifiedQuote.isNotBlank()) put("verifiedQuote", check.verifiedQuote)
+                    attachArchiveMeta(this)
+                }
                 val reasoning = item.optString("reasoning").trim()
                     .ifBlank { "Named in ${archived.title} as $relDisplay of ${anchorMember.person.fullName}." }
                 proposals.add(

@@ -988,4 +988,143 @@ class GenealogyCodecAndGraphTest {
         )
         assertTrue(GenealogyExternalArchives.doesArchivedResourceMatchPerson(validMatch, judson))
     }
+
+    @Test
+    fun zeroHallucinationRejectsBareHomepagesPardonOurInterruptionAndUnverifiedClaims() {
+        // 1. Bare homepages and unresolved Google Search proxy redirects are always rejected
+        assertTrue(GenealogyExternalArchives.isBareHomepageUrl("https://www.findagrave.com"))
+        assertTrue(GenealogyExternalArchives.isBareHomepageUrl("https://www.maconfuneralhome.com/"))
+        assertTrue(GenealogyExternalArchives.isBareHomepageUrl("https://yodernewsletter.org/index.html"))
+        assertFalse(GenealogyExternalArchives.isBareHomepageUrl("https://www.findagrave.com/memorial/6283165/samuel_peel-sugg"))
+        assertTrue(GenealogyExternalArchives.isUnresolvedProxyUrl("https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc123"))
+        assertFalse(
+            GenealogyExternalArchives.isUrlBackedByVerifiedSources(
+                "https://www.maconfuneralhome.com/",
+                listOf("https://www.maconfuneralhome.com/"),
+            ),
+        )
+
+        // 2. "Pardon Our Interruption" bot-blocker is unconditionally rejected even when > 1000 chars
+        val longAkamaiBlock = "Pardon Our Interruption\n" +
+            "As you were browsing something about your browser made us think you were a bot. " +
+            "You're a power user moving through this website with super-human speed. " +
+            " ".repeat(1100) + "Additional footer text."
+        assertNotNull(
+            GenealogyExternalArchives.isUnusableWebCapture(
+                title = "Pardon Our Interruption",
+                extractedText = longAkamaiBlock,
+                finalUrl = "https://www.familysearch.org/tree/person/details/9V4H-G87",
+            ),
+        )
+        assertTrue(GenealogyExternalArchives.isGenericSiteTitle("Pardon Our Interruption"))
+
+        // 3. Deterministic claim-to-source verification keeps facts literally in the downloaded text
+        //    and strips hallucinated dates, cemeteries, census events, and invented parents.
+        val realMemorialText = """
+            Samuel Peel Sugg
+            Birth: 1869
+            Death: 6 Jul 1950 (aged 80-81)
+            Burial: Sugg Cemetery, Dryfork, Carroll County, Arkansas, USA
+            Parents: Elijah Hiram Sugg (1831 - 1887) and Nancy Matilda Boydston Sugg (1840 - 1926)
+            Spouse: Minnie Viola Stamps Sugg (1877 - 1942)
+            Children: Katherine Sugg Maxwell (1899 - 1991), Thomas Rex Sugg (1919 - 1995)
+        """.trimIndent()
+
+        val mixedProposal = org.json.JSONObject().apply {
+            put("birthDate", "1869") // Verified in text
+            put("deathDate", "6 JUL 1950") // Verified in text
+            put("burialPlace", "Sugg Cemetery, Dryfork, Carroll County, Arkansas") // Verified in text
+            put("deathPlace", "Evergreen Hospital, Seattle, Washington") // Hallucinated — NOT in text!
+            put(
+                "events",
+                org.json.JSONArray()
+                    .put(org.json.JSONObject().put("label", "Census").put("dateRaw", "1880").put("place", "Dry Fork, Arkansas")) // Hallucinated year 1880
+                    .put(org.json.JSONObject().put("label", "Burial").put("dateRaw", "JUL 1950").put("place", "Sugg Cemetery, Dryfork, Arkansas")), // Verified
+            )
+            put(
+                "connectionFixes",
+                org.json.JSONArray()
+                    .put(org.json.JSONObject().put("action", "ADD_FATHER").put("givenName", "Elijah Hiram").put("surname", "Sugg").put("birthDate", "1831")) // Verified
+                    .put(org.json.JSONObject().put("action", "ADD_MOTHER").put("givenName", "Sarah Elizabeth").put("surname", "Passmore").put("birthDate", "1860")), // Hallucinated!
+            )
+            put(
+                "newRelative",
+                org.json.JSONObject()
+                    .put("relationship", "CHILD")
+                    .put("givenName", "Fake")
+                    .put("surname", "Child"),
+            )
+        }
+
+        val result = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(
+            changes = mixedProposal,
+            sourceText = realMemorialText,
+            sourceTitle = "Samuel Peel Sugg (1869-1950) - Find a Grave",
+        )
+        assertEquals("1869", result.cleanedChanges.optString("birthDate"))
+        assertEquals("6 JUL 1950", result.cleanedChanges.optString("deathDate"))
+        assertEquals("Sugg Cemetery, Dryfork, Carroll County, Arkansas", result.cleanedChanges.optString("burialPlace"))
+        assertEquals("", result.cleanedChanges.optString("deathPlace")) // Stripped!
+
+        val keptEvents = result.cleanedChanges.optJSONArray("events")
+        assertNotNull(keptEvents)
+        assertEquals(1, keptEvents!!.length())
+        assertEquals("Burial", keptEvents.getJSONObject(0).optString("label"))
+
+        val keptFixes = result.cleanedChanges.optJSONArray("connectionFixes")
+        assertNotNull(keptFixes)
+        assertEquals(1, keptFixes!!.length())
+        assertEquals("Elijah Hiram", keptFixes.getJSONObject(0).optString("givenName"))
+
+        assertFalse(result.cleanedChanges.has("newRelative")) // Hallucinated child stripped!
+        assertTrue(result.strippedClaims.size >= 4)
+        assertTrue(result.verifiedQuote.isNotBlank())
+    }
+
+    @Test
+    fun readableHtmlArchiveStripsBoilerplateAndFormatsCleanly() {
+        val messyFindAGraveText = """
+            Skip to main content
+            Register
+            Sign In
+            Unlock Ad-Free Browsing & Support Find a Grave. Learn how
+            Remove Ads
+            Samuel Peel Sugg
+            Birth
+            1869
+            Death
+            6 Jul 1950 (aged 80–81)
+            Burial
+            Sugg Cemetery, Dryfork, Carroll County, Arkansas, USA
+            Suggest Edits
+            Report Duplicate
+            Family Members
+            Spouse
+            Minnie Viola Stamps Sugg (1877 – 1942)
+            Flower Delivery
+            Plant Memorial Tree
+        """.trimIndent()
+
+        val cleaned = GenealogyExternalArchives.cleanSourceBoilerplateLines(messyFindAGraveText)
+        assertFalse(cleaned.any { it.contains("Skip to main content", ignoreCase = true) })
+        assertFalse(cleaned.any { it.contains("Remove Ads", ignoreCase = true) })
+        assertFalse(cleaned.any { it.contains("Flower Delivery", ignoreCase = true) })
+        assertTrue(cleaned.any { it.contains("Samuel Peel Sugg") })
+        assertTrue(cleaned.any { it.contains("6 Jul 1950") })
+
+        val html = GenealogyExternalArchives.buildReadableHtmlArchive(
+            title = "Samuel Peel Sugg (1869–1950)",
+            originalUrl = "https://www.findagrave.com/memorial/6283165/samuel_peel-sugg",
+            capturedAtIso = "2026-12-31T13:00:00Z",
+            structuredLines = listOf("Birth Date: 1869", "Death Date: 6 Jul 1950"),
+            bodyText = messyFindAGraveText,
+            captureStatus = "Archived offline copy from original web record",
+        )
+        assertTrue(html.startsWith("<!DOCTYPE html>"))
+        assertTrue(html.contains("Extracted Key Facts"))
+        assertTrue(html.contains("<h2>Family Members</h2>"))
+        assertTrue(html.contains("Samuel Peel Sugg"))
+        assertFalse(html.contains("Unlock Ad-Free Browsing"))
+        assertNull(GenealogyExternalArchives.inspectArchivedTextFileForBrokenCapture(html))
+    }
 }

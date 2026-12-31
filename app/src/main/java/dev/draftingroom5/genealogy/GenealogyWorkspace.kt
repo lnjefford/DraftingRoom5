@@ -611,6 +611,29 @@ internal fun GenealogyWorkspaceScreen(
                             }
                         }
                     },
+                    onReloadFromArchive = {
+                        if (!externalBackupBusy) {
+                            externalBackupBusy = true
+                            importProgressText = "Reloading clean backup from Google Drive…"
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    db.reloadFromLinkedArchiveTarget { people, families ->
+                                        importProgressText = "Reloading… %,d people · %,d families".format(Locale.US, people, families)
+                                    }
+                                }
+                                importProgressText = null
+                                externalBackupBusy = false
+                                bannerMessage = res.fold(
+                                    onSuccess = { s ->
+                                        "Reloaded %,d people, %,d sources, and %,d media files from Google Drive."
+                                            .format(Locale.US, s.personCount, s.sourceCount, s.extractedMediaFiles)
+                                    },
+                                    onFailure = { "Reload failed: ${it.message ?: "Try again."}" },
+                                )
+                                reloadKey++
+                            }
+                        }
+                    },
                     onImportGedcom = { importPicker.launch(arrayOf("*/*")) },
                     onExportGdz = { exportGdzPicker.launch("genealogy-backup-gedcom7.gdz") },
                     onExportGed = { exportGedPicker.launch("genealogy-backup-gedcom7.ged") },
@@ -1864,6 +1887,56 @@ private fun ProposalCard(
             Icon(Icons.Default.ChevronRight, contentDescription = "Open profile", tint = GenMuted, modifier = Modifier.size(18.dp))
         }
 
+        val provenanceInfo = remember(proposal.proposedChangesJson, proposal.kind, proposal.sourceName) {
+            val obj = runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
+            val level = obj?.optString("verificationLevel")?.trim().orEmpty()
+            val hasArchive = obj?.optString("sourceArchivePath")?.isNotBlank() == true
+            val quote = obj?.optString("verifiedQuote")?.trim().orEmpty()
+            val isInternal = level == "INTERNAL_CLEANUP" ||
+                proposal.sourceName == "Local Typo Audit" ||
+                proposal.sourceName == "Record Cleanup" ||
+                proposal.sourceName == "Local Tree Audit"
+            when {
+                level == "VERIFIED_SOURCE" || (proposal.kind == ProposalKind.EVIDENCE && hasArchive && !isInternal) ->
+                    Triple("Verified from downloaded source", GenMint, quote)
+                level == "USER_DIRECTED" ->
+                    Triple("Applied from your direction", GenMint, quote)
+                isInternal ->
+                    Triple("Internal record audit — no external facts added", GenGold, "")
+                proposal.kind == ProposalKind.EVIDENCE ->
+                    Triple("Unverified lead — check original record before approving", GenCoral, "")
+                else -> null
+            }
+        }
+        if (provenanceInfo != null) {
+            val (provLabel, provColor, provQuote) = provenanceInfo
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(provColor.copy(alpha = 0.12f))
+                    .border(1.dp, provColor.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = provLabel,
+                    color = provColor,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                if (provQuote.isNotBlank()) {
+                    Text(
+                        text = "“$provQuote”",
+                        color = GenIvory.copy(alpha = 0.85f),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
         if (proposal.kind == ProposalKind.DUPLICATE && !proposal.secondaryPersonName.isNullOrBlank()) {
             val dupChanges = remember(proposal.proposedChangesJson) {
                 runCatching { JSONObject(proposal.proposedChangesJson) }.getOrNull()
@@ -2882,11 +2955,38 @@ private fun GenealogySettingsContent(
     onLinkBackupFolder: () -> Unit,
     onUnlinkBackupFolder: () -> Unit,
     onSyncExternalBackupNow: () -> Unit,
+    onReloadFromArchive: () -> Unit,
     onImportGedcom: () -> Unit,
     onExportGdz: () -> Unit,
     onExportGed: () -> Unit,
 ) {
     var apiKeyDraft by remember { mutableStateOf("") }
+    var showReloadConfirm by remember { mutableStateOf(false) }
+    if (showReloadConfirm) {
+        AlertDialog(
+            onDismissRequest = { showReloadConfirm = false },
+            title = { Text("Reload from Drive backup?") },
+            text = {
+                Text(
+                    "This replaces the family tree, pending review items, and local captured sources on this phone with the backup currently saved in your linked Google Drive Archive folder.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showReloadConfirm = false
+                        onReloadFromArchive()
+                    },
+                ) {
+                    Text("Reload now", color = GenGold, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReloadConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
     Column(
         modifier = modifier.verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -3025,6 +3125,15 @@ private fun GenealogySettingsContent(
                     }
                     Spacer(Modifier.width(8.dp))
                     Text(if (externalBackupBusy) "Syncing…" else "Sync now", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    enabled = !externalBackupBusy,
+                    onClick = { showReloadConfirm = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, tint = GenGold, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Reload from Drive backup", color = GenGold, fontWeight = FontWeight.SemiBold)
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
