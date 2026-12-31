@@ -6,6 +6,7 @@ import dev.draftingroom5.decodeAppRoute
 import dev.draftingroom5.encodeAppRoute
 import dev.draftingroom5.workspace
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -917,5 +918,74 @@ class GenealogyCodecAndGraphTest {
             - Confirmed 1920 US Census household in Perry County, Indiana.
         """.trimIndent()
         assertNull(GenealogyExternalArchives.inspectArchivedTextFileForBrokenCapture(verifiedFallback))
+    }
+
+    @Test
+    fun sourceUrlVerificationRejectsHallucinatedFindAGraveAndWrongPersonRedirects() {
+        val judson = GenealogyPerson(
+            id = "@I50@",
+            fullName = "Judson Wild",
+            givenName = "Judson",
+            surname = "Wild",
+            sex = "M",
+        )
+        val hallucinatedUrl = "https://www.findagrave.com/memorial/113331610/judson-arthur-wild"
+        val verifiedSearchUrls = listOf(
+            "https://www.newportplaintalk.com/community/church_news/article_28608950.html",
+            "https://www.familysearch.org/en/tree/person/details/ABCD-123",
+        )
+
+        // Hallucinated Find A Grave ID never returned by Google Search or open archives -> NOT backed
+        assertFalse(GenealogyExternalArchives.isUrlBackedByVerifiedSources(hallucinatedUrl, verifiedSearchUrls))
+
+        // Real memorial returned by grounding (even with slightly different name slug) -> backed by ID match
+        assertTrue(
+            GenealogyExternalArchives.isUrlBackedByVerifiedSources(
+                "https://www.findagrave.com/memorial/999888/judson-wild",
+                listOf("https://www.findagrave.com/memorial/999888/judson-a-wild"),
+            ),
+        )
+
+        // Find A Grave redirect to a stranger's name slug -> rejected
+        val redirectedStranger = GenealogyExternalArchives.ArchivedWebResource(
+            originalUrl = hallucinatedUrl,
+            finalUrl = "https://www.findagrave.com/memorial/113331610/john-robert-smith",
+            title = "John Robert Smith - Find a Grave",
+            mimeType = "text/plain",
+            localFile = null,
+            extractedText = "",
+            candidateImageUrls = emptyList(),
+            captureBlockedReason = "Site blocked automated download",
+        )
+        assertFalse(GenealogyExternalArchives.doesArchivedResourceMatchPerson(redirectedStranger, judson))
+
+        // HTTP 404 dead URL -> rejected
+        val deadPage = GenealogyExternalArchives.ArchivedWebResource(
+            originalUrl = hallucinatedUrl,
+            finalUrl = hallucinatedUrl,
+            title = "Find A Grave Memorial #113331610",
+            mimeType = "text/plain",
+            localFile = null,
+            extractedText = "",
+            candidateImageUrls = emptyList(),
+            captureBlockedReason = "Page not found (HTTP 404)",
+        )
+        assertFalse(GenealogyExternalArchives.doesArchivedResourceMatchPerson(deadPage, judson))
+
+        // Legitimate matching article/memorial mentioning Judson Wild -> accepted
+        val tempFile = java.io.File.createTempFile("wild_test", ".txt").apply {
+            writeText("Judson Wild helped build Manning's Chapel Baptist Church in 1922.")
+            deleteOnExit()
+        }
+        val validMatch = GenealogyExternalArchives.ArchivedWebResource(
+            originalUrl = "https://www.newportplaintalk.com/article",
+            finalUrl = "https://www.newportplaintalk.com/article",
+            title = "Manning's Chapel Baptist Church",
+            mimeType = "text/plain",
+            localFile = tempFile,
+            extractedText = "Judson Wild met on April 16, 1922 to begin building the new church.",
+            candidateImageUrls = emptyList(),
+        )
+        assertTrue(GenealogyExternalArchives.doesArchivedResourceMatchPerson(validMatch, judson))
     }
 }

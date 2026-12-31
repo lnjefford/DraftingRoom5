@@ -915,6 +915,88 @@ internal object GenealogyExternalArchives {
         return reason
     }
 
+    /** Extracts a canonical record identity key (e.g. findagrave:113331610, familysearch:9V4F-NZZ) for exact URL verification. */
+    internal fun extractRecordIdentityKey(url: String): String? {
+        val parsed = runCatching { URL(url.trim()) }.getOrNull() ?: return null
+        val host = parsed.host.lowercase(Locale.ROOT).removePrefix("www.")
+        val path = parsed.path.orEmpty().trimEnd('/')
+        when {
+            host.endsWith("findagrave.com") -> {
+                Regex("""/memorial/(\d+)""", RegexOption.IGNORE_CASE).find(path)?.groupValues?.get(1)?.let {
+                    return "findagrave:$it"
+                }
+            }
+            host.endsWith("familysearch.org") -> {
+                extractFamilySearchId(path)?.let { return "familysearch:$it" }
+            }
+            host.endsWith("wikitree.com") && path.startsWith("/wiki/", ignoreCase = true) -> {
+                val id = path.removePrefix("/wiki/").substringBefore('/').trim().lowercase(Locale.ROOT)
+                if (id.isNotBlank()) return "wikitree:$id"
+            }
+        }
+        return "$host${path.lowercase(Locale.ROOT)}"
+    }
+
+    /**
+     * Returns true ONLY if candidateUrl was genuinely returned by an open archive API or Google Search grounding
+     * (matching either normalized URL or canonical record ID such as Find A Grave memorial # / FamilySearch PID).
+     * Prevents LLM-hallucinated memorial numbers or profile IDs from ever being blindly linked.
+     */
+    internal fun isUrlBackedByVerifiedSources(candidateUrl: String, verifiedUrls: Collection<String>): Boolean {
+        val cleanCandidate = candidateUrl.trim()
+        if (!cleanCandidate.startsWith("http")) return false
+        val candidateKey = extractRecordIdentityKey(cleanCandidate)
+        for (verified in verifiedUrls) {
+            val cleanVerified = verified.trim()
+            if (cleanVerified.equals(cleanCandidate, ignoreCase = true)) return true
+            if (candidateKey != null && candidateKey == extractRecordIdentityKey(cleanVerified)) return true
+        }
+        return false
+    }
+
+    /**
+     * Verifies that a fetched/redirected web resource actually belongs to the target person (or immediate family)
+     * rather than a 404 dead page or a different person's memorial/profile caused by a hallucinated ID.
+     */
+    internal fun doesArchivedResourceMatchPerson(
+        archived: ArchivedWebResource,
+        person: GenealogyPerson,
+        familySurnames: Set<String> = emptySet(),
+    ): Boolean {
+        if (archived.captureBlockedReason?.startsWith("Page not found", ignoreCase = true) == true) {
+            return false
+        }
+        val candidateSurnames = LinkedHashSet<String>().apply {
+            person.surname.trim().lowercase(Locale.ROOT).takeIf { it.length >= 2 }?.let(::add)
+            person.aka.split(Regex("[^A-Za-z]+")).map { it.lowercase(Locale.ROOT) }.filter { it.length >= 3 }.let(::addAll)
+            familySurnames.map { it.trim().lowercase(Locale.ROOT) }.filter { it.length >= 2 }.let(::addAll)
+        }
+        val givenToken = person.givenName.trim().substringBefore(' ').lowercase(Locale.ROOT).takeIf { it.length >= 3 }
+
+        // Check Find A Grave canonical slug: /memorial/<id>/<person-name-slug>
+        val finalParsed = runCatching { URL(archived.finalUrl) }.getOrNull()
+        if (finalParsed != null && finalParsed.host.lowercase(Locale.ROOT).endsWith("findagrave.com")) {
+            val slug = Regex("""/memorial/\d+/([^/?#]+)""", RegexOption.IGNORE_CASE)
+                .find(finalParsed.path.orEmpty())?.groupValues?.get(1)?.lowercase(Locale.ROOT).orEmpty()
+            if (slug.isNotBlank() && candidateSurnames.isNotEmpty()) {
+                val slugTokens = slug.split(Regex("[^a-z]+")).filter { it.length >= 2 }.toSet()
+                val matchesSurname = candidateSurnames.any { it in slugTokens || slug.contains(it) }
+                if (!matchesSurname) return false
+            }
+        }
+
+        // Check downloaded page title + text for at least one matching surname (or full given name if surname is missing)
+        if (archived.localFile != null && archived.extractedText.isNotBlank()) {
+            val haystack = "${archived.title}\n${archived.extractedText}".lowercase(Locale.ROOT)
+            if (candidateSurnames.isNotEmpty()) {
+                if (candidateSurnames.none { haystack.contains(it) }) return false
+            } else if (givenToken != null) {
+                if (!haystack.contains(givenToken)) return false
+            }
+        }
+        return true
+    }
+
     internal fun extractHtmlTitle(html: String): String {
         val ogTitle = Regex(
             """<meta[^>]+(?:property|name)=["'](?:og:title|twitter:title)["'][^>]+content=["']([^"']+)["']""",

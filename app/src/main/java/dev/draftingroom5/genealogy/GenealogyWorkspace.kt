@@ -433,14 +433,15 @@ internal fun GenealogyWorkspaceScreen(
                     runCatching {
                         val stories = db.getDailyStories(limit = 60)
                         val props = db.getPendingProposals(kind = reviewFilter, limit = 80)
-                        stories to props
+                        val lastAutoDate = db.getMeta("last_auto_story_date").orEmpty()
+                        Triple(stories, props, lastAutoDate)
                     }
                 }
-                secondary.onSuccess { (stories, props) ->
+                secondary.onSuccess { (stories, props, lastAutoDate) ->
                     dailyStories = stories
                     proposals = props
                     val todayIso = LocalDate.now().toString()
-                    if (stories.none { it.storyDate == todayIso } && !storyBusy) {
+                    if (stories.none { it.storyDate == todayIso } && lastAutoDate != todayIso && !storyBusy) {
                         storyBusy = true
                         scope.launch {
                             val created = runCatching {
