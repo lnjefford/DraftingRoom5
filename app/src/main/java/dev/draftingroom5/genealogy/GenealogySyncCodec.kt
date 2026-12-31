@@ -67,16 +67,6 @@ internal object GenealogyUrlParser {
         }
 
         if (host.contains("familysearch.org")) {
-            FAMILYSEARCH_PID_REGEX.find(url.uppercase(Locale.ROOT))?.let { m ->
-                val pid = m.groupValues[1]
-                return ParsedExternalUrl(
-                    rawUrl = url,
-                    provider = ExternalProvider.FAMILYSEARCH,
-                    externalId = pid,
-                    recordType = "person",
-                    suggestedLabel = "FamilySearch Person $pid",
-                )
-            }
             FAMILYSEARCH_ARK_REGEX.find(path)?.let { m ->
                 val ark = "ark:/61903/${m.groupValues[1]}"
                 return ParsedExternalUrl(
@@ -85,6 +75,16 @@ internal object GenealogyUrlParser {
                     externalId = ark,
                     recordType = "record",
                     suggestedLabel = "FamilySearch Record ${m.groupValues[1]}",
+                )
+            }
+            FAMILYSEARCH_PID_REGEX.find(url.uppercase(Locale.ROOT))?.let { m ->
+                val pid = m.groupValues[1]
+                return ParsedExternalUrl(
+                    rawUrl = url,
+                    provider = ExternalProvider.FAMILYSEARCH,
+                    externalId = pid,
+                    recordType = "person",
+                    suggestedLabel = "FamilySearch Person $pid",
                 )
             }
             return ParsedExternalUrl(
