@@ -2900,6 +2900,15 @@ internal class GenealogyResearchWorker(
                     Result.success()
                 }
                 else -> {
+                    if (mode == MODE_PERIODIC) {
+                        runCatching {
+                            GenealogyMailboxEngine.runFullSyncCycle(
+                                context = applicationContext,
+                                db = db,
+                                autoQueueIfIdle = true,
+                            )
+                        }
+                    }
                     val report = GenealogyAiResearchEngine.runBatch(
                         context = applicationContext,
                         maxPeople = maxPeople,
@@ -3044,6 +3053,49 @@ internal class GenealogyResearchWorker(
 
         fun runNow(context: Context) {
             enqueueUserWork(context, mode = MODE_BATCH, label = "AI research batch")
+        }
+    }
+}
+
+/**
+ * Lightweight background worker that polls `<ArchiveFolder>/ResearchQueue/results/` for PC
+ * RootsMagic (Ancestry + FamilySearch) findings, validates and stages them into the Review inbox,
+ * purges processed files, and auto-queues the next candidate batch when idle.
+ */
+class GenealogyMailboxSyncWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val db = GenealogyDatabase.get(applicationContext)
+        if (!db.hasData()) return Result.success()
+        val report = GenealogyMailboxEngine.runFullSyncCycle(
+            context = applicationContext,
+            db = db,
+            autoQueueIfIdle = true,
+        )
+        return if (report.error != null) Result.retry() else Result.success()
+    }
+
+    companion object {
+        private const val PERIODIC_WORK = "genealogy-pc-mailbox-periodic"
+
+        fun schedulePeriodic(context: Context, enabled: Boolean) {
+            val wm = WorkManager.getInstance(context.applicationContext)
+            if (!enabled) {
+                wm.cancelUniqueWork(PERIODIC_WORK)
+                return
+            }
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresBatteryNotLow(true)
+                .build()
+            val request = PeriodicWorkRequestBuilder<GenealogyMailboxSyncWorker>(2, TimeUnit.HOURS)
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
+                .build()
+            wm.enqueueUniquePeriodicWork(PERIODIC_WORK, ExistingPeriodicWorkPolicy.KEEP, request)
         }
     }
 }

@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import android.provider.DocumentsContract
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
@@ -44,7 +45,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             }
     }
 
-    private class DbHelper(context: Context, dbPath: String) : SQLiteOpenHelper(context, dbPath, null, 5) {
+    private class DbHelper(context: Context, dbPath: String) : SQLiteOpenHelper(context, dbPath, null, 6) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("""
                 CREATE TABLE people (
@@ -69,7 +70,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     burial_place TEXT NOT NULL DEFAULT '',
                     primary_photo_file TEXT NOT NULL DEFAULT '',
                     primary_photo_local TEXT NOT NULL DEFAULT '',
-                    updated_at INTEGER NOT NULL DEFAULT 0
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    locked_fields TEXT NOT NULL DEFAULT ''
                 )
             """.trimIndent())
             db.execSQL("CREATE INDEX idx_people_surname ON people(surname COLLATE NOCASE, given_name COLLATE NOCASE)")
@@ -132,7 +134,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     place TEXT NOT NULL DEFAULT '',
                     description TEXT NOT NULL DEFAULT '',
                     attribution TEXT NOT NULL DEFAULT '',
-                    source_id TEXT NOT NULL DEFAULT ''
+                    source_id TEXT NOT NULL DEFAULT '',
+                    external_key TEXT NOT NULL DEFAULT ''
                 )
             """.trimIndent())
             db.execSQL("CREATE INDEX idx_events_person ON events(person_id)")
@@ -159,10 +162,14 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     note TEXT NOT NULL DEFAULT '',
                     is_primary INTEGER NOT NULL DEFAULT 0,
                     local_cached_path TEXT NOT NULL DEFAULT '',
-                    source_url TEXT NOT NULL DEFAULT ''
+                    source_url TEXT NOT NULL DEFAULT '',
+                    sha256_hash TEXT NOT NULL DEFAULT '',
+                    source_type TEXT NOT NULL DEFAULT 'gedcom_import',
+                    created_at INTEGER NOT NULL DEFAULT 0
                 )
             """.trimIndent())
             db.execSQL("CREATE INDEX idx_media_owner ON media(owner_id)")
+            db.execSQL("CREATE INDEX idx_media_sha256 ON media(sha256_hash)")
 
             db.execSQL("""
                 CREATE TABLE sources (
@@ -174,7 +181,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     local_archive_path TEXT NOT NULL DEFAULT '',
                     mime_type TEXT NOT NULL DEFAULT '',
                     excerpt TEXT NOT NULL DEFAULT '',
-                    captured_at INTEGER NOT NULL DEFAULT 0
+                    captured_at INTEGER NOT NULL DEFAULT 0,
+                    provider TEXT NOT NULL DEFAULT '',
+                    raw_json TEXT NOT NULL DEFAULT ''
                 )
             """.trimIndent())
 
@@ -188,6 +197,35 @@ internal class GenealogyDatabase private constructor(context: Context) {
             """.trimIndent())
             db.execSQL("CREATE INDEX idx_person_sources_person ON person_sources(person_id)")
             db.execSQL("CREATE INDEX idx_person_sources_source ON person_sources(source_id)")
+
+            db.execSQL("""
+                CREATE TABLE external_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    external_id TEXT NOT NULL,
+                    external_url TEXT NOT NULL DEFAULT '',
+                    raw_payload_json TEXT NOT NULL DEFAULT '{}',
+                    last_synced_at INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(provider, external_id, entity_type)
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_external_links_entity ON external_links(entity_type, entity_id)")
+            db.execSQL("CREATE INDEX idx_external_links_lookup ON external_links(provider, external_id)")
+
+            db.execSQL("""
+                CREATE TABLE sync_jobs (
+                    batch_id TEXT PRIMARY KEY,
+                    direction TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    person_ids_json TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX idx_sync_jobs_status ON sync_jobs(status, updated_at DESC)")
 
             db.execSQL("""
                 CREATE TABLE proposals (
@@ -239,6 +277,19 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     value TEXT NOT NULL
                 )
             """.trimIndent())
+        }
+
+        private fun addColumnIfMissing(db: SQLiteDatabase, table: String, column: String, definition: String) {
+            val existing = HashSet<String>()
+            db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0) existing.add(c.getString(nameIdx).lowercase(Locale.ROOT))
+                }
+            }
+            if (column.lowercase(Locale.ROOT) !in existing) {
+                db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition")
+            }
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -297,6 +348,43 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 runCatching { db.execSQL("ALTER TABLE events ADD COLUMN source_id TEXT NOT NULL DEFAULT ''") }
                 runCatching { db.execSQL("ALTER TABLE notes ADD COLUMN attribution TEXT NOT NULL DEFAULT ''") }
                 runCatching { db.execSQL("ALTER TABLE notes ADD COLUMN source_id TEXT NOT NULL DEFAULT ''") }
+            }
+            if (oldVersion < 6) {
+                addColumnIfMissing(db, "people", "locked_fields", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "events", "external_key", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "media", "sha256_hash", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "media", "source_type", "TEXT NOT NULL DEFAULT 'gedcom_import'")
+                addColumnIfMissing(db, "media", "created_at", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "sources", "provider", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "sources", "raw_json", "TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media(sha256_hash)")
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS external_links (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        entity_type TEXT NOT NULL,
+                        entity_id TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        external_id TEXT NOT NULL,
+                        external_url TEXT NOT NULL DEFAULT '',
+                        raw_payload_json TEXT NOT NULL DEFAULT '{}',
+                        last_synced_at INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE(provider, external_id, entity_type)
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_external_links_entity ON external_links(entity_type, entity_id)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_external_links_lookup ON external_links(provider, external_id)")
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS sync_jobs (
+                        batch_id TEXT PRIMARY KEY,
+                        direction TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        person_ids_json TEXT NOT NULL DEFAULT '[]',
+                        summary TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_sync_jobs_status ON sync_jobs(status, updated_at DESC)")
             }
         }
     }
@@ -360,6 +448,27 @@ internal class GenealogyDatabase private constructor(context: Context) {
             }
         }
         val researched = countTable("researched")
+        val externalLinkCount = countTable("external_links")
+        var queuedBatchCount = 0
+        val queuedPeople = HashSet<String>()
+        db.rawQuery(
+            "SELECT person_ids_json FROM sync_jobs WHERE direction = 'outbound_request' AND status IN ('QUEUED', 'IN_PROGRESS')",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                queuedBatchCount++
+                runCatching {
+                    val arr = JSONArray(c.getString(0))
+                    for (i in 0 until arr.length()) {
+                        arr.optString(i).takeIf { it.isNotBlank() }?.let(queuedPeople::add)
+                    }
+                }
+            }
+        }
+        val backupFolderUri = getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() }
+        val photosFolderUri = backupFolderUri ?: getMeta("photos_folder_uri")?.takeIf { it.isNotBlank() }
+        val driveConnected = runCatching { GenealogyDriveCredentialStore(appContext).load()?.hasAuth == true }.getOrDefault(false) ||
+            backupFolderUri != null || photosFolderUri != null
         return GenealogyStats(
             personCount = people,
             familyCount = families,
@@ -374,8 +483,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
             uncheckedDuplicateCount = uncheckedDuplicate,
             researchedCount = researched,
             homePersonId = getMeta("home_person_id"),
-            photosFolderUri = getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() } ?: getMeta("photos_folder_uri"),
-            backupFolderUri = getMeta("backup_folder_uri")?.takeIf { it.isNotBlank() },
+            photosFolderUri = photosFolderUri,
+            backupFolderUri = backupFolderUri,
             backupFolderLabel = getMeta("backup_folder_label")?.takeIf { it.isNotBlank() },
             backupFileUri = getMeta("backup_file_uri")?.takeIf { it.isNotBlank() },
             backupFileLabel = getMeta("backup_file_label")?.takeIf { it.isNotBlank() },
@@ -385,6 +494,13 @@ internal class GenealogyDatabase private constructor(context: Context) {
             lastExternalBackupError = getMeta("last_external_backup_error")?.takeIf { it.isNotBlank() },
             agentEnabled = getMeta("agent_enabled")?.toBooleanStrictOrNull() ?: true,
             lastAgentRunAtMillis = getMeta("last_agent_run_at")?.toLongOrNull(),
+            externalLinkCount = externalLinkCount,
+            queuedPcBatchCount = queuedBatchCount,
+            queuedPcPersonCount = queuedPeople.size,
+            autoQueuePcResearch = getMeta("auto_queue_pc_research")?.toBooleanStrictOrNull() ?: true,
+            driveConnected = driveConnected,
+            lastPcSyncAtMillis = getMeta("last_pc_sync_at")?.toLongOrNull(),
+            lastPcSyncSummary = getMeta("last_pc_sync_summary")?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -435,8 +551,14 @@ internal class GenealogyDatabase private constructor(context: Context) {
         val personSourceStmt = database.compileStatement(
             "INSERT OR IGNORE INTO person_sources (person_id, source_id, detail) VALUES (?,?,?)",
         )
+        val externalLinkStmt = database.compileStatement("""
+            INSERT OR REPLACE INTO external_links (
+                entity_type, entity_id, provider, external_id, external_url, raw_payload_json, last_synced_at
+            ) VALUES (?,?,?,?,?,?,?)
+        """.trimIndent())
 
         var firstPersonId: String? = null
+        var pendingSidecarJson: String? = null
         var opsInTx = 0
 
         fun maybeCommitBatch() {
@@ -451,8 +573,10 @@ internal class GenealogyDatabase private constructor(context: Context) {
 
         database.beginTransactionNonExclusive()
         try {
-            listOf("people", "people_fts", "families", "family_children", "events", "notes", "media", "sources", "person_sources", "proposals", "researched", "daily_stories")
-                .forEach { database.execSQL("DELETE FROM $it") }
+            listOf(
+                "people", "people_fts", "families", "family_children", "events", "notes", "media",
+                "sources", "person_sources", "external_links", "sync_jobs", "proposals", "researched", "daily_stories",
+            ).forEach { database.execSQL("DELETE FROM $it") }
 
             // Purge stale archived source/media files before extracting the imported backup so old broken captures never persist
             listOf(capturedSourcesDir, capturedMediaDir, stagedSourcesDir).forEach { dir ->
@@ -651,9 +775,85 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         sourceStmt.bindLong(9, if (resolvedArchive.isNotBlank()) System.currentTimeMillis() else source.capturedAtMillis)
                         sourceStmt.executeInsert()
                     }
+
+                    override fun onExternalLink(link: ExternalLink) {
+                        if (link.entityId.isBlank() || link.provider.isBlank() || link.externalId.isBlank()) return
+                        externalLinkStmt.clearBindings()
+                        externalLinkStmt.bindString(1, link.entityType)
+                        externalLinkStmt.bindString(2, link.entityId)
+                        externalLinkStmt.bindString(3, link.provider.lowercase(Locale.ROOT))
+                        externalLinkStmt.bindString(4, link.externalId)
+                        externalLinkStmt.bindString(5, link.externalUrl)
+                        externalLinkStmt.bindString(6, link.rawPayloadJson.ifBlank { "{}" })
+                        externalLinkStmt.bindLong(7, link.lastSyncedAtMillis)
+                        externalLinkStmt.executeInsert()
+                    }
+
+                    override fun onSidecarMetadata(json: String) {
+                        pendingSidecarJson = json
+                    }
                 },
                 onProgress = onProgress,
             )
+
+            // Restore locked_fields, external_links, and media provenance from dr5-sync-metadata.json sidecar if present
+            pendingSidecarJson?.let { raw ->
+                runCatching {
+                    val obj = JSONObject(raw)
+                    obj.optJSONObject("lockedFields")?.let { lockedObj ->
+                        val keys = lockedObj.keys()
+                        while (keys.hasNext()) {
+                            val pid = keys.next()
+                            val arr = lockedObj.optJSONArray(pid) ?: continue
+                            val set = LinkedHashSet<String>()
+                            for (i in 0 until arr.length()) {
+                                arr.optString(i).takeIf { it.isNotBlank() }?.let(set::add)
+                            }
+                            if (set.isNotEmpty()) {
+                                database.execSQL(
+                                    "UPDATE people SET locked_fields = ? WHERE id = ?",
+                                    arrayOf(encodeLockedFields(set), pid),
+                                )
+                            }
+                        }
+                    }
+                    obj.optJSONArray("externalLinks")?.let { linksArr ->
+                        for (i in 0 until linksArr.length()) {
+                            val lo = linksArr.optJSONObject(i) ?: continue
+                            val entityType = lo.optString("entityType", "person")
+                            val entityId = lo.optString("entityId").trim()
+                            val provider = lo.optString("provider").trim().lowercase(Locale.ROOT)
+                            val extId = lo.optString("externalId").trim()
+                            if (entityId.isNotEmpty() && provider.isNotEmpty() && extId.isNotEmpty()) {
+                                externalLinkStmt.clearBindings()
+                                externalLinkStmt.bindString(1, entityType)
+                                externalLinkStmt.bindString(2, entityId)
+                                externalLinkStmt.bindString(3, provider)
+                                externalLinkStmt.bindString(4, extId)
+                                externalLinkStmt.bindString(5, lo.optString("externalUrl"))
+                                externalLinkStmt.bindString(6, lo.optString("rawPayloadJson", "{}"))
+                                externalLinkStmt.bindLong(7, lo.optLong("lastSyncedAtMillis", 0L))
+                                externalLinkStmt.executeInsert()
+                            }
+                        }
+                    }
+                    obj.optJSONArray("mediaProvenance")?.let { mediaArr ->
+                        for (i in 0 until mediaArr.length()) {
+                            val mo = mediaArr.optJSONObject(i) ?: continue
+                            val ownerId = mo.optString("ownerId").trim()
+                            val fileName = mo.optString("fileName").trim()
+                            if (ownerId.isEmpty() || fileName.isEmpty()) continue
+                            val sha = mo.optString("sha256Hash").trim().lowercase(Locale.ROOT)
+                            val srcType = mo.optString("sourceType").ifBlank { MediaSourceType.GEDCOM_IMPORT }
+                            val createdAt = mo.optLong("createdAtMillis", 0L)
+                            database.execSQL(
+                                "UPDATE media SET sha256_hash = ?, source_type = ?, created_at = ? WHERE owner_id = ? AND file_name = ?",
+                                arrayOf(sha, srcType, createdAt.toString(), ownerId, fileName),
+                            )
+                        }
+                    }
+                }
+            }
 
             database.setTransactionSuccessful()
             database.endTransaction()
@@ -681,6 +881,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             mediaStmt.close()
             sourceStmt.close()
             personSourceStmt.close()
+            externalLinkStmt.close()
         }
     }
 
@@ -895,7 +1096,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
 
         val sortedEvents = events.sortedWith(compareBy({ it.year ?: 9999 }, { it.month ?: 99 }, { it.day ?: 99 }))
         val sources = getSourcesForPerson(personId)
-        return GenealogyPersonDetail(person, sortedEvents, notes, media, parents, spouseGroups, siblings, sources)
+        val externalLinks = getExternalLinks("person", personId)
+        return GenealogyPersonDetail(person, sortedEvents, notes, media, parents, spouseGroups, siblings, sources, externalLinks)
     }
 
     fun findRelationshipToHome(targetId: String): RelationshipResult? {
@@ -1736,6 +1938,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             val finalMime = if (archivePath.isNotBlank()) {
                 GedcomCodec.guessMimeTypeForFileName(File(archivePath).name)
             } else sourceMime
+            val sourceProvider = changes.optString("_sourceProvider").trim().lowercase(Locale.ROOT)
             savedSource = upsertSource(
                 GenealogySourceRecord(
                     id = "",
@@ -1747,6 +1950,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     mimeType = finalMime,
                     excerpt = sourceExcerpt,
                     capturedAtMillis = System.currentTimeMillis(),
+                    provider = sourceProvider,
                 ),
             )
             linkSourceToPerson(person.id, savedSource.id, proposal.headline)
@@ -1757,6 +1961,42 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     if (linkedId.isNotBlank() && linkedId != person.id && getPerson(linkedId) != null) {
                         linkSourceToPerson(linkedId, savedSource.id, proposal.headline)
                     }
+                }
+            }
+        } else if (changes.optString("_citationText").isNotBlank()) {
+            val citationText = changes.optString("_citationText").trim()
+            val citationTitle = changes.optString("_sourceTitle").ifBlank { proposal.headline }.trim()
+            val sourceProvider = changes.optString("_sourceProvider").trim().lowercase(Locale.ROOT)
+            savedSource = upsertSource(
+                GenealogySourceRecord(
+                    id = "",
+                    title = citationTitle.ifBlank { proposal.sourceName },
+                    publication = proposal.sourceName,
+                    url = sourceUrl,
+                    excerpt = citationText,
+                    capturedAtMillis = System.currentTimeMillis(),
+                    provider = sourceProvider,
+                ),
+            )
+            linkSourceToPerson(person.id, savedSource.id, proposal.headline)
+        }
+        changes.optJSONArray("_externalLinks")?.let { linksArr ->
+            val now = System.currentTimeMillis()
+            for (i in 0 until linksArr.length()) {
+                val lo = linksArr.optJSONObject(i) ?: continue
+                val prov = lo.optString("provider").trim().lowercase(Locale.ROOT)
+                val extId = lo.optString("externalId").trim()
+                if (prov.isNotEmpty() && extId.isNotEmpty()) {
+                    upsertExternalLink(
+                        ExternalLink(
+                            entityType = "person",
+                            entityId = person.id,
+                            provider = prov,
+                            externalId = extId,
+                            externalUrl = lo.optString("url", lo.optString("externalUrl")),
+                            lastSyncedAtMillis = now,
+                        ),
+                    )
                 }
             }
         }
@@ -1805,6 +2045,18 @@ internal class GenealogyDatabase private constructor(context: Context) {
         changes.optString("burialPlace").takeIf { it.isNotBlank() }?.let { updated = updated.copy(burialPlace = it) }
         if (proposal.capturedImagePath.isNotBlank()) {
             val fileName = extractFileName(proposal.capturedImagePath)
+            val canSetPrimary = person.primaryPhotoLocalPath.isBlank() &&
+                LockablePersonField.PRIMARY_PHOTO !in person.lockedFields &&
+                !hasUserUploadPrimaryPhoto(person.id)
+            val mediaSourceType = if (proposal.sourceName.contains("(PC)")) {
+                MediaSourceType.ROOTSMAGIC_SYNC
+            } else {
+                MediaSourceType.WEB_RESEARCH
+            }
+            val sha = runCatching {
+                val f = File(proposal.capturedImagePath)
+                if (f.isFile) GenealogyHashUtil.sha256Hex(f.readBytes()) else ""
+            }.getOrDefault("")
             addMedia(
                 GenealogyMedia(
                     ownerId = person.id,
@@ -1812,18 +2064,26 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     fileName = fileName,
                     title = changes.optString("mediaTitle").ifBlank { "${proposal.sourceName}: ${proposal.headline}" },
                     note = proposal.reasoning,
-                    isPrimary = person.primaryPhotoLocalPath.isBlank(),
+                    isPrimary = canSetPrimary,
                     localCachedPath = proposal.capturedImagePath,
                     sourceUrl = proposal.sourceUrl,
+                    sha256Hash = sha,
+                    sourceType = mediaSourceType,
+                    createdAtMillis = System.currentTimeMillis(),
                 ),
             )
-            if (updated.primaryPhotoLocalPath.isBlank()) {
+            if (canSetPrimary && updated.primaryPhotoLocalPath.isBlank()) {
                 updated = updated.copy(primaryPhotoFileName = fileName, primaryPhotoLocalPath = proposal.capturedImagePath)
             }
         }
         var appliedStructuredFacts = false
         if (updated != person) {
-            updatePerson(updated, vitalAttribution = defaultSourceAttr, vitalSourceId = defaultSourceId)
+            updatePerson(
+                person = updated,
+                vitalAttribution = defaultSourceAttr,
+                vitalSourceId = defaultSourceId,
+                lockEditedFields = false,
+            )
             appliedStructuredFacts = true
         }
 
@@ -2296,11 +2556,19 @@ internal class GenealogyDatabase private constructor(context: Context) {
         person: GenealogyPerson,
         vitalAttribution: String = "",
         vitalSourceId: String = "",
+        lockEditedFields: Boolean = true,
     ) {
         val previous = getPerson(person.id)
         val birthChanged = previous == null || previous.birthDate != person.birthDate || previous.birthPlace != person.birthPlace
         val deathChanged = previous == null || previous.deathDate != person.deathDate || previous.deathPlace != person.deathPlace
         val burialChanged = previous == null || previous.burialDate != person.burialDate || previous.burialPlace != person.burialPlace
+        val combinedLocks = LinkedHashSet<String>().apply {
+            if (previous != null) addAll(previous.lockedFields)
+            addAll(person.lockedFields)
+            if (lockEditedFields && previous != null) {
+                addAll(GenealogyConflictGuard.detectEditedFields(previous, person))
+            }
+        }
 
         val values = ContentValues().apply {
             put("full_name", person.fullName)
@@ -2324,6 +2592,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
             put("primary_photo_file", person.primaryPhotoFileName)
             put("primary_photo_local", person.primaryPhotoLocalPath)
             put("updated_at", System.currentTimeMillis())
+            put("locked_fields", encodeLockedFields(combinedLocks))
         }
         db.update("people", values, "id = ?", arrayOf(person.id))
         syncPersonVitalEvent(
@@ -2673,6 +2942,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 put("primary_photo_file", saved.primaryPhotoFileName)
                 put("primary_photo_local", saved.primaryPhotoLocalPath)
                 put("updated_at", System.currentTimeMillis())
+                put("locked_fields", encodeLockedFields(saved.lockedFields))
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
@@ -3049,18 +3319,48 @@ internal class GenealogyDatabase private constructor(context: Context) {
         return if (matches.size == 1) matches.first() else null
     }
 
-    fun addMedia(media: GenealogyMedia) {
+    private fun hasUserUploadPrimaryPhoto(ownerId: String): Boolean =
+        db.rawQuery(
+            "SELECT 1 FROM media WHERE owner_id = ? AND is_primary = 1 AND source_type = ? LIMIT 1",
+            arrayOf(ownerId, MediaSourceType.USER_UPLOAD),
+        ).use { it.moveToFirst() }
+
+    fun addMedia(media: GenealogyMedia): Boolean {
+        val resolvedSha = media.sha256Hash.trim().lowercase(Locale.ROOT).ifBlank {
+            media.localCachedPath.takeIf { it.isNotBlank() }?.let { path ->
+                runCatching {
+                    val f = File(path)
+                    if (f.isFile) GenealogyHashUtil.sha256Hex(f.readBytes()) else ""
+                }.getOrDefault("")
+            }.orEmpty()
+        }
+        if (resolvedSha.isNotBlank()) {
+            val alreadyExists = db.rawQuery(
+                "SELECT 1 FROM media WHERE owner_id = ? AND sha256_hash = ? LIMIT 1",
+                arrayOf(media.ownerId, resolvedSha),
+            ).use { it.moveToFirst() }
+            if (alreadyExists) return false
+        }
+        val effectivePrimary = if (media.isPrimary && media.sourceType != MediaSourceType.USER_UPLOAD && hasUserUploadPrimaryPhoto(media.ownerId)) {
+            false
+        } else {
+            media.isPrimary
+        }
         db.insert("media", null, ContentValues().apply {
             put("owner_id", media.ownerId)
             put("file_path", media.filePath)
             put("file_name", media.fileName)
             put("title", media.title)
             put("note", media.note)
-            put("is_primary", if (media.isPrimary) 1 else 0)
+            put("is_primary", if (effectivePrimary) 1 else 0)
             put("local_cached_path", media.localCachedPath)
             put("source_url", media.sourceUrl)
+            put("sha256_hash", resolvedSha)
+            put("source_type", media.sourceType.ifBlank { MediaSourceType.GEDCOM_IMPORT })
+            put("created_at", if (media.createdAtMillis > 0L) media.createdAtMillis else System.currentTimeMillis())
         })
         markGenealogyDirty()
+        return true
     }
 
     fun mergePeople(keepId: String, mergeId: String): Boolean {
@@ -3085,11 +3385,16 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 burialPlace = keep.burialPlace.ifBlank { merge.burialPlace },
                 primaryPhotoFileName = keep.primaryPhotoFileName.ifBlank { merge.primaryPhotoFileName },
                 primaryPhotoLocalPath = keep.primaryPhotoLocalPath.ifBlank { merge.primaryPhotoLocalPath },
+                lockedFields = keep.lockedFields + merge.lockedFields,
             )
-            updatePerson(combined)
+            updatePerson(combined, lockEditedFields = false)
             db.execSQL("UPDATE events SET person_id = ? WHERE person_id = ?", arrayOf(keepId, mergeId))
             db.execSQL("UPDATE notes SET owner_id = ? WHERE owner_id = ?", arrayOf(keepId, mergeId))
             db.execSQL("UPDATE media SET owner_id = ? WHERE owner_id = ?", arrayOf(keepId, mergeId))
+            db.execSQL("UPDATE OR IGNORE external_links SET entity_id = ? WHERE entity_type = 'person' AND entity_id = ?", arrayOf(keepId, mergeId))
+            db.execSQL("DELETE FROM external_links WHERE entity_type = 'person' AND entity_id = ?", arrayOf(mergeId))
+            db.execSQL("INSERT OR IGNORE INTO person_sources (person_id, source_id, detail) SELECT ?, source_id, detail FROM person_sources WHERE person_id = ?", arrayOf(keepId, mergeId))
+            db.execSQL("DELETE FROM person_sources WHERE person_id = ?", arrayOf(mergeId))
             db.execSQL("UPDATE families SET husband_id = ? WHERE husband_id = ?", arrayOf(keepId, mergeId))
             db.execSQL("UPDATE families SET wife_id = ? WHERE wife_id = ?", arrayOf(keepId, mergeId))
             db.execSQL("INSERT OR IGNORE INTO family_children (family_id, child_id, position) SELECT family_id, ?, position FROM family_children WHERE child_id = ?", arrayOf(keepId, mergeId))
@@ -3132,7 +3437,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
     fun getSourceById(sourceId: String): GenealogySourceRecord? {
         if (sourceId.isBlank()) return null
         return db.rawQuery(
-            "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources WHERE id = ? LIMIT 1",
+            "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources WHERE id = ? LIMIT 1",
             arrayOf(sourceId),
         ).use { c -> if (c.moveToFirst()) c.toSourceRecord() else null }
     }
@@ -3146,7 +3451,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }
         if (seen.size < limit) {
             db.rawQuery(
-                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources ORDER BY captured_at DESC, id DESC LIMIT ?",
+                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources ORDER BY captured_at DESC, id DESC LIMIT ?",
                 arrayOf((limit + seen.size).toString()),
             ).use { c ->
                 while (c.moveToNext() && seen.size < limit) {
@@ -3227,17 +3532,17 @@ internal class GenealogyDatabase private constructor(context: Context) {
         val cleanTitle = source.title.trim()
         val existing = if (cleanUrl.isNotBlank()) {
             db.rawQuery(
-                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources WHERE url = ? LIMIT 1",
+                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources WHERE url = ? LIMIT 1",
                 arrayOf(cleanUrl),
             ).use { c -> if (c.moveToFirst()) c.toSourceRecord() else null }
         } else if (source.id.isNotBlank()) {
             db.rawQuery(
-                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources WHERE id = ? LIMIT 1",
+                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources WHERE id = ? LIMIT 1",
                 arrayOf(source.id),
             ).use { c -> if (c.moveToFirst()) c.toSourceRecord() else null }
         } else if (cleanTitle.isNotBlank()) {
             db.rawQuery(
-                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources WHERE url = '' AND title = ? COLLATE NOCASE LIMIT 1",
+                "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources WHERE url = '' AND title = ? COLLATE NOCASE LIMIT 1",
                 arrayOf(cleanTitle),
             ).use { c -> if (c.moveToFirst()) c.toSourceRecord() else null }
         } else null
@@ -3255,6 +3560,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
             excerpt = source.excerpt.ifBlank { existing?.excerpt.orEmpty() },
             capturedAtMillis = if (source.capturedAtMillis > 0L) source.capturedAtMillis
             else existing?.capturedAtMillis?.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            provider = source.provider.ifBlank { existing?.provider.orEmpty() },
+            rawJson = source.rawJson.ifBlank { existing?.rawJson.orEmpty() },
         )
         db.insertWithOnConflict(
             "sources",
@@ -3269,6 +3576,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 put("mime_type", merged.mimeType)
                 put("excerpt", merged.excerpt)
                 put("captured_at", merged.capturedAtMillis)
+                put("provider", merged.provider)
+                put("raw_json", merged.rawJson)
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
@@ -3299,7 +3608,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
         val out = mutableListOf<GenealogySourceRecord>()
         db.rawQuery(
             """
-            SELECT s.id, s.title, s.author, s.publication, s.url, s.local_archive_path, s.mime_type, s.excerpt, s.captured_at
+            SELECT s.id, s.title, s.author, s.publication, s.url, s.local_archive_path, s.mime_type, s.excerpt, s.captured_at, s.provider, s.raw_json
             FROM sources s
             INNER JOIN person_sources ps ON s.id = ps.source_id
             WHERE ps.person_id = ?
@@ -3397,6 +3706,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
         mimeType = getString(6),
         excerpt = getString(7),
         capturedAtMillis = getLong(8),
+        provider = if (columnCount > 9 && !isNull(9)) getString(9) else "",
+        rawJson = if (columnCount > 10 && !isNull(10)) getString(10) else "",
     )
 
     // --- Streaming GEDCOM 7.0 (.ged & .gdz) Export ---
@@ -3533,7 +3844,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 },
                 forEachSource = { emit ->
                     db.rawQuery(
-                        "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at FROM sources ORDER BY id ASC",
+                        "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources ORDER BY id ASC",
                         null,
                     ).use { c ->
                         while (c.moveToNext()) {
@@ -3573,6 +3884,7 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 capturedMediaFiles = capturedMediaFiles,
                 capturedSourceFiles = capturedSourceFiles,
                 extraMediaEntries = externalPhotoEntries,
+                sidecarMetadataJson = buildSidecarMetadataJson(),
                 writeGedcomBody = writeBody,
             )
         } else {
@@ -4101,32 +4413,810 @@ internal class GenealogyDatabase private constructor(context: Context) {
 
     fun newId(prefix: String): String = "@$prefix${UUID.randomUUID().toString().replace("-", "").take(10).uppercase(Locale.ROOT)}@"
 
+    // --- External Identity Links, PC Research Mailbox & RootsMagic Bulk Sync ---
+
+    fun storeCapturedMediaBytes(bytes: ByteArray, preferredFileName: String = "media.jpg"): Pair<String, String> {
+        val sha = GenealogyHashUtil.sha256Hex(bytes)
+        val rawExt = preferredFileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val ext = when (rawExt) {
+            "jpg", "jpeg", "png", "webp", "gif", "pdf" -> rawExt
+            else -> "jpg"
+        }
+        capturedMediaDir.mkdirs()
+        val dest = File(capturedMediaDir, "${sha.take(24)}.$ext")
+        if (!dest.isFile || dest.length() == 0L) {
+            dest.writeBytes(bytes)
+        }
+        return dest.absolutePath to sha
+    }
+
+    fun knownMediaSha256Hashes(): Set<String> {
+        val out = LinkedHashSet<String>()
+        db.rawQuery("SELECT DISTINCT sha256_hash FROM media WHERE sha256_hash != ''", null).use { c ->
+            while (c.moveToNext()) {
+                val h = c.getString(0).trim().lowercase(Locale.ROOT)
+                if (h.isNotEmpty()) out.add(h)
+            }
+        }
+        return out
+    }
+
+    fun upsertExternalLink(link: ExternalLink) {
+        if (link.entityId.isBlank() || link.provider.isBlank() || link.externalId.isBlank()) return
+        db.insertWithOnConflict(
+            "external_links",
+            null,
+            ContentValues().apply {
+                put("entity_type", link.entityType.ifBlank { "person" })
+                put("entity_id", link.entityId)
+                put("provider", link.provider.trim().lowercase(Locale.ROOT))
+                put("external_id", link.externalId.trim())
+                put("external_url", link.externalUrl.trim())
+                put("raw_payload_json", link.rawPayloadJson.ifBlank { "{}" })
+                put("last_synced_at", if (link.lastSyncedAtMillis > 0L) link.lastSyncedAtMillis else System.currentTimeMillis())
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+        markGenealogyDirty()
+    }
+
+    fun getExternalLinks(entityType: String, entityId: String): List<ExternalLink> {
+        val out = mutableListOf<ExternalLink>()
+        db.rawQuery(
+            "SELECT id, entity_type, entity_id, provider, external_id, external_url, raw_payload_json, last_synced_at FROM external_links WHERE entity_type = ? AND entity_id = ? ORDER BY provider ASC, id ASC",
+            arrayOf(entityType, entityId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    ExternalLink(
+                        id = c.getLong(0),
+                        entityType = c.getString(1),
+                        entityId = c.getString(2),
+                        provider = c.getString(3),
+                        externalId = c.getString(4),
+                        externalUrl = c.getString(5),
+                        rawPayloadJson = c.getString(6),
+                        lastSyncedAtMillis = c.getLong(7),
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    fun findEntityByExternalId(provider: String, externalId: String, entityType: String = "person"): String? {
+        if (provider.isBlank() || externalId.isBlank()) return null
+        return db.rawQuery(
+            "SELECT entity_id FROM external_links WHERE entity_type = ? AND provider = ? AND external_id = ? LIMIT 1",
+            arrayOf(entityType, provider.trim().lowercase(Locale.ROOT), externalId.trim()),
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }
+
+    fun recordSyncJob(job: SyncJobRecord) {
+        val now = System.currentTimeMillis()
+        db.insertWithOnConflict(
+            "sync_jobs",
+            null,
+            ContentValues().apply {
+                put("batch_id", job.batchId)
+                put("direction", job.direction)
+                put("status", job.status)
+                put("person_ids_json", JSONArray(job.personIds).toString())
+                put("summary", job.summary)
+                put("created_at", if (job.createdAtMillis > 0L) job.createdAtMillis else now)
+                put("updated_at", if (job.updatedAtMillis > 0L) job.updatedAtMillis else now)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    fun updateSyncJobStatus(batchId: String, status: String, summary: String? = null) {
+        val existing = db.rawQuery("SELECT 1 FROM sync_jobs WHERE batch_id = ? LIMIT 1", arrayOf(batchId)).use { it.moveToFirst() }
+        val now = System.currentTimeMillis()
+        if (existing) {
+            db.update(
+                "sync_jobs",
+                ContentValues().apply {
+                    put("status", status)
+                    if (summary != null) put("summary", summary)
+                    put("updated_at", now)
+                },
+                "batch_id = ?",
+                arrayOf(batchId),
+            )
+        } else {
+            recordSyncJob(
+                SyncJobRecord(
+                    batchId = batchId,
+                    direction = "inbound_result",
+                    status = status,
+                    summary = summary.orEmpty(),
+                    createdAtMillis = now,
+                    updatedAtMillis = now,
+                ),
+            )
+        }
+    }
+
+    fun getSyncJobs(limit: Int = 20): List<SyncJobRecord> {
+        val out = mutableListOf<SyncJobRecord>()
+        db.rawQuery(
+            "SELECT batch_id, direction, status, person_ids_json, summary, created_at, updated_at FROM sync_jobs ORDER BY updated_at DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val ids = mutableListOf<String>()
+                runCatching {
+                    val arr = JSONArray(c.getString(3))
+                    for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let(ids::add)
+                }
+                out.add(
+                    SyncJobRecord(
+                        batchId = c.getString(0),
+                        direction = c.getString(1),
+                        status = c.getString(2),
+                        personIds = ids,
+                        summary = c.getString(4),
+                        createdAtMillis = c.getLong(5),
+                        updatedAtMillis = c.getLong(6),
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    fun getActiveQueuedPersonIds(): Set<String> {
+        val ids = LinkedHashSet<String>()
+        db.rawQuery(
+            "SELECT person_ids_json FROM sync_jobs WHERE direction = 'outbound_request' AND status IN ('QUEUED', 'IN_PROGRESS')",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                runCatching {
+                    val arr = JSONArray(c.getString(0))
+                    for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let(ids::add)
+                }
+            }
+        }
+        return ids
+    }
+
+    /**
+     * Selects priority people to queue for RootsMagic (Ancestry TreeShare + FamilySearch) PC lookup:
+     *  1. Explicit person IDs if requested by the user.
+     *  2. People with unresolved tree conflicts/duplicates.
+     *  3. Direct ancestors & close relatives around Home missing Ancestry/FamilySearch links, vitals, or photos.
+     *  4. Other people in the tree missing external IDs or vitals.
+     */
+    fun nextPcResearchCandidates(limit: Int = 15, explicitPersonIds: List<String>? = null): List<GenealogyPersonDetail> {
+        if (!explicitPersonIds.isNullOrEmpty()) {
+            return explicitPersonIds.distinct().take(limit).mapNotNull(::getPersonDetail)
+        }
+        val activeQueued = getActiveQueuedPersonIds()
+        val chosenIds = LinkedHashSet<String>()
+
+        fun consider(id: String) {
+            if (chosenIds.size < limit && id.isNotBlank() && id !in activeQueued && id !in chosenIds) {
+                chosenIds.add(id)
+            }
+        }
+
+        // Priority 1: People with open local conflicts or duplicates that Ancestry/FamilySearch can resolve
+        db.rawQuery(
+            "SELECT DISTINCT person_id FROM proposals WHERE status = 'PENDING' AND kind IN ('CONFLICT', 'DUPLICATE') ORDER BY created_at DESC LIMIT ?",
+            arrayOf((limit * 2).toString()),
+        ).use { c ->
+            while (c.moveToNext() && chosenIds.size < limit) consider(c.getString(0))
+        }
+
+        // Priority 2: Direct ancestors & close relatives around Home without both Ancestry & FamilySearch links
+        val homeId = getMeta("home_person_id")
+        if (homeId != null && chosenIds.size < limit) {
+            val visited = HashSet<String>()
+            val queue = ArrayDeque<String>()
+            queue.add(homeId)
+            visited.add(homeId)
+            while (queue.isNotEmpty() && chosenIds.size < limit && visited.size < 400) {
+                val cur = queue.removeFirst()
+                val person = getPerson(cur)
+                if (person != null) {
+                    val links = getExternalLinks("person", cur)
+                    val hasAncestry = links.any { it.provider == ExternalProvider.ANCESTRY }
+                    val hasFs = links.any { it.provider == ExternalProvider.FAMILYSEARCH }
+                    val missingVitals = person.birthDate.isBlank() || person.birthPlace.isBlank() ||
+                        (person.birthYear != null && person.birthYear < 1925 && (person.deathDate.isBlank() || person.deathPlace.isBlank())) ||
+                        (person.primaryPhotoLocalPath.isBlank() && person.primaryPhotoFileName.isBlank())
+                    if (!hasAncestry || !hasFs || missingVitals) {
+                        consider(cur)
+                    }
+                }
+                getParentRoles(cur).forEach { (pid, _) -> if (visited.add(pid)) queue.add(pid) }
+                getSpouseIds(cur).forEach { sid -> if (visited.add(sid)) queue.add(sid) }
+            }
+        }
+
+        // Priority 3: Any people lacking Ancestry/FamilySearch external links
+        if (chosenIds.size < limit) {
+            db.rawQuery(
+                """
+                SELECT p.id FROM people p
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM external_links el
+                    WHERE el.entity_type = 'person' AND el.entity_id = p.id
+                      AND el.provider IN ('ancestry', 'familysearch')
+                )
+                ORDER BY COALESCE(p.birth_year, 1850) DESC, p.updated_at DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf((limit * 3).toString()),
+            ).use { c ->
+                while (c.moveToNext() && chosenIds.size < limit) consider(c.getString(0))
+            }
+        }
+
+        return chosenIds.mapNotNull(::getPersonDetail)
+    }
+
+    /**
+     * Commits validated PC mailbox findings into the Review inbox inside a single transaction.
+     * Callers should ONLY purge files from the shared Drive folder after this returns cleanly.
+     */
+    fun ingestValidatedMailboxResults(report: ValidationReport): SyncImportSummary {
+        var proposalsQueued = 0
+        var mediaSaved = 0
+        val now = System.currentTimeMillis()
+        db.beginTransactionNonExclusive()
+        try {
+            for (finding in report.accepted) {
+                var stagedImagePath = finding.proposal.capturedImagePath
+                if (finding.mediaBytes != null && finding.mediaBytes.isNotEmpty()) {
+                    val (savedPath, _) = storeCapturedMediaBytes(
+                        bytes = finding.mediaBytes,
+                        preferredFileName = finding.mediaFileName.ifBlank { "pc_media.jpg" },
+                    )
+                    stagedImagePath = savedPath
+                    mediaSaved++
+                }
+                val finalProposal = finding.proposal.copy(capturedImagePath = stagedImagePath)
+                if (insertProposalIfNew(finalProposal)) {
+                    proposalsQueued++
+                }
+            }
+            updateSyncJobStatus(
+                batchId = report.batchId,
+                status = "INGESTED",
+                summary = "Staged $proposalsQueued finding(s) for Review (${report.rejectedReasons.size} filtered)",
+            )
+            setMeta("last_pc_sync_at", now.toString())
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return SyncImportSummary(
+            mediaAdded = mediaSaved,
+            proposalsQueued = proposalsQueued,
+            findingsRejected = report.rejectedReasons.size,
+        )
+    }
+
+    /**
+     * Non-destructively merges a RootsMagic `.dr5sync.zip` bulk delta sync bundle into the local SQLite database.
+     * Never overwrites user-locked fields (`people.locked_fields`) or `USER_UPLOAD` primary photos.
+     * Any locked-field disagreement is queued as a `CONFLICT` proposal in Review instead of overwriting.
+     */
+    fun importSyncBundle(inputStream: InputStream): SyncImportSummary {
+        val parsed = GenealogyMailboxCodec.parseSyncBundle(inputStream)
+        val extIdToLocalId = LinkedHashMap<String, String>()
+        var peopleUpdated = 0
+        var peopleInserted = 0
+        var familiesUpserted = 0
+        var linksUpserted = 0
+        var sourcesUpserted = 0
+        var mediaAdded = 0
+        var mediaDeduped = 0
+        var proposalsQueued = 0
+        val now = System.currentTimeMillis()
+
+        db.beginTransactionNonExclusive()
+        try {
+            for (rec in parsed.people) {
+                // 1. Resolve existing person by external link, GEDCOM ID, or exact name + birth year
+                var localId: String? = null
+                for (link in rec.externalLinks) {
+                    val found = findEntityByExternalId(link.provider, link.externalId, "person")
+                    if (found != null && getPerson(found) != null) {
+                        localId = found
+                        break
+                    }
+                }
+                if (localId == null && getPerson(rec.person.id) != null) {
+                    localId = rec.person.id
+                }
+                if (localId == null) {
+                    val byName = findExistingPersonForLink(
+                        givenName = rec.person.givenName,
+                        surname = rec.person.surname,
+                        birthYear = rec.person.birthYear,
+                        excludeId = "",
+                    )
+                    if (byName != null) localId = byName.id
+                }
+
+                val targetId: String
+                if (localId != null) {
+                    targetId = localId
+                    val existing = getPerson(targetId)!!
+                    val outcome = GenealogyConflictGuard.mergeExternalPerson(existing, rec.person)
+                    if (outcome.changed) {
+                        updatePerson(
+                            person = outcome.merged,
+                            vitalAttribution = ExternalProvider.displayName(rec.externalProvider),
+                            lockEditedFields = false,
+                        )
+                        peopleUpdated++
+                    }
+                    if (outcome.lockedConflicts.isNotEmpty()) {
+                        val diffDesc = outcome.lockedConflicts.entries.joinToString("\n") { (field, pair) ->
+                            "• $field: Your edit '${pair.first}' vs ${ExternalProvider.displayName(rec.externalProvider)} '${pair.second}'"
+                        }
+                        val conflictProp = GenealogyProposal(
+                            id = "sync-conflict:${parsed.batchId}:$targetId:${outcome.lockedConflicts.keys.sorted().joinToString(",")}",
+                            kind = ProposalKind.CONFLICT,
+                            personId = targetId,
+                            personName = "${existing.fullName} (${existing.lifespanLabel})",
+                            confidence = 85,
+                            sourceName = "${ExternalProvider.displayName(rec.externalProvider)} Sync",
+                            headline = "Protected edit differs from ${ExternalProvider.displayName(rec.externalProvider)}",
+                            reasoning = "DraftingRoom5 kept your locked edits:\n$diffDesc",
+                            createdAtMillis = now,
+                        )
+                        if (insertProposalIfNew(conflictProp)) proposalsQueued++
+                    }
+                } else {
+                    val inserted = insertPerson(
+                        person = rec.person.copy(id = if (getPerson(rec.person.id) == null) rec.person.id else ""),
+                        birthAttribution = ExternalProvider.displayName(rec.externalProvider),
+                    )
+                    targetId = inserted.id
+                    peopleInserted++
+                }
+                extIdToLocalId[rec.externalId] = targetId
+
+                // 2. External identity links
+                rec.externalLinks.forEach { link ->
+                    upsertExternalLink(link.copy(entityId = targetId, lastSyncedAtMillis = now))
+                    linksUpserted++
+                }
+
+                // 3. Events (deduplicated by external_key or tag+date+place)
+                val existingKeys = HashSet<String>()
+                db.rawQuery("SELECT external_key, tag, date_raw, place FROM events WHERE person_id = ?", arrayOf(targetId)).use { ec ->
+                    while (ec.moveToNext()) {
+                        ec.getString(0)?.takeIf { it.isNotBlank() }?.let(existingKeys::add)
+                        existingKeys.add("${ec.getString(1)}|${ec.getString(2)}|${ec.getString(3)}".lowercase(Locale.ROOT))
+                    }
+                }
+                rec.events.forEach { ev ->
+                    val fallbackKey = "${ev.tag}|${ev.dateRaw}|${ev.place}".lowercase(Locale.ROOT)
+                    if (ev.externalKey !in existingKeys && fallbackKey !in existingKeys) {
+                        db.insert("events", null, ContentValues().apply {
+                            put("person_id", targetId)
+                            putNull("family_id")
+                            put("tag", ev.tag)
+                            put("label", ev.label)
+                            put("date_raw", ev.dateRaw)
+                            putNullableInt("year", ev.year)
+                            putNullableInt("month", ev.month)
+                            putNullableInt("day", ev.day)
+                            put("place", ev.place)
+                            put("description", ev.description)
+                            put("attribution", ev.attribution)
+                            put("source_id", ev.sourceId)
+                            put("external_key", ev.externalKey)
+                        })
+                        existingKeys.add(ev.externalKey)
+                        existingKeys.add(fallbackKey)
+                    }
+                }
+
+                // 4. Notes (never overwrite or delete existing notes; only append distinct text)
+                val existingNotes = HashSet<String>()
+                db.rawQuery("SELECT text FROM notes WHERE owner_id = ?", arrayOf(targetId)).use { nc ->
+                    while (nc.moveToNext()) existingNotes.add(nc.getString(0).trim().lowercase(Locale.ROOT))
+                }
+                rec.notes.forEach { note ->
+                    val norm = note.text.trim().lowercase(Locale.ROOT)
+                    if (norm.isNotEmpty() && norm !in existingNotes) {
+                        addNote(targetId, note.text, attribution = note.attribution)
+                        existingNotes.add(norm)
+                    }
+                }
+
+                // 5. Citations & sources
+                rec.sources.forEach { (src, detail) ->
+                    val savedSrc = upsertSource(src)
+                    linkSourceToPerson(targetId, savedSrc.id, detail)
+                    sourcesUpserted++
+                }
+
+                // 6. Media (SHA-256 deduplicated, never clobbering USER_UPLOAD primary photo)
+                val targetPerson = getPerson(targetId)
+                rec.mediaRefs.forEach { mref ->
+                    val bytes = mref.sha256.takeIf { it.isNotBlank() }?.let { parsed.mediaBytesBySha256[it] }
+                    val (localPath, sha) = if (bytes != null) {
+                        storeCapturedMediaBytes(bytes, mref.fileName.ifBlank { "rm_media.jpg" })
+                    } else {
+                        "" to mref.sha256
+                    }
+                    val fileName = if (localPath.isNotBlank()) File(localPath).name else mref.fileName
+                    val wantPrimary = mref.isPrimary &&
+                        targetPerson != null &&
+                        targetPerson.primaryPhotoLocalPath.isBlank() &&
+                        LockablePersonField.PRIMARY_PHOTO !in targetPerson.lockedFields &&
+                        !hasUserUploadPrimaryPhoto(targetId)
+                    val insertedMedia = addMedia(
+                        GenealogyMedia(
+                            ownerId = targetId,
+                            filePath = if (fileName.isNotBlank()) "media/$fileName" else "",
+                            fileName = fileName,
+                            title = mref.title.ifBlank { fileName },
+                            note = mref.note,
+                            isPrimary = wantPrimary,
+                            localCachedPath = localPath,
+                            sourceUrl = mref.sourceUrl,
+                            sha256Hash = sha,
+                            sourceType = MediaSourceType.ROOTSMAGIC_SYNC,
+                            createdAtMillis = now,
+                        ),
+                    )
+                    if (insertedMedia) {
+                        mediaAdded++
+                        if (wantPrimary && localPath.isNotBlank() && targetPerson != null) {
+                            updatePerson(
+                                targetPerson.copy(primaryPhotoFileName = fileName, primaryPhotoLocalPath = localPath),
+                                lockEditedFields = false,
+                            )
+                        }
+                    } else {
+                        mediaDeduped++
+                    }
+                }
+            }
+
+            // 7. Families
+            for (fam in parsed.families) {
+                val husbId = fam.husbandExternalId?.let { extIdToLocalId[it] ?: findEntityByExternalId(parsed.provider, it, "person") }
+                val wifeId = fam.wifeExternalId?.let { extIdToLocalId[it] ?: findEntityByExternalId(parsed.provider, it, "person") }
+                val childIds = fam.childExternalIds.mapNotNull { extIdToLocalId[it] ?: findEntityByExternalId(parsed.provider, it, "person") }
+                if (husbId == null && wifeId == null && childIds.isEmpty()) continue
+
+                val existingFamId = findEntityByExternalId(parsed.provider, fam.externalId, "family")
+                    ?: if (husbId != null && wifeId != null) {
+                        db.rawQuery(
+                            "SELECT id FROM families WHERE (husband_id = ? AND wife_id = ?) OR (husband_id = ? AND wife_id = ?) LIMIT 1",
+                            arrayOf(husbId, wifeId, wifeId, husbId),
+                        ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                    } else null
+
+                val mp = parseGedcomDate(fam.marriageDate)
+                val targetFamId = existingFamId ?: newId("F")
+                if (existingFamId == null) {
+                    db.insert("families", null, ContentValues().apply {
+                        put("id", targetFamId)
+                        put("husband_id", husbId)
+                        put("wife_id", wifeId)
+                        put("marriage_date", fam.marriageDate)
+                        putNullableInt("marriage_year", mp.year)
+                        putNullableInt("marriage_month", mp.month)
+                        putNullableInt("marriage_day", mp.day)
+                        put("marriage_place", fam.marriagePlace)
+                        put("divorced", if (fam.divorced) 1 else 0)
+                        put("divorce_date", fam.divorceDate)
+                        put("marriage_attribution", ExternalProvider.displayName(parsed.provider))
+                    })
+                } else if (fam.marriageDate.isNotBlank() || fam.marriagePlace.isNotBlank()) {
+                    db.rawQuery("SELECT marriage_date, marriage_place FROM families WHERE id = ?", arrayOf(targetFamId)).use { fc ->
+                        if (fc.moveToFirst()) {
+                            val curDate = fc.getString(0).orEmpty()
+                            val curPlace = fc.getString(1).orEmpty()
+                            if ((curDate.isBlank() && fam.marriageDate.isNotBlank()) || (curPlace.isBlank() && fam.marriagePlace.isNotBlank())) {
+                                db.update(
+                                    "families",
+                                    ContentValues().apply {
+                                        if (curDate.isBlank() && fam.marriageDate.isNotBlank()) {
+                                            put("marriage_date", fam.marriageDate)
+                                            putNullableInt("marriage_year", mp.year)
+                                            putNullableInt("marriage_month", mp.month)
+                                            putNullableInt("marriage_day", mp.day)
+                                        }
+                                        if (curPlace.isBlank() && fam.marriagePlace.isNotBlank()) {
+                                            put("marriage_place", fam.marriagePlace)
+                                        }
+                                    },
+                                    "id = ?",
+                                    arrayOf(targetFamId),
+                                )
+                            }
+                        }
+                    }
+                }
+                childIds.forEachIndexed { idx, cid ->
+                    db.insertWithOnConflict(
+                        "family_children",
+                        null,
+                        ContentValues().apply {
+                            put("family_id", targetFamId)
+                            put("child_id", cid)
+                            put("position", idx)
+                        },
+                        SQLiteDatabase.CONFLICT_IGNORE,
+                    )
+                }
+                upsertExternalLink(
+                    ExternalLink(
+                        entityType = "family",
+                        entityId = targetFamId,
+                        provider = parsed.provider,
+                        externalId = fam.externalId,
+                        lastSyncedAtMillis = now,
+                    ),
+                )
+                familiesUpserted++
+            }
+
+            recordSyncJob(
+                SyncJobRecord(
+                    batchId = parsed.batchId,
+                    direction = "inbound_bulk_sync",
+                    status = "INGESTED",
+                    summary = "Updated $peopleUpdated, inserted $peopleInserted, $mediaAdded media ($mediaDeduped deduped)",
+                    createdAtMillis = now,
+                    updatedAtMillis = now,
+                ),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        markGenealogyDirty()
+        return SyncImportSummary(
+            peopleUpdated = peopleUpdated,
+            peopleInserted = peopleInserted,
+            familiesUpserted = familiesUpserted,
+            linksUpserted = linksUpserted,
+            sourcesUpserted = sourcesUpserted,
+            mediaAdded = mediaAdded,
+            mediaDeduplicated = mediaDeduped,
+            proposalsQueued = proposalsQueued,
+        )
+    }
+
+    /**
+     * Attaches a WebView clip (record citation, external link, and authenticated image bytes)
+     * to a person — either immediately (respecting locked fields) or staged into the Review inbox.
+     */
+    fun attachWebViewClip(
+        personId: String,
+        payload: WebViewClipPayload,
+        applyFieldsImmediately: Boolean = true,
+    ): String {
+        val person = getPerson(personId) ?: error("Person not found.")
+        val now = System.currentTimeMillis()
+        val provider = payload.provider.ifBlank { ExternalProvider.WEB }.lowercase(Locale.ROOT)
+        val cleanTitle = payload.title.trim().ifBlank { "${ExternalProvider.displayName(provider)} Clip" }
+
+        // Decode authenticated image bytes fetched inside WebView (no external hotlinking)
+        val imageBytes = payload.imageBase64.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching {
+                val cleanB64 = raw.substringAfter("base64,", raw)
+                android.util.Base64.decode(cleanB64, android.util.Base64.DEFAULT)
+            }.getOrNull()
+        }
+        val imageExt = when {
+            payload.imageMimeType.contains("png", ignoreCase = true) -> "png"
+            payload.imageMimeType.contains("webp", ignoreCase = true) -> "webp"
+            else -> "jpg"
+        }
+        val savedImagePair = imageBytes?.takeIf { it.isNotEmpty() }?.let { bytes ->
+            storeCapturedMediaBytes(bytes, "clip_${provider}.$imageExt")
+        }
+
+        if (!applyFieldsImmediately) {
+            val proposed = JSONObject().apply {
+                if (payload.birthDate.isNotBlank()) put("birthDate", payload.birthDate.trim())
+                if (payload.birthPlace.isNotBlank()) put("birthPlace", payload.birthPlace.trim())
+                if (payload.deathDate.isNotBlank()) put("deathDate", payload.deathDate.trim())
+                if (payload.deathPlace.isNotBlank()) put("deathPlace", payload.deathPlace.trim())
+                if (payload.marriageDate.isNotBlank()) put("marriageDate", payload.marriageDate.trim())
+                if (payload.marriagePlace.isNotBlank()) put("marriagePlace", payload.marriagePlace.trim())
+                put("_sourceProvider", provider)
+                put("_sourceTitle", cleanTitle)
+                put("_citationText", payload.citationText.trim())
+                if (payload.externalId.isNotBlank()) {
+                    put(
+                        "_externalLinks",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("provider", provider)
+                                .put("externalId", payload.externalId.trim())
+                                .put("url", payload.url.trim()),
+                        ),
+                    )
+                }
+            }
+            val prop = GenealogyProposal(
+                id = "clip:$personId:${GenealogyHashUtil.sha256Hex("${payload.url}|$cleanTitle".toByteArray()).take(10)}",
+                kind = ProposalKind.EVIDENCE,
+                personId = person.id,
+                personName = "${person.fullName} (${person.lifespanLabel})",
+                confidence = 92,
+                sourceName = "${ExternalProvider.displayName(provider)} Clip",
+                sourceUrl = payload.url.trim(),
+                headline = cleanTitle,
+                reasoning = payload.citationText.trim().ifBlank { "Clipped from ${ExternalProvider.displayName(provider)}." },
+                proposedChangesJson = proposed.toString(),
+                capturedImagePath = savedImagePair?.first.orEmpty(),
+                createdAtMillis = now,
+            )
+            insertProposalIfNew(prop)
+            return "Queued '$cleanTitle' in Review for ${person.fullName}."
+        }
+
+        val savedSource = upsertSource(
+            GenealogySourceRecord(
+                id = "",
+                title = cleanTitle,
+                publication = ExternalProvider.displayName(provider),
+                url = payload.url.trim(),
+                excerpt = payload.citationText.trim(),
+                capturedAtMillis = now,
+                provider = provider,
+                rawJson = payload.rawJson.ifBlank { "{}" },
+            ),
+        )
+        linkSourceToPerson(personId, savedSource.id, cleanTitle)
+
+        if (payload.externalId.isNotBlank()) {
+            upsertExternalLink(
+                ExternalLink(
+                    entityType = "person",
+                    entityId = personId,
+                    provider = provider,
+                    externalId = payload.externalId.trim(),
+                    externalUrl = payload.url.trim(),
+                    rawPayloadJson = payload.rawJson.ifBlank { "{}" },
+                    lastSyncedAtMillis = now,
+                ),
+            )
+        }
+
+        // Fill only blank, non-locked vital fields from clip
+        val bp = parseGedcomDate(payload.birthDate)
+        val dp = parseGedcomDate(payload.deathDate)
+        val incoming = person.copy(
+            birthDate = payload.birthDate.trim().ifBlank { person.birthDate },
+            birthYear = bp.year ?: person.birthYear,
+            birthMonth = bp.month ?: person.birthMonth,
+            birthDay = bp.day ?: person.birthDay,
+            birthPlace = payload.birthPlace.trim().ifBlank { person.birthPlace },
+            deathDate = payload.deathDate.trim().ifBlank { person.deathDate },
+            deathYear = dp.year ?: person.deathYear,
+            deathMonth = dp.month ?: person.deathMonth,
+            deathDay = dp.day ?: person.deathDay,
+            deathPlace = payload.deathPlace.trim().ifBlank { person.deathPlace },
+        )
+        val mergeOutcome = GenealogyConflictGuard.mergeExternalPerson(person, incoming)
+        var latestPerson = person
+        if (mergeOutcome.changed) {
+            updatePerson(
+                person = mergeOutcome.merged,
+                vitalAttribution = cleanTitle,
+                vitalSourceId = savedSource.id,
+                lockEditedFields = false,
+            )
+            latestPerson = mergeOutcome.merged
+        }
+
+        if (savedImagePair != null) {
+            val (localPath, sha) = savedImagePair
+            val fileName = File(localPath).name
+            val canSetPrimary = latestPerson.primaryPhotoLocalPath.isBlank() &&
+                LockablePersonField.PRIMARY_PHOTO !in latestPerson.lockedFields &&
+                !hasUserUploadPrimaryPhoto(personId)
+            addMedia(
+                GenealogyMedia(
+                    ownerId = personId,
+                    filePath = "media/$fileName",
+                    fileName = fileName,
+                    title = cleanTitle,
+                    note = payload.citationText.trim(),
+                    isPrimary = canSetPrimary,
+                    localCachedPath = localPath,
+                    sourceUrl = payload.imageSourceUrl.ifBlank { payload.url },
+                    sha256Hash = sha,
+                    sourceType = MediaSourceType.WEBVIEW_CLIP,
+                    createdAtMillis = now,
+                ),
+            )
+            if (canSetPrimary) {
+                updatePerson(
+                    latestPerson.copy(primaryPhotoFileName = fileName, primaryPhotoLocalPath = localPath),
+                    lockEditedFields = false,
+                )
+            }
+        }
+        return "Attached '$cleanTitle' to ${person.fullName}."
+    }
+
+    private fun buildSidecarMetadataJson(): String {
+        val lockedByPerson = LinkedHashMap<String, Set<String>>()
+        db.rawQuery("SELECT id, locked_fields FROM people WHERE locked_fields != ''", null).use { c ->
+            while (c.moveToNext()) {
+                val fields = decodeLockedFields(c.getString(1))
+                if (fields.isNotEmpty()) lockedByPerson[c.getString(0)] = fields
+            }
+        }
+        val allLinks = mutableListOf<ExternalLink>()
+        db.rawQuery(
+            "SELECT id, entity_type, entity_id, provider, external_id, external_url, raw_payload_json, last_synced_at FROM external_links",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                allLinks.add(
+                    ExternalLink(
+                        id = c.getLong(0),
+                        entityType = c.getString(1),
+                        entityId = c.getString(2),
+                        provider = c.getString(3),
+                        externalId = c.getString(4),
+                        externalUrl = c.getString(5),
+                        rawPayloadJson = c.getString(6),
+                        lastSyncedAtMillis = c.getLong(7),
+                    ),
+                )
+            }
+        }
+        val mediaProv = mutableListOf<GenealogyMedia>()
+        db.rawQuery(
+            "SELECT * FROM media WHERE sha256_hash != '' OR source_type != 'gedcom_import'",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) mediaProv.add(c.toMedia())
+        }
+        return GenealogyMailboxCodec.encodeSidecarMetadata(lockedByPerson, allLinks, mediaProv)
+    }
+
     // --- Cursor mapping helpers ---
 
-    private fun Cursor.toPerson() = GenealogyPerson(
-        id = getString(0),
-        fullName = getString(1),
-        givenName = getString(2),
-        surname = getString(3),
-        suffix = getString(4),
-        aka = getString(5),
-        sex = getString(6),
-        birthDate = getString(7),
-        birthYear = if (isNull(8)) null else getInt(8),
-        birthMonth = if (isNull(9)) null else getInt(9),
-        birthDay = if (isNull(10)) null else getInt(10),
-        birthPlace = getString(11),
-        deathDate = getString(12),
-        deathYear = if (isNull(13)) null else getInt(13),
-        deathMonth = if (isNull(14)) null else getInt(14),
-        deathDay = if (isNull(15)) null else getInt(15),
-        deathPlace = getString(16),
-        burialDate = getString(17),
-        burialPlace = getString(18),
-        primaryPhotoFileName = getString(19),
-        primaryPhotoLocalPath = getString(20),
-        updatedAtMillis = getLong(21),
-    )
+    private fun Cursor.toPerson(): GenealogyPerson {
+        val lockedIdx = getColumnIndex("locked_fields")
+        return GenealogyPerson(
+            id = getString(0),
+            fullName = getString(1),
+            givenName = getString(2),
+            surname = getString(3),
+            suffix = getString(4),
+            aka = getString(5),
+            sex = getString(6),
+            birthDate = getString(7),
+            birthYear = if (isNull(8)) null else getInt(8),
+            birthMonth = if (isNull(9)) null else getInt(9),
+            birthDay = if (isNull(10)) null else getInt(10),
+            birthPlace = getString(11),
+            deathDate = getString(12),
+            deathYear = if (isNull(13)) null else getInt(13),
+            deathMonth = if (isNull(14)) null else getInt(14),
+            deathDay = if (isNull(15)) null else getInt(15),
+            deathPlace = getString(16),
+            burialDate = getString(17),
+            burialPlace = getString(18),
+            primaryPhotoFileName = getString(19),
+            primaryPhotoLocalPath = getString(20),
+            updatedAtMillis = getLong(21),
+            lockedFields = if (lockedIdx >= 0 && !isNull(lockedIdx)) decodeLockedFields(getString(lockedIdx)) else emptySet(),
+        )
+    }
 
     private fun Cursor.toFamily(childIds: List<String>) = GenealogyFamily(
         id = getString(0),
@@ -4144,21 +5234,25 @@ internal class GenealogyDatabase private constructor(context: Context) {
         childIds = childIds,
     )
 
-    private fun Cursor.toEvent() = GenealogyEvent(
-        id = getLong(0),
-        personId = if (isNull(1)) null else getString(1),
-        familyId = if (isNull(2)) null else getString(2),
-        tag = getString(3),
-        label = getString(4),
-        dateRaw = getString(5),
-        year = if (isNull(6)) null else getInt(6),
-        month = if (isNull(7)) null else getInt(7),
-        day = if (isNull(8)) null else getInt(8),
-        place = getString(9),
-        description = getString(10),
-        attribution = if (columnCount > 11 && !isNull(11)) getString(11) else "",
-        sourceId = if (columnCount > 12 && !isNull(12)) getString(12) else "",
-    )
+    private fun Cursor.toEvent(): GenealogyEvent {
+        val extKeyIdx = getColumnIndex("external_key")
+        return GenealogyEvent(
+            id = getLong(0),
+            personId = if (isNull(1)) null else getString(1),
+            familyId = if (isNull(2)) null else getString(2),
+            tag = getString(3),
+            label = getString(4),
+            dateRaw = getString(5),
+            year = if (isNull(6)) null else getInt(6),
+            month = if (isNull(7)) null else getInt(7),
+            day = if (isNull(8)) null else getInt(8),
+            place = getString(9),
+            description = getString(10),
+            attribution = if (columnCount > 11 && !isNull(11)) getString(11) else "",
+            sourceId = if (columnCount > 12 && !isNull(12)) getString(12) else "",
+            externalKey = if (extKeyIdx >= 0 && !isNull(extKeyIdx)) getString(extKeyIdx) else "",
+        )
+    }
 
     private fun Cursor.toNote() = GenealogyNote(
         id = getLong(0),
@@ -4168,17 +5262,25 @@ internal class GenealogyDatabase private constructor(context: Context) {
         sourceId = if (columnCount > 4 && !isNull(4)) getString(4) else "",
     )
 
-    private fun Cursor.toMedia() = GenealogyMedia(
-        id = getLong(0),
-        ownerId = getString(1),
-        filePath = getString(2),
-        fileName = getString(3),
-        title = getString(4),
-        note = getString(5),
-        isPrimary = getInt(6) != 0,
-        localCachedPath = getString(7),
-        sourceUrl = getString(8),
-    )
+    private fun Cursor.toMedia(): GenealogyMedia {
+        val shaIdx = getColumnIndex("sha256_hash")
+        val srcTypeIdx = getColumnIndex("source_type")
+        val createdIdx = getColumnIndex("created_at")
+        return GenealogyMedia(
+            id = getLong(0),
+            ownerId = getString(1),
+            filePath = getString(2),
+            fileName = getString(3),
+            title = getString(4),
+            note = getString(5),
+            isPrimary = getInt(6) != 0,
+            localCachedPath = getString(7),
+            sourceUrl = getString(8),
+            sha256Hash = if (shaIdx >= 0 && !isNull(shaIdx)) getString(shaIdx) else "",
+            sourceType = if (srcTypeIdx >= 0 && !isNull(srcTypeIdx)) getString(srcTypeIdx) else MediaSourceType.GEDCOM_IMPORT,
+            createdAtMillis = if (createdIdx >= 0 && !isNull(createdIdx)) getLong(createdIdx) else 0L,
+        )
+    }
 
     private fun Cursor.toProposal() = GenealogyProposal(
         id = getString(0),

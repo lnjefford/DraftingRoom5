@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
@@ -171,6 +172,8 @@ internal fun GenealogyWorkspaceScreen(
     onOpenPerson: (String) -> Unit,
     initialTab: GenealogyTab = GenealogyTab.TREE,
     initialTreeRootId: String? = null,
+    pendingSharedText: String? = null,
+    onConsumeSharedText: () -> Unit = {},
     backupStatus: AutomaticBackupStatus = AutomaticBackupStatus(),
     backupActionMessage: String? = null,
     onAutomaticBackupChange: (Boolean) -> Unit = {},
@@ -183,6 +186,7 @@ internal fun GenealogyWorkspaceScreen(
     val context = LocalContext.current
     val db = remember { GenealogyDatabase.get(context) }
     val keyStore = remember { GenealogyAiKeyStore(context) }
+    val driveCredStore = remember { GenealogyDriveCredentialStore(context) }
     val scope = rememberCoroutineScope()
 
     var selectedTab by rememberSaveable { mutableStateOf(initialTab) }
@@ -190,13 +194,24 @@ internal fun GenealogyWorkspaceScreen(
     val searchQuery = GenealogyWorkspaceSession.searchQuery
     var treeRootId by rememberSaveable(initialTreeRootId) { mutableStateOf(initialTreeRootId) }
     var reviewFilter by rememberSaveable { mutableStateOf<ProposalKind?>(null) }
+    var activeSharedText by remember { mutableStateOf<String?>(null) }
+    var clipperModalRequest by remember { mutableStateOf<Pair<String, String?>?>(null) }
     LaunchedEffect(initialTab) { selectedTab = initialTab }
     LaunchedEffect(initialTreeRootId) { if (initialTreeRootId != null) treeRootId = initialTreeRootId }
+    LaunchedEffect(pendingSharedText) {
+        if (!pendingSharedText.isNullOrBlank()) {
+            activeSharedText = pendingSharedText
+            onConsumeSharedText()
+        }
+    }
 
     var reloadKey by remember { mutableIntStateOf(0) }
     var stats by remember { mutableStateOf(GenealogyStats()) }
     var statsLoaded by remember { mutableStateOf(false) }
     var hasGeminiKey by remember { mutableStateOf(keyStore.hasKey()) }
+    var hasDriveConfig by remember { mutableStateOf(driveCredStore.hasConfig()) }
+    var mailboxBusy by remember { mutableStateOf(false) }
+    var mailboxAutoPolled by remember { mutableStateOf(false) }
     var searchResults by remember { mutableStateOf<List<GenealogyPerson>>(emptyList()) }
     var pedigree by remember { mutableStateOf<PedigreeNode?>(null) }
     var treeFocusDetail by remember { mutableStateOf<GenealogyPersonDetail?>(null) }
@@ -383,6 +398,96 @@ internal fun GenealogyWorkspaceScreen(
         }
     }
 
+    val syncBundlePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        mailboxBusy = true
+        bannerMessage = "Merging RootsMagic bundle (.dr5sync.zip)…"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        db.importSyncBundle(stream)
+                    } ?: error("Could not read sync bundle.")
+                }
+            }
+            mailboxBusy = false
+            bannerMessage = res.fold(
+                onSuccess = { s ->
+                    "Merged RootsMagic bundle: ${s.peopleUpdated} updated, ${s.peopleInserted} added, ${s.mediaAdded} photos (${s.mediaDeduplicated} deduped), ${s.proposalsQueued} for Review."
+                },
+                onFailure = { "RootsMagic merge failed: ${it.message ?: "Invalid .dr5sync.zip"}" },
+            )
+            reloadKey++
+        }
+    }
+
+    val driveConfigPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty()
+                    driveCredStore.importFromJson(raw) ?: error("Invalid dr5-drive-config.json (missing OAuth credentials).")
+                }
+            }
+            hasDriveConfig = driveCredStore.hasConfig()
+            bannerMessage = res.fold(
+                onSuccess = { cfg -> "Connected Direct Google Drive (${cfg.folderName.ifBlank { "auto-match Archive folder" }})." },
+                onFailure = { "Drive config failed: ${it.message ?: "Try again."}" },
+            )
+            reloadKey++
+        }
+    }
+
+    val runMailboxSync: (Boolean) -> Unit = { autoQueue ->
+        if (!mailboxBusy) {
+            mailboxBusy = true
+            scope.launch {
+                val report = GenealogyMailboxEngine.runFullSyncCycle(
+                    context = context,
+                    db = db,
+                    autoQueueIfIdle = autoQueue,
+                )
+                mailboxBusy = false
+                bannerMessage = report.error ?: report.summary
+                reloadKey++
+            }
+        }
+    }
+
+    activeSharedText?.let { shared ->
+        SharedUrlQuickCaptureDialog(
+            sharedText = shared,
+            db = db,
+            onDismiss = { activeSharedText = null },
+            onOpenInResearch = { url, personId ->
+                activeSharedText = null
+                clipperModalRequest = url to personId
+            },
+            onActionComplete = { msg ->
+                activeSharedText = null
+                bannerMessage = msg
+                reloadKey++
+            },
+        )
+    }
+
+    clipperModalRequest?.let { (url, personId) ->
+        ResearchClipperModalDialog(
+            initialUrl = url,
+            boundPersonId = personId,
+            onDismiss = { clipperModalRequest = null },
+            onClipSaved = { msg ->
+                bannerMessage = msg
+                reloadKey++
+            },
+            onOpenPerson = { pid ->
+                clipperModalRequest = null
+                onOpenPerson(pid)
+            },
+        )
+    }
+
     LaunchedEffect(Unit) {
         GenealogyResearchCoordinator.syncWithWorkManager(context)
         withContext(Dispatchers.IO) {
@@ -404,6 +509,22 @@ internal fun GenealogyWorkspaceScreen(
                     GenealogyResearchWorker.schedulePeriodic(context, enabled = true, replaceExisting = !migrated)
                     if (!migrated) db.setMeta("periodic_policy_v2", "1")
                 }
+                GenealogyMailboxSyncWorker.schedulePeriodic(context, s.personCount > 0 && s.driveConnected && s.autoQueuePcResearch)
+            }
+        }
+    }
+
+    LaunchedEffect(stats.personCount, stats.driveConnected, stats.autoQueuePcResearch) {
+        if (!mailboxAutoPolled && stats.personCount > 0 && stats.driveConnected) {
+            mailboxAutoPolled = true
+            val rep = GenealogyMailboxEngine.runFullSyncCycle(
+                context = context,
+                db = db,
+                autoQueueIfIdle = stats.autoQueuePcResearch,
+            )
+            if (rep.resultsIngested > 0 || rep.candidatesQueuedForPc > 0) {
+                if (rep.resultsIngested > 0) bannerMessage = rep.summary
+                reloadKey++
             }
         }
     }
@@ -637,6 +758,26 @@ internal fun GenealogyWorkspaceScreen(
                     onImportGedcom = { importPicker.launch(arrayOf("*/*")) },
                     onExportGdz = { exportGdzPicker.launch("genealogy-backup-gedcom7.gdz") },
                     onExportGed = { exportGedPicker.launch("genealogy-backup-gedcom7.ged") },
+                    mailboxBusy = mailboxBusy,
+                    hasDriveConfig = hasDriveConfig,
+                    onToggleAutoQueuePc = { enabled ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                db.setMeta("auto_queue_pc_research", enabled.toString())
+                                GenealogyMailboxSyncWorker.schedulePeriodic(context, enabled && stats.driveConnected)
+                            }
+                            reloadKey++
+                        }
+                    },
+                    onSyncPcMailboxNow = { runMailboxSync(true) },
+                    onMergeRootsMagicBundle = { syncBundlePicker.launch(arrayOf("application/zip", "*/*")) },
+                    onImportDriveConfig = { driveConfigPicker.launch(arrayOf("application/json", "*/*")) },
+                    onClearDriveConfig = {
+                        driveCredStore.clear()
+                        hasDriveConfig = false
+                        bannerMessage = "Direct Google Drive OAuth cleared."
+                        reloadKey++
+                    },
                 )
             } else {
                 Column(Modifier.fillMaxSize().padding(padding)) {
@@ -874,6 +1015,8 @@ internal fun GenealogyWorkspaceScreen(
                                 stats = stats,
                                 hasGeminiKey = hasGeminiKey,
                                 agentBusy = agentBusy || GenealogyResearchCoordinator.activeBatchRunning,
+                                mailboxBusy = mailboxBusy,
+                                onSyncPcMailbox = { runMailboxSync(true) },
                                 investigatingProposalId = GenealogyResearchCoordinator.activeProposalId,
                                 liveStatusMessage = GenealogyResearchCoordinator.liveStatusMessage,
                                 onDismissStatus = { GenealogyResearchCoordinator.dismissStatus() },
@@ -1583,6 +1726,8 @@ private fun GenealogyReviewTab(
     stats: GenealogyStats,
     hasGeminiKey: Boolean,
     agentBusy: Boolean,
+    mailboxBusy: Boolean,
+    onSyncPcMailbox: () -> Unit,
     investigatingProposalId: String?,
     liveStatusMessage: String?,
     onDismissStatus: () -> Unit,
@@ -1723,6 +1868,68 @@ private fun GenealogyReviewTab(
                     IconButton(onClick = onDismissStatus, modifier = Modifier.size(22.dp)) {
                         Icon(Icons.Default.Clear, contentDescription = "Dismiss status", tint = GenMuted, modifier = Modifier.size(15.dp))
                     }
+                }
+            }
+        }
+
+        // Compact PC RootsMagic Queue Strip (Ancestry TreeShare + FamilySearch results land here in Review)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(GenSurface)
+                .border(1.dp, GenBorder.copy(alpha = 0.75f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.CloudQueue,
+                contentDescription = null,
+                tint = if (stats.driveConnected) GenMint else GenMuted,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "PC RootsMagic · Ancestry & FamilySearch",
+                    color = GenIvory,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = when {
+                        !stats.driveConnected -> "Link Archive folder in Settings to auto-queue PC lookups."
+                        !stats.lastPcSyncSummary.isNullOrBlank() -> stats.lastPcSyncSummary
+                        stats.queuedPcPersonCount > 0 -> "${stats.queuedPcPersonCount} queued in ResearchQueue/ · results appear here."
+                        else -> "Auto-queues candidates in ResearchQueue/ for RootsMagic."
+                    },
+                    color = GenMuted,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (stats.driveConnected) {
+                OutlinedButton(
+                    enabled = !mailboxBusy,
+                    onClick = onSyncPcMailbox,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    if (mailboxBusy) {
+                        CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = GenMint)
+                    } else {
+                        Text("Sync PC", color = GenMint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            } else {
+                TextButton(
+                    onClick = onOpenSettings,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text("Setup", color = GenGold, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -2959,6 +3166,13 @@ private fun GenealogySettingsContent(
     onImportGedcom: () -> Unit,
     onExportGdz: () -> Unit,
     onExportGed: () -> Unit,
+    mailboxBusy: Boolean,
+    hasDriveConfig: Boolean,
+    onToggleAutoQueuePc: (Boolean) -> Unit,
+    onSyncPcMailboxNow: () -> Unit,
+    onMergeRootsMagicBundle: () -> Unit,
+    onImportDriveConfig: () -> Unit,
+    onClearDriveConfig: () -> Unit,
 ) {
     var apiKeyDraft by remember { mutableStateOf("") }
     var showReloadConfirm by remember { mutableStateOf(false) }
@@ -3183,6 +3397,88 @@ private fun GenealogySettingsContent(
                         style = MaterialTheme.typography.labelSmall,
                         textAlign = TextAlign.Center,
                     )
+                }
+            }
+        }
+
+        // PC RootsMagic Sync Card (Ancestry TreeShare + FamilySearch via <ArchiveFolder>/ResearchQueue/)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(GenSurface)
+                .border(1.dp, GenBorder.copy(alpha = 0.85f), RoundedCornerShape(14.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "PC ROOTSMAGIC · ANCESTRY & FAMILYSEARCH",
+                color = GenGold,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.1.sp,
+            )
+            Text(
+                text = "Uses your linked Archive folder's ResearchQueue/ subfolder to send Ancestry & FamilySearch lookup candidates to your PC RootsMagic tool, validate returned findings, stage them in Review, and purge completed files.",
+                color = GenMuted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Auto-queue candidates for PC", color = GenIvory, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = buildString {
+                            append(if (stats.externalLinkCount > 0) "%,d external IDs linked".format(locale, stats.externalLinkCount) else "No external IDs linked yet")
+                            if (stats.queuedPcPersonCount > 0) append(" · ${stats.queuedPcPersonCount} queued")
+                        },
+                        color = GenMuted,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                Switch(checked = stats.autoQueuePcResearch, onCheckedChange = onToggleAutoQueuePc)
+            }
+            stats.lastPcSyncSummary?.let { summary ->
+                Text(summary, color = GenMint, style = MaterialTheme.typography.labelSmall)
+            }
+            Button(
+                enabled = !mailboxBusy && (hasFolder || hasDriveConfig),
+                onClick = onSyncPcMailboxNow,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = GenGold, contentColor = GenBackground),
+            ) {
+                if (mailboxBusy) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = GenBackground)
+                } else {
+                    Icon(Icons.Default.CloudQueue, contentDescription = null, modifier = Modifier.size(17.dp))
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(if (mailboxBusy) "Syncing PC queue…" else "Sync PC Queue Now", fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                enabled = !mailboxBusy,
+                onClick = onMergeRootsMagicBundle,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Default.Download, contentDescription = null, tint = GenGold, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Merge RootsMagic bundle (.dr5sync.zip)", color = GenIvory)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(enabled = !mailboxBusy, onClick = onImportDriveConfig) {
+                    Text(
+                        if (hasDriveConfig) "Replace Direct Drive JSON" else "Connect Direct Drive (JSON)",
+                        color = GenGold,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                if (hasDriveConfig) {
+                    TextButton(enabled = !mailboxBusy, onClick = onClearDriveConfig) {
+                        Text("Disconnect", color = GenCoral, style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
         }

@@ -5,7 +5,11 @@
 build/
 **/build/
 local.properties
-tools/
+tools/*
+!tools/rootsmagic-sync/
+dr5-drive-config.json
+*.dr5sync.zip
+*.dr5res.zip
 *.iml
 *.hprof
 .idea/

@@ -98,6 +98,56 @@ internal fun extractFileName(rawPath: String): String {
     return if (slash >= 0 && slash < trimmed.lastIndex) trimmed.substring(slash + 1) else trimmed
 }
 
+internal object ExternalProvider {
+    const val ANCESTRY = "ancestry"
+    const val FAMILYSEARCH = "familysearch"
+    const val ROOTSMAGIC = "rootsmagic"
+    const val WIKITREE = "wikitree"
+    const val FINDAGRAVE = "findagrave"
+    const val NEWSPAPERS = "newspapers"
+    const val WEB = "web"
+
+    fun displayName(provider: String): String = when (provider.lowercase(Locale.ROOT)) {
+        ANCESTRY -> "Ancestry"
+        FAMILYSEARCH -> "FamilySearch"
+        ROOTSMAGIC -> "RootsMagic"
+        WIKITREE -> "WikiTree"
+        FINDAGRAVE -> "Find A Grave"
+        NEWSPAPERS -> "Newspapers.com"
+        else -> provider.replaceFirstChar { it.uppercase() }.ifBlank { "External" }
+    }
+}
+
+internal object MediaSourceType {
+    const val GEDCOM_IMPORT = "gedcom_import"
+    const val ROOTSMAGIC_SYNC = "rootsmagic_sync"
+    const val PC_RESEARCH = "pc_research"
+    const val WEBVIEW_CLIP = "webview_clip"
+    const val AI_ARCHIVE = "ai_archive"
+    const val USER_UPLOAD = "user_upload"
+}
+
+internal object LockablePersonField {
+    const val GIVEN_NAME = "givenName"
+    const val SURNAME = "surname"
+    const val SUFFIX = "suffix"
+    const val AKA = "aka"
+    const val SEX = "sex"
+    const val BIRTH_DATE = "birthDate"
+    const val BIRTH_PLACE = "birthPlace"
+    const val DEATH_DATE = "deathDate"
+    const val DEATH_PLACE = "deathPlace"
+    const val BURIAL_DATE = "burialDate"
+    const val BURIAL_PLACE = "burialPlace"
+    const val PRIMARY_PHOTO = "primaryPhoto"
+}
+
+internal fun encodeLockedFields(fields: Set<String>): String =
+    fields.map { it.trim() }.filter { it.isNotEmpty() }.sorted().joinToString(",")
+
+internal fun decodeLockedFields(raw: String?): Set<String> =
+    raw?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
+
 internal data class GenealogyPerson(
     val id: String,
     val fullName: String,
@@ -121,6 +171,7 @@ internal data class GenealogyPerson(
     val primaryPhotoFileName: String = "",
     val primaryPhotoLocalPath: String = "",
     val updatedAtMillis: Long = 0L,
+    val lockedFields: Set<String> = emptySet(),
 ) {
     val lifespanLabel: String
         get() = when {
@@ -178,6 +229,7 @@ internal data class GenealogyEvent(
     val description: String = "",
     val attribution: String = "",
     val sourceId: String = "",
+    val externalKey: String = "",
 )
 
 internal data class GenealogyNote(
@@ -229,6 +281,9 @@ internal data class GenealogyMedia(
     val isPrimary: Boolean = false,
     val localCachedPath: String = "",
     val sourceUrl: String = "",
+    val sha256Hash: String = "",
+    val sourceType: String = MediaSourceType.GEDCOM_IMPORT,
+    val createdAtMillis: Long = 0L,
 )
 
 internal data class GenealogySourceRecord(
@@ -241,6 +296,57 @@ internal data class GenealogySourceRecord(
     val mimeType: String = "",
     val excerpt: String = "",
     val capturedAtMillis: Long = 0L,
+    val provider: String = "",
+    val rawJson: String = "{}",
+)
+
+internal data class ExternalLink(
+    val id: Long = 0L,
+    val entityType: String, // "person", "family", "event", "source"
+    val entityId: String,
+    val provider: String, // ExternalProvider.*
+    val externalId: String,
+    val externalUrl: String = "",
+    val rawPayloadJson: String = "{}",
+    val lastSyncedAtMillis: Long = 0L,
+)
+
+internal data class SyncJobRecord(
+    val batchId: String,
+    val direction: String, // "outbound_request", "inbound_result", "bulk_sync"
+    val status: String, // "QUEUED", "COMPLETED", "FAILED"
+    val personIds: List<String> = emptyList(),
+    val summary: String = "",
+    val createdAtMillis: Long = 0L,
+    val updatedAtMillis: Long = 0L,
+)
+
+internal data class ParsedExternalUrl(
+    val rawUrl: String,
+    val provider: String,
+    val externalId: String,
+    val recordType: String, // "person", "record", "memorial", "page"
+    val treeId: String? = null,
+    val suggestedLabel: String,
+)
+
+internal data class WebViewClipPayload(
+    val url: String,
+    val provider: String,
+    val externalId: String = "",
+    val title: String = "",
+    val personName: String = "",
+    val birthDate: String = "",
+    val birthPlace: String = "",
+    val deathDate: String = "",
+    val deathPlace: String = "",
+    val marriageDate: String = "",
+    val marriagePlace: String = "",
+    val citationText: String = "",
+    val rawJson: String = "{}",
+    val imageBase64: String = "",
+    val imageMimeType: String = "",
+    val imageSourceUrl: String = "",
 )
 
 internal data class GenealogySpouseGroup(
@@ -258,6 +364,7 @@ internal data class GenealogyPersonDetail(
     val spouseGroups: List<GenealogySpouseGroup>,
     val siblings: List<GenealogyPerson>,
     val sources: List<GenealogySourceRecord> = emptyList(),
+    val externalLinks: List<ExternalLink> = emptyList(),
 )
 
 internal data class PedigreeNode(
@@ -318,6 +425,7 @@ internal data class GenealogyStats(
     val noteCount: Int = 0,
     val mediaCount: Int = 0,
     val sourceCount: Int = 0,
+    val externalLinkCount: Int = 0,
     val pendingProposalCount: Int = 0,
     val pendingEvidenceCount: Int = 0,
     val pendingDuplicateCount: Int = 0,
@@ -325,6 +433,8 @@ internal data class GenealogyStats(
     val uncheckedConflictCount: Int = 0,
     val uncheckedDuplicateCount: Int = 0,
     val researchedCount: Int = 0,
+    val queuedPcBatchCount: Int = 0,
+    val queuedPcPersonCount: Int = 0,
     val homePersonId: String? = null,
     val photosFolderUri: String? = null,
     val backupFolderUri: String? = null,
@@ -337,6 +447,10 @@ internal data class GenealogyStats(
     val lastExternalBackupError: String? = null,
     val agentEnabled: Boolean = true,
     val lastAgentRunAtMillis: Long? = null,
+    val autoQueuePcResearch: Boolean = true,
+    val driveConnected: Boolean = false,
+    val lastPcSyncAtMillis: Long? = null,
+    val lastPcSyncSummary: String? = null,
 )
 
 internal data class ConflictResolutionOption(

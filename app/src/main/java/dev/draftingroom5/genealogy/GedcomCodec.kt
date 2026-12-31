@@ -21,6 +21,8 @@ internal interface GedcomRecordSink {
     fun onFamily(family: GenealogyFamily, events: List<GenealogyEvent>, notes: List<GenealogyNote>)
     fun onSource(source: GenealogySourceRecord)
     fun onPersonSourceLinks(personId: String, links: List<Pair<String, String>>) = Unit
+    fun onExternalLink(link: ExternalLink) = Unit
+    fun onSidecarMetadata(json: String) = Unit
 }
 
 internal data class GedcomImportSummary(
@@ -39,6 +41,8 @@ internal data class GedcomImportSummary(
  * Processes records one at a time so 127k+ person trees import with constant memory overhead.
  */
 internal object GedcomCodec {
+
+    const val SIDECAR_ENTRY_NAME = "dr5-sync-metadata.json"
 
     fun importAuto(
         inputStream: InputStream,
@@ -70,6 +74,7 @@ internal object GedcomCodec {
         var extractedMediaCount = 0
         var extractedSourceCount = 0
         var tempGedFile: File? = null
+        var sidecarJson: String? = null
         try {
             val zis = ZipInputStream(inputStream)
             var entry = zis.nextEntry
@@ -83,6 +88,8 @@ internal object GedcomCodec {
                         val tmp = File.createTempFile("import-", ".ged")
                         tmp.outputStream().use { out -> zis.copyTo(out) }
                         tempGedFile = tmp
+                    } else if (safeName.equals(SIDECAR_ENTRY_NAME, ignoreCase = true)) {
+                        sidecarJson = zis.readBytes().toString(Charsets.UTF_8)
                     } else if (isSourceEntry && extractedSourcesDir != null && safeName.isNotBlank()) {
                         extractedSourcesDir.mkdirs()
                         val target = File(extractedSourcesDir, safeName)
@@ -106,6 +113,7 @@ internal object GedcomCodec {
             val summary = gedFile.inputStream().use { stream ->
                 importGedcomStream(stream, sink, onProgress)
             }
+            sidecarJson?.takeIf { it.isNotBlank() }?.let(sink::onSidecarMetadata)
             return summary.copy(
                 extractedMediaFiles = extractedMediaCount,
                 extractedSourceFiles = extractedSourceCount,
@@ -166,12 +174,13 @@ internal object GedcomCodec {
                     }
                 }
                 "INDI" -> {
-                    val (person, evts, nts, meds, sourceLinks) = buildPerson(recordId, lines)
-                    sink.onPerson(person, evts, nts, meds)
-                    if (sourceLinks.isNotEmpty()) sink.onPersonSourceLinks(person.id, sourceLinks)
+                    val bundle = buildPerson(recordId, lines)
+                    sink.onPerson(bundle.person, bundle.events, bundle.notes, bundle.media)
+                    if (bundle.sourceLinks.isNotEmpty()) sink.onPersonSourceLinks(bundle.person.id, bundle.sourceLinks)
+                    bundle.externalLinks.forEach(sink::onExternalLink)
                     people++
-                    notes += nts.size
-                    media += meds.size
+                    notes += bundle.notes.size
+                    media += bundle.media.size
                     if (people % 1000 == 0) onProgress(people, families)
                 }
                 "FAM" -> {
@@ -294,6 +303,7 @@ internal object GedcomCodec {
         val notes: List<GenealogyNote>,
         val media: List<GenealogyMedia>,
         val sourceLinks: List<Pair<String, String>>,
+        val externalLinks: List<ExternalLink> = emptyList(),
     )
 
     private fun buildPerson(id: String, lines: List<GedLine>): PersonBundle {
@@ -312,6 +322,7 @@ internal object GedcomCodec {
         val notes = mutableListOf<GenealogyNote>()
         val media = mutableListOf<GenealogyMedia>()
         val sourceLinks = mutableListOf<Pair<String, String>>()
+        val externalLinks = mutableListOf<ExternalLink>()
 
         var i = 0
         while (i < lines.size) {
@@ -463,6 +474,70 @@ internal object GedcomCodec {
                     }
                     i = j
                 }
+                "_FSFTID" -> {
+                    val pid = line.value.trim().uppercase(Locale.ROOT)
+                    if (pid.isNotBlank()) {
+                        externalLinks.add(
+                            ExternalLink(
+                                entityType = "person",
+                                entityId = id,
+                                provider = ExternalProvider.FAMILYSEARCH,
+                                externalId = pid,
+                                externalUrl = "https://www.familysearch.org/tree/person/details/$pid",
+                                lastSyncedAtMillis = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    i++
+                }
+                "EXID" -> {
+                    val extVal = line.value.trim()
+                    var exidType = ""
+                    var j = i + 1
+                    while (j < lines.size && lines[j].level > 1) {
+                        if (lines[j].level == 2 && lines[j].tag == "TYPE") exidType = lines[j].value.trim()
+                        j++
+                    }
+                    if (extVal.isNotBlank()) {
+                        val prov = when {
+                            exidType.contains("familysearch", true) -> ExternalProvider.FAMILYSEARCH
+                            exidType.contains("ancestry", true) -> ExternalProvider.ANCESTRY
+                            exidType.contains("wikitree", true) -> ExternalProvider.WIKITREE
+                            exidType.contains("findagrave", true) -> ExternalProvider.FINDAGRAVE
+                            else -> exidType.lowercase(Locale.ROOT).ifBlank { ExternalProvider.WEB }
+                        }
+                        val url = when (prov) {
+                            ExternalProvider.FAMILYSEARCH -> "https://www.familysearch.org/tree/person/details/$extVal"
+                            else -> if (extVal.startsWith("http")) extVal else ""
+                        }
+                        externalLinks.add(
+                            ExternalLink(
+                                entityType = "person",
+                                entityId = id,
+                                provider = prov,
+                                externalId = extVal,
+                                externalUrl = url,
+                                lastSyncedAtMillis = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    i = j
+                }
+                "_APID" -> {
+                    val apid = line.value.trim()
+                    if (apid.isNotBlank()) {
+                        externalLinks.add(
+                            ExternalLink(
+                                entityType = "person",
+                                entityId = id,
+                                provider = ExternalProvider.ANCESTRY,
+                                externalId = apid,
+                                lastSyncedAtMillis = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    i++
+                }
                 else -> i++
             }
         }
@@ -497,7 +572,7 @@ internal object GedcomCodec {
             primaryPhotoLocalPath = primaryMedia?.localCachedPath.orEmpty(),
             updatedAtMillis = System.currentTimeMillis(),
         )
-        return PersonBundle(person, events, notes, media, sourceLinks)
+        return PersonBundle(person, events, notes, media, sourceLinks, externalLinks)
     }
 
     private data class FamilyBundle(
@@ -806,12 +881,19 @@ internal object GedcomCodec {
         capturedMediaFiles: List<File>,
         capturedSourceFiles: List<File> = emptyList(),
         extraMediaEntries: List<Pair<String, () -> InputStream?>> = emptyList(),
+        sidecarMetadataJson: String? = null,
         writeGedcomBody: (OutputStream) -> Unit,
     ) {
         ZipOutputStream(outputStream).use { zos ->
             zos.putNextEntry(ZipEntry("gedcom.ged"))
             writeGedcomBody(zos)
             zos.closeEntry()
+
+            if (!sidecarMetadataJson.isNullOrBlank()) {
+                zos.putNextEntry(ZipEntry(SIDECAR_ENTRY_NAME))
+                zos.write(sidecarMetadataJson.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
 
             val seenMedia = HashSet<String>()
             capturedMediaFiles.forEach { file ->

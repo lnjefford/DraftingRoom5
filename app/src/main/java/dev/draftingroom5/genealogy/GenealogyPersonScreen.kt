@@ -10,6 +10,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,7 +32,9 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Event
@@ -123,6 +127,24 @@ internal fun GenealogyPersonScreen(
     var editingMarriageEvent by remember { mutableStateOf<GenealogyEvent?>(null) }
     var addRelativeRequest by remember { mutableStateOf<Pair<RelativeAddKind, String?>?>(null) }
     var viewingSource by remember { mutableStateOf<GenealogySourceRecord?>(null) }
+    var clipperUrl by remember { mutableStateOf<String?>(null) }
+    var pcQueueBusy by remember { mutableStateOf(false) }
+
+    clipperUrl?.let { targetUrl ->
+        ResearchClipperModalDialog(
+            initialUrl = targetUrl,
+            boundPersonId = personId,
+            onDismiss = { clipperUrl = null },
+            onClipSaved = { msg ->
+                statusMessage = msg
+                reloadKey++
+            },
+            onOpenPerson = { pid ->
+                clipperUrl = null
+                if (pid != personId) onOpenPerson(pid)
+            },
+        )
+    }
 
     LaunchedEffect(Unit) {
         GenealogyResearchCoordinator.syncWithWorkManager(context)
@@ -547,6 +569,27 @@ internal fun GenealogyPersonScreen(
                             Text(if (anyResearchActive) "Agent busy…" else "AI Research", fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                     }
+                    OutlinedButton(
+                        enabled = !pcQueueBusy,
+                        onClick = {
+                            pcQueueBusy = true
+                            scope.launch {
+                                val rep = GenealogyMailboxEngine.queueSpecificPeople(context, db, listOf(p.id))
+                                pcQueueBusy = false
+                                statusMessage = rep.error ?: rep.summary
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        if (pcQueueBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = GenMint)
+                        } else {
+                            Icon(Icons.Default.CloudQueue, contentDescription = null, tint = GenMint, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(5.dp))
+                        Text("PC", color = GenMint, maxLines = 1)
+                    }
                     if (!isHome) {
                         OutlinedButton(
                             onClick = {
@@ -557,11 +600,11 @@ internal fun GenealogyPersonScreen(
                                 }
                             },
                             shape = RoundedCornerShape(999.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Icon(Icons.Default.Home, contentDescription = null, tint = GenIvory, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Set Home", color = GenIvory, maxLines = 1)
+                            Spacer(Modifier.width(5.dp))
+                            Text("Home", color = GenIvory, maxLines = 1)
                         }
                     }
                 }
@@ -666,10 +709,12 @@ internal fun GenealogyPersonScreen(
                     )
                 }
 
-                // External Archives Quick Search Section
+                // External Archives Quick Search & Linked IDs Section
                 ExternalDatabasesCard(
                     person = p,
+                    externalLinks = currentDetail.externalLinks,
                     onOpenUrl = { url -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
+                    onClipUrl = { url -> clipperUrl = url },
                 )
 
                 Spacer(Modifier.height(24.dp))
@@ -1430,8 +1475,14 @@ private fun PersonPhotosSection(media: List<GenealogyMedia>, photosFolderUri: St
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ExternalDatabasesCard(person: GenealogyPerson, onOpenUrl: (String) -> Unit) {
+private fun ExternalDatabasesCard(
+    person: GenealogyPerson,
+    externalLinks: List<ExternalLink>,
+    onOpenUrl: (String) -> Unit,
+    onClipUrl: (String) -> Unit,
+) {
     val links = remember(person) { GenealogyExternalArchives.externalSearchLinks(person) }
     val shape = RoundedCornerShape(18.dp)
     Column(
@@ -1443,6 +1494,32 @@ private fun ExternalDatabasesCard(person: GenealogyPerson, onOpenUrl: (String) -
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (externalLinks.isNotEmpty()) {
+            Text("LINKED EXTERNAL IDs", color = GenMint, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.3.sp, fontWeight = FontWeight.SemiBold)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                externalLinks.forEach { ext ->
+                    val label = "${ExternalProvider.displayName(ext.provider)}: ${ext.externalId}"
+                    val targetUrl = ext.externalUrl.takeIf { it.startsWith("https://") }
+                        ?: if (ext.provider == ExternalProvider.FAMILYSEARCH && ext.externalId.matches(Regex("[A-Z0-9]{4}-[A-Z0-9]{3}"))) {
+                            "https://www.familysearch.org/tree/person/details/${ext.externalId}"
+                        } else null
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(GenBackground)
+                            .border(1.dp, GenMint.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                            .then(if (targetUrl != null) Modifier.clickable { onClipUrl(targetUrl) } else Modifier)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(label, color = GenMint, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+            HorizontalDivider(color = GenBorder.copy(alpha = 0.5f))
+        }
         Text("SEARCH EXTERNAL ARCHIVES", color = GenGold, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.3.sp, fontWeight = FontWeight.SemiBold)
         links.forEachIndexed { idx, link ->
             Row(
@@ -1451,11 +1528,16 @@ private fun ExternalDatabasesCard(person: GenealogyPerson, onOpenUrl: (String) -
                     .clickable { onOpenUrl(link.url) }
                     .padding(vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(link.label, color = GenIvory, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Text(link.subtitle, color = GenMuted, style = MaterialTheme.typography.labelSmall)
+                }
+                if (link.url.startsWith("https://")) {
+                    IconButton(onClick = { onClipUrl(link.url) }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.BookmarkAdd, contentDescription = "Open & clip ${link.label}", tint = GenMint, modifier = Modifier.size(18.dp))
+                    }
                 }
                 Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = GenGold, modifier = Modifier.size(18.dp))
             }

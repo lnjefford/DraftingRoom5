@@ -175,6 +175,8 @@ import java.util.Locale
 import kotlin.reflect.KClass
 
 class MainActivity : ComponentActivity() {
+    private var pendingSharedGenealogyText by mutableStateOf<String?>(null)
+
     override fun onResume() {
         super.onResume()
         LivingIconWidgetProvider.refreshIfPresent(this)
@@ -182,11 +184,30 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        extractSharedTextFromIntent(intent)?.let { pendingSharedGenealogyText = it }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
-        setContent { DraftingRoom5App(window) }
+        setContent {
+            DraftingRoom5App(
+                window = window,
+                pendingSharedGenealogyText = pendingSharedGenealogyText,
+                onConsumeSharedGenealogyText = { pendingSharedGenealogyText = null },
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractSharedTextFromIntent(intent)?.let { pendingSharedGenealogyText = it }
+    }
+
+    private fun extractSharedTextFromIntent(intent: Intent?): String? {
+        if (intent?.action != Intent.ACTION_SEND) return null
+        if (intent.type?.startsWith("text/", ignoreCase = true) != true) return null
+        return intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.isNotEmpty() }
     }
 }
 
@@ -217,7 +238,11 @@ private data class HealthUiState(
 )
 
 @Composable
-private fun DraftingRoom5App(window: Window) {
+private fun DraftingRoom5App(
+    window: Window,
+    pendingSharedGenealogyText: String? = null,
+    onConsumeSharedGenealogyText: () -> Unit = {},
+) {
     val navigation = rememberAppNavigationState()
     val screen = navigation.current
     val screenState = rememberSaveableStateHolder()
@@ -226,6 +251,11 @@ private fun DraftingRoom5App(window: Window) {
         val activeKeys = navigation.backStack.map(::encodeAppRoute)
         (savedRouteKeys - activeKeys.toSet()).forEach(screenState::removeState)
         savedRouteKeys = activeKeys
+    }
+    LaunchedEffect(pendingSharedGenealogyText) {
+        if (!pendingSharedGenealogyText.isNullOrBlank()) {
+            navigation.openGenealogyRoot()
+        }
     }
     var launchBrandAnimationPending by rememberSaveable { mutableStateOf(true) }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -727,6 +757,8 @@ private fun DraftingRoom5App(window: Window) {
                     onOpenPerson = { personId -> navigation.navigate(AppRoute.GenealogyPerson(personId)) },
                     initialTab = genealogyInitialTab,
                     initialTreeRootId = genealogyTreeRoot,
+                    pendingSharedText = pendingSharedGenealogyText,
+                    onConsumeSharedText = onConsumeSharedGenealogyText,
                     updatePresentation = updateSettingsPresentation(updateStatus, updateBusy, updateActionMessage, BuildConfig.VERSION_NAME),
                     onUpdate = checkAndInstallUpdate,
                     backupStatus = backupStatus,
