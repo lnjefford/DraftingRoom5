@@ -133,8 +133,9 @@ internal data class ArchivedPhotoRecord(
     val takenAtMillis: Long,
     val takenDateIso: String,
     val sourceLabel: String,
-    val albumId: String,
-    val albumTitle: String,
+    val albumId: String = "",
+    val albumTitle: String = "",
+    val albumIds: List<String> = emptyList(),
     val latitude: Double? = null,
     val longitude: Double? = null,
     val locationLabel: String = "",
@@ -145,7 +146,12 @@ internal data class ArchivedPhotoRecord(
     val cachedThumbPath: String = "",
     val addedAtMillis: Long = System.currentTimeMillis(),
     val publishedTo: Map<String, PhotoPublishRecord> = emptyMap(),
-)
+) {
+    fun allAlbumIds(): Set<String> = buildSet {
+        if (albumId.isNotBlank()) add(albumId)
+        albumIds.forEach { if (it.isNotBlank()) add(it) }
+    }
+}
 
 internal data class PhotoAlbumRecord(
     val id: String = UUID.randomUUID().toString(),
@@ -159,17 +165,134 @@ internal data class PhotoAlbumRecord(
     val tags: List<String> = emptyList(),
     val coverPhotoId: String = "",
     val archiveFolderRef: String = "",
+    val photoIds: List<String> = emptyList(),
+    val isCurated: Boolean = true,
     val updatedAtMillis: Long = System.currentTimeMillis(),
 )
 
 internal data class PhotoArchiveIndex(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
     val updatedAtMillis: Long = System.currentTimeMillis(),
     val albums: List<PhotoAlbumRecord> = emptyList(),
     val photos: List<ArchivedPhotoRecord> = emptyList(),
     val skippedHashes: Set<String> = emptySet(),
 ) {
     fun knownArchivedHashes(): Set<String> = photos.mapTo(HashSet()) { it.sha256 }
+
+    fun curatedAlbums(): List<PhotoAlbumRecord> = albums
+        .filter { it.isCurated }
+        .sortedWith(
+            compareByDescending<PhotoAlbumRecord> { it.endDateIso.ifBlank { it.startDateIso } }
+                .thenByDescending { it.year }
+                .thenByDescending { it.updatedAtMillis },
+        )
+
+    fun photosInAlbum(album: PhotoAlbumRecord): List<ArchivedPhotoRecord> {
+        val explicit = album.photoIds.toHashSet()
+        return photos.filter { p ->
+            p.id in explicit || album.id in p.allAlbumIds()
+        }.sortedWith(
+            compareBy<ArchivedPhotoRecord> { if (it.takenAtMillis > 0L) it.takenAtMillis else Long.MAX_VALUE }
+                .thenBy { it.originalFileName },
+        )
+    }
+
+    fun addPhotosToAlbum(albumId: String, targetPhotoIds: Collection<String>): PhotoArchiveIndex {
+        val idSet = targetPhotoIds.filter { it.isNotBlank() }.toSet()
+        if (idSet.isEmpty()) return this
+        val targetAlbum = albums.firstOrNull { it.id == albumId } ?: return this
+        val updatedPhotos = photos.map { p ->
+            if (p.id in idSet) {
+                val nextIds = (p.allAlbumIds() + albumId).toList()
+                p.copy(albumIds = nextIds)
+            } else {
+                p
+            }
+        }
+        val memberPhotos = updatedPhotos.filter { p ->
+            p.id in idSet || p.id in targetAlbum.photoIds || albumId in p.allAlbumIds()
+        }.sortedBy { it.takenAtMillis }
+        val dated = memberPhotos.filter { it.takenDateIso.isNotBlank() }
+        val start = dated.firstOrNull()?.takenDateIso ?: targetAlbum.startDateIso
+        val end = dated.lastOrNull()?.takenDateIso ?: targetAlbum.endDateIso
+        val resolvedYear = start.take(4).toIntOrNull() ?: targetAlbum.year
+        val nextAlbum = targetAlbum.copy(
+            year = resolvedYear,
+            startDateIso = start,
+            endDateIso = end,
+            photoIds = memberPhotos.map { it.id },
+            coverPhotoId = if (memberPhotos.any { it.id == targetAlbum.coverPhotoId }) {
+                targetAlbum.coverPhotoId
+            } else {
+                memberPhotos.firstOrNull { it.mediaType == PhotoMediaType.PHOTO }?.id
+                    ?: memberPhotos.firstOrNull()?.id.orEmpty()
+            },
+            isCurated = true,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+        return copy(
+            albums = albums.map { if (it.id == albumId) nextAlbum else it },
+            photos = updatedPhotos,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+    }
+
+    fun removePhotosFromAlbum(albumId: String, targetPhotoIds: Collection<String>): PhotoArchiveIndex {
+        val removeSet = targetPhotoIds.toSet()
+        if (removeSet.isEmpty()) return this
+        val targetAlbum = albums.firstOrNull { it.id == albumId } ?: return this
+        val updatedPhotos = photos.map { p ->
+            if (p.id in removeSet) {
+                p.copy(
+                    albumId = if (p.albumId == albumId) "" else p.albumId,
+                    albumTitle = if (p.albumId == albumId) "" else p.albumTitle,
+                    albumIds = p.albumIds.filterNot { it == albumId },
+                )
+            } else {
+                p
+            }
+        }
+        val remainingIds = targetAlbum.photoIds.filterNot { it in removeSet }
+        val memberPhotos = updatedPhotos.filter { p ->
+            p.id in remainingIds || albumId in p.allAlbumIds()
+        }.sortedBy { it.takenAtMillis }
+        val dated = memberPhotos.filter { it.takenDateIso.isNotBlank() }
+        val nextAlbum = targetAlbum.copy(
+            startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+            endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
+            photoIds = memberPhotos.map { it.id },
+            coverPhotoId = if (memberPhotos.any { it.id == targetAlbum.coverPhotoId }) {
+                targetAlbum.coverPhotoId
+            } else {
+                memberPhotos.firstOrNull()?.id.orEmpty()
+            },
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+        return copy(
+            albums = albums.map { if (it.id == albumId) nextAlbum else it },
+            photos = updatedPhotos,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+    }
+
+    fun deleteAlbumCollection(albumId: String): PhotoArchiveIndex {
+        val updatedPhotos = photos.map { p ->
+            if (albumId in p.allAlbumIds()) {
+                p.copy(
+                    albumId = if (p.albumId == albumId) "" else p.albumId,
+                    albumTitle = if (p.albumId == albumId) "" else p.albumTitle,
+                    albumIds = p.albumIds.filterNot { it == albumId },
+                )
+            } else {
+                p
+            }
+        }
+        return copy(
+            albums = albums.filterNot { it.id == albumId },
+            photos = updatedPhotos,
+            updatedAtMillis = System.currentTimeMillis(),
+        )
+    }
 }
 
 internal data class AiAlbumSuggestion(
@@ -180,6 +303,16 @@ internal data class AiAlbumSuggestion(
     val summary: String = "",
     val tags: List<String> = emptyList(),
     val itemIds: List<String> = emptyList(),
+    val usedGemini: Boolean = false,
+)
+
+internal data class AiDateEstimate(
+    val photoId: String,
+    val suggestedDateIso: String,
+    val confidence: String, // "high", "medium", "low"
+    val reason: String,
+    val suggestedCaption: String = "",
+    val suggestedTags: List<String> = emptyList(),
     val usedGemini: Boolean = false,
 )
 
@@ -223,7 +356,15 @@ internal object PhotoArchiveCodec {
     const val INDEX_FILE_NAME = "index.json"
     const val ALBUM_JSON_FILE_NAME = "album.json"
     const val ALBUM_MD_FILE_NAME = "album.md"
+    const val PHOTOS_ROOT_FOLDER = "Photos"
+    const val ALBUMS_ROOT_FOLDER = "Albums"
     const val NEEDS_DATE_REVIEW_FOLDER = "Needs Date Review"
+
+    private val AUTO_MONTHLY_TITLE_REGEX = Regex(
+        "^(January|February|March|April|May|June|July|August|September|October|November|December)\\s+(19|20)\\d{2}$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SEQ_FILENAME_REGEX = Regex("^([A-Za-z0-9_\\-]{2,20}?)[_\\-]?(\\d{3,8})(?:[^0-9].*)?\\.[^.]+$")
 
     private val PHOTO_EXTENSIONS = setOf(
         "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff", "avif", "dng", "raw", "arw", "cr2", "nef",
@@ -579,6 +720,51 @@ internal object PhotoArchiveCodec {
         return sanitizeFolderSegment("$ymPrefix $safeTitle", fallback = "$ymPrefix Highlights")
     }
 
+    fun isAutoMonthlyBucketTitle(title: String): Boolean {
+        val clean = title.trim()
+        return clean.equals(NEEDS_DATE_REVIEW_FOLDER, ignoreCase = true) ||
+            AUTO_MONTHLY_TITLE_REGEX.matches(clean)
+    }
+
+    fun canonicalDateFolderSegments(takenDateIso: String): List<String> {
+        val date = parseStartDate(takenDateIso)
+        return if (date == null) {
+            listOf(PHOTOS_ROOT_FOLDER, NEEDS_DATE_REVIEW_FOLDER)
+        } else {
+            val year = String.format(Locale.US, "%04d", date.year)
+            val yearMonth = String.format(Locale.US, "%04d-%02d", date.year, date.monthValue)
+            listOf(PHOTOS_ROOT_FOLDER, year, yearMonth)
+        }
+    }
+
+    fun canonicalDateRelPath(takenAtMillis: Long, takenDateIso: String, originalFileName: String): String {
+        val fileName = buildCanonicalArchiveFileName(takenAtMillis, originalFileName)
+        return (canonicalDateFolderSegments(takenDateIso) + fileName).joinToString("/")
+    }
+
+    fun albumCollectionBaseName(album: PhotoAlbumRecord): String {
+        val prefix = when {
+            album.startDateIso.length >= 7 -> album.startDateIso.substring(0, 7)
+            album.year > 0 -> album.year.toString()
+            else -> ""
+        }
+        val cleanTitle = sanitizeFolderSegment(album.title, fallback = "Album")
+        return if (prefix.isNotBlank() && !cleanTitle.startsWith(prefix.take(4))) {
+            sanitizeFolderSegment("$prefix $cleanTitle", fallback = cleanTitle)
+        } else {
+            cleanTitle
+        }
+    }
+
+    fun formatMonthYearHeader(yearMonthKey: String): String {
+        val parts = yearMonthKey.split("-")
+        if (parts.size != 2) return yearMonthKey
+        val y = parts[0].toIntOrNull() ?: return yearMonthKey
+        val m = parts[1].toIntOrNull()?.takeIf { it in 1..12 } ?: return yearMonthKey
+        val monthName = java.time.Month.of(m).name.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) }
+        return "$monthName $y"
+    }
+
     fun buildCanonicalArchiveFileName(takenAtMillis: Long, originalFileName: String): String {
         val cleanOrig = sanitizeFolderSegment(originalFileName, fallback = "photo.jpg")
             .replace(' ', '_')
@@ -603,12 +789,12 @@ internal object PhotoArchiveCodec {
                     "${album.startDateIso} to ${album.endDateIso}"
                 album.startDateIso.isNotBlank() -> album.startDateIso
                 album.year > 0 -> album.year.toString()
-                else -> "Undated (Needs Date Review)"
+                else -> "Undated"
             }
             appendLine("- **Dates:** $dateLine")
             if (album.locationSummary.isNotBlank()) appendLine("- **Location:** ${album.locationSummary}")
             val photoWord = if (sorted.size == 1) "item" else "items"
-            appendLine("- **Archived:** ${sorted.size} $photoWord")
+            appendLine("- **Collection:** ${sorted.size} $photoWord (pointers into `Photos/`)")
             if (album.tags.isNotEmpty()) appendLine("- **Tags:** ${album.tags.joinToString(", ")}")
             appendLine()
             if (album.notesMarkdown.isNotBlank()) {
@@ -621,7 +807,7 @@ internal object PhotoArchiveCodec {
                 appendLine("## Photos and Videos")
                 appendLine()
                 for (p in sorted) {
-                    val fileName = p.archiveRelPath.substringAfterLast('/')
+                    val relPointer = if (p.archiveRelPath.isNotBlank()) "../${p.archiveRelPath}" else p.originalFileName
                     val parts = mutableListOf<String>()
                     parts.add(p.takenDateIso.ifBlank { "Undated" })
                     if (p.locationLabel.isNotBlank()) parts.add(p.locationLabel)
@@ -629,7 +815,7 @@ internal object PhotoArchiveCodec {
                     if (p.peopleTags.isNotEmpty()) parts.add("People: ${p.peopleTags.joinToString(", ")}")
                     if (p.tags.isNotEmpty()) parts.add("Tags: ${p.tags.joinToString(", ")}")
                     val detail = if (parts.isEmpty()) "" else " — ${parts.joinToString(" · ")}"
-                    appendLine("- `$fileName`$detail")
+                    appendLine("- `$relPointer`$detail")
                 }
             }
         }
@@ -637,7 +823,8 @@ internal object PhotoArchiveCodec {
 
     fun encodeAlbumJson(album: PhotoAlbumRecord, photos: List<ArchivedPhotoRecord>): String {
         val obj = JSONObject().apply {
-            put("schemaVersion", 1)
+            put("schemaVersion", 2)
+            put("collectionType", "pointer-album")
             put("album", encodeAlbumRecord(album))
             put("photos", JSONArray().apply {
                 photos.sortedBy { it.takenAtMillis }.forEach { put(encodeArchivedPhoto(it)) }
@@ -956,6 +1143,158 @@ internal object PhotoArchiveCodec {
         return 2.0 * r * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
     }
 
+    fun findSequentialFilenameNeighbors(
+        target: ArchivedPhotoRecord,
+        datedPhotos: List<ArchivedPhotoRecord>,
+        limit: Int = 4,
+    ): List<ArchivedPhotoRecord> {
+        val m = SEQ_FILENAME_REGEX.matchEntire(target.originalFileName.trim()) ?: return emptyList()
+        val prefix = m.groupValues[1].lowercase(Locale.ROOT)
+        val seq = m.groupValues[2].toLongOrNull() ?: return emptyList()
+        val candidates = ArrayList<Pair<Long, ArchivedPhotoRecord>>()
+        for (p in datedPhotos) {
+            if (p.id == target.id || p.takenDateIso.isBlank()) continue
+            val pm = SEQ_FILENAME_REGEX.matchEntire(p.originalFileName.trim()) ?: continue
+            if (!pm.groupValues[1].equals(prefix, ignoreCase = true)) continue
+            val pSeq = pm.groupValues[2].toLongOrNull() ?: continue
+            val diff = kotlin.math.abs(pSeq - seq)
+            if (diff in 1L..80L) {
+                candidates.add(diff to p)
+            }
+        }
+        return candidates.sortedBy { it.first }.take(limit).map { it.second }
+    }
+
+    internal fun holidayHintForDate(dateIso: String): String {
+        val d = parseStartDate(dateIso) ?: return ""
+        return when {
+            d.monthValue == 12 && d.dayOfMonth in 24..26 -> "Christmas ${d.year}"
+            d.monthValue == 12 && d.dayOfMonth == 31 -> "New Year's Eve ${d.year}"
+            d.monthValue == 1 && d.dayOfMonth == 1 -> "New Year's Day ${d.year}"
+            d.monthValue == 10 && d.dayOfMonth in 29..31 -> "Halloween ${d.year}"
+            d.monthValue == 7 && d.dayOfMonth in 3..5 -> "Fourth of July ${d.year}"
+            d.monthValue == 11 && d.dayOfMonth in 22..29 -> "Thanksgiving ${d.year}"
+            d.monthValue == 2 && d.dayOfMonth == 14 -> "Valentine's Day ${d.year}"
+            else -> ""
+        }
+    }
+
+    /**
+     * Scans dated photos in the archive that are not yet in a curated album and discovers
+     * high-signal candidate event/trip/holiday collections for the AI Album Creator.
+     */
+    fun discoverCandidateArchiveAlbums(
+        index: PhotoArchiveIndex,
+        maxCandidates: Int = 12,
+    ): List<AiAlbumSuggestion> {
+        val curatedIds = index.curatedAlbums().mapTo(HashSet()) { it.id }
+        val explicitlyCoveredPhotoIds = HashSet<String>()
+        index.curatedAlbums().forEach { alb ->
+            explicitlyCoveredPhotoIds.addAll(alb.photoIds)
+        }
+        val uncuratedDated = index.photos.filter { p ->
+            p.takenDateIso.isNotBlank() &&
+                p.takenAtMillis > 0L &&
+                p.id !in explicitlyCoveredPhotoIds &&
+                p.allAlbumIds().none { it in curatedIds }
+        }.sortedBy { it.takenAtMillis }
+        if (uncuratedDated.isEmpty()) return emptyList()
+
+        val clusters = mutableListOf<MutableList<ArchivedPhotoRecord>>()
+        for (p in uncuratedDated) {
+            val last = clusters.lastOrNull()
+            if (last == null) {
+                clusters.add(mutableListOf(p))
+                continue
+            }
+            val prev = last.last()
+            val gapHours = ((p.takenAtMillis - prev.takenAtMillis).coerceAtLeast(0L)) / 3_600_000.0
+            val distKm = if (p.latitude != null && p.longitude != null && prev.latitude != null && prev.longitude != null) {
+                haversineKm(prev.latitude, prev.longitude, p.latitude, p.longitude)
+            } else {
+                0.0
+            }
+            val sameEvent = (gapHours <= 48.0 && (distKm <= 80.0 || gapHours <= 10.0)) ||
+                (gapHours <= 96.0 && distKm in 0.001..50.0 && last.size >= 4)
+            if (sameEvent && last.size < 180) {
+                last.add(p)
+            } else {
+                clusters.add(mutableListOf(p))
+            }
+        }
+
+        data class ScoredCluster(
+            val score: Double,
+            val yearMonth: String,
+            val suggestion: AiAlbumSuggestion,
+        )
+
+        val scored = clusters.mapNotNull { group ->
+            val start = group.first().takenDateIso
+            val end = group.last().takenDateIso
+            val holiday = group.firstNotNullOfOrNull { holidayHintForDate(it.takenDateIso).takeIf(String::isNotBlank) }.orEmpty()
+            val minSize = if (holiday.isNotBlank()) 3 else 6
+            if (group.size < minSize) return@mapNotNull null
+
+            val loc = group.firstNotNullOfOrNull { it.locationLabel.takeIf(String::isNotBlank) }.orEmpty()
+            val people = group.flatMap { it.peopleTags }.distinct().take(4)
+            val tags = group.flatMap { it.tags }.filterNot { it == "needs-date-review" }.distinct().take(6)
+            val hasGps = group.any { it.latitude != null && it.longitude != null }
+            val range = if (start == end) start else "$start to $end"
+            val title = when {
+                holiday.isNotBlank() -> holiday
+                loc.isNotBlank() -> "$loc · ${formatMonthYearHeader(start.take(7))}"
+                else -> "Highlights · $range"
+            }
+            val summary = buildString {
+                val itemWord = if (group.size == 1) "item" else "items"
+                append("${group.size} $itemWord captured $range")
+                if (loc.isNotBlank()) append(" in $loc")
+                if (people.isNotEmpty()) append(" featuring ${people.joinToString(", ")}")
+                append(".")
+            }
+            val score = group.size.toDouble().coerceAtMost(80.0) +
+                (if (holiday.isNotBlank()) 35.0 else 0.0) +
+                (if (loc.isNotBlank()) 20.0 else 0.0) +
+                (if (hasGps) 10.0 else 0.0) +
+                (if (start != end) 15.0 else 0.0)
+            ScoredCluster(
+                score = score,
+                yearMonth = start.take(7),
+                suggestion = AiAlbumSuggestion(
+                    suggestedTitle = title,
+                    dateRangeLabel = range,
+                    locationHint = loc,
+                    summary = summary,
+                    tags = tags,
+                    itemIds = group.map { it.id },
+                    usedGemini = false,
+                ),
+            )
+        }.sortedByDescending { it.score }
+
+        // Diversify across months so suggestions showcase events from across the archive
+        val chosen = mutableListOf<AiAlbumSuggestion>()
+        val seenMonths = HashMap<String, Int>()
+        for (c in scored) {
+            val count = seenMonths[c.yearMonth] ?: 0
+            if (count >= 2 && chosen.size < maxCandidates) continue
+            chosen.add(c.suggestion)
+            seenMonths[c.yearMonth] = count + 1
+            if (chosen.size >= maxCandidates) break
+        }
+        if (chosen.size < maxCandidates) {
+            val chosenIds = chosen.mapTo(HashSet()) { it.id }
+            for (c in scored) {
+                if (c.suggestion.id !in chosenIds) {
+                    chosen.add(c.suggestion)
+                    if (chosen.size >= maxCandidates) break
+                }
+            }
+        }
+        return chosen
+    }
+
     private fun encodeAlbumRecord(a: PhotoAlbumRecord): JSONObject = JSONObject().apply {
         put("id", a.id)
         put("title", a.title)
@@ -968,23 +1307,33 @@ internal object PhotoArchiveCodec {
         put("tags", JSONArray(a.tags))
         put("coverPhotoId", a.coverPhotoId)
         put("archiveFolderRef", a.archiveFolderRef)
+        put("photoIds", JSONArray(a.photoIds))
+        put("isCurated", a.isCurated)
         put("updatedAtMillis", a.updatedAtMillis)
     }
 
-    private fun decodeAlbumRecord(o: JSONObject): PhotoAlbumRecord = PhotoAlbumRecord(
-        id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
-        title = o.optString("title", "Untitled Album"),
-        folderName = o.optString("folderName").ifBlank { buildAlbumFolderName(o.optInt("year", 2026), o.optString("title", "Album")) },
-        year = o.optInt("year", 2026),
-        startDateIso = o.optString("startDateIso"),
-        endDateIso = o.optString("endDateIso"),
-        locationSummary = o.optString("locationSummary"),
-        notesMarkdown = o.optString("notesMarkdown"),
-        tags = readStringList(o.optJSONArray("tags")),
-        coverPhotoId = o.optString("coverPhotoId"),
-        archiveFolderRef = o.optString("archiveFolderRef"),
-        updatedAtMillis = o.optLong("updatedAtMillis", 0L),
-    )
+    private fun decodeAlbumRecord(o: JSONObject): PhotoAlbumRecord {
+        val title = o.optString("title", "Untitled Album")
+        val notes = o.optString("notesMarkdown")
+        val tags = readStringList(o.optJSONArray("tags"))
+        val inferredCurated = !(isAutoMonthlyBucketTitle(title) && notes.isBlank() && tags.isEmpty())
+        return PhotoAlbumRecord(
+            id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+            title = title,
+            folderName = o.optString("folderName").ifBlank { buildAlbumFolderName(o.optInt("year", 2026), title) },
+            year = o.optInt("year", 2026),
+            startDateIso = o.optString("startDateIso"),
+            endDateIso = o.optString("endDateIso"),
+            locationSummary = o.optString("locationSummary"),
+            notesMarkdown = notes,
+            tags = tags,
+            coverPhotoId = o.optString("coverPhotoId"),
+            archiveFolderRef = o.optString("archiveFolderRef"),
+            photoIds = readStringList(o.optJSONArray("photoIds")),
+            isCurated = if (o.has("isCurated")) o.optBoolean("isCurated", inferredCurated) else inferredCurated,
+            updatedAtMillis = o.optLong("updatedAtMillis", 0L),
+        )
+    }
 
     private fun encodeArchivedPhoto(p: ArchivedPhotoRecord): JSONObject = JSONObject().apply {
         put("id", p.id)
@@ -1000,6 +1349,7 @@ internal object PhotoArchiveCodec {
         put("sourceLabel", p.sourceLabel)
         put("albumId", p.albumId)
         put("albumTitle", p.albumTitle)
+        if (p.albumIds.isNotEmpty()) put("albumIds", JSONArray(p.albumIds))
         p.latitude?.let { put("latitude", it) }
         p.longitude?.let { put("longitude", it) }
         put("locationLabel", p.locationLabel)
@@ -1053,6 +1403,7 @@ internal object PhotoArchiveCodec {
             sourceLabel = o.optString("sourceLabel"),
             albumId = o.optString("albumId"),
             albumTitle = o.optString("albumTitle"),
+            albumIds = readStringList(o.optJSONArray("albumIds")),
             latitude = if (o.has("latitude")) o.optDouble("latitude").takeIf { !it.isNaN() } else null,
             longitude = if (o.has("longitude")) o.optDouble("longitude").takeIf { !it.isNaN() } else null,
             locationLabel = o.optString("locationLabel"),
@@ -1100,16 +1451,16 @@ internal object PhotoArchiveCodec {
     }
 
     fun buildYearSummaries(index: PhotoArchiveIndex): List<PhotoYearSummary> {
-        val albumsByYear = index.albums.filter { it.year > 0 }.groupBy { it.year }
+        val curatedAlbumsByYear = index.curatedAlbums().filter { it.year > 0 }.groupBy { it.year }
         val photosByYear = index.photos.mapNotNull { p ->
             val y = p.takenDateIso.take(4).toIntOrNull() ?: return@mapNotNull null
             if (y <= 0) null else y to p
         }.groupBy({ it.first }, { it.second })
 
-        val years = (albumsByYear.keys + photosByYear.keys).sortedDescending()
+        val years = (curatedAlbumsByYear.keys + photosByYear.keys).sortedDescending()
         return years.map { year ->
             val yearPhotos = photosByYear[year].orEmpty().sortedByDescending { it.takenAtMillis }
-            val yearAlbums = albumsByYear[year].orEmpty()
+            val yearAlbums = curatedAlbumsByYear[year].orEmpty()
             val videoCount = yearPhotos.count { it.mediaType == PhotoMediaType.VIDEO }
             val photoCount = yearPhotos.size - videoCount
             PhotoYearSummary(

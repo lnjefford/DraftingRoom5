@@ -168,7 +168,7 @@ internal object PhotoAiAssistant {
             return@withContext local
         }
 
-        val candidateAlbums = index.albums.take(60)
+        val candidateAlbums = index.curatedAlbums().take(60)
         val candidatePhotos = (local.matchedPhotoIds.mapNotNull { id -> index.photos.firstOrNull { it.id == id } } +
             index.photos.sortedByDescending { it.takenAtMillis }).distinctBy { it.id }.take(80)
 
@@ -218,7 +218,339 @@ internal object PhotoAiAssistant {
         parseSearchAnswerJson(raw, index) ?: local
     }
 
+    /**
+     * AI Date Detective: inspects an undated photo's visual thumbnail (downloaded on demand from Drive),
+     * filename clues, neighboring sequential filenames already dated in the archive, and optional
+     * family birth years to estimate the photo's real capture date with confidence and reasoning.
+     */
+    suspend fun estimateUndatedPhotoDate(
+        context: Context,
+        photo: ArchivedPhotoRecord,
+        index: PhotoArchiveIndex,
+    ): AiDateEstimate? = withContext(Dispatchers.IO) {
+        val datedPhotos = index.photos.filter { it.takenDateIso.isNotBlank() && it.takenAtMillis > 0L }
+        val neighbors = PhotoArchiveCodec.findSequentialFilenameNeighbors(photo, datedPhotos, limit = 4)
+        val fallback = localNeighborDateEstimate(photo, neighbors)
+
+        val apiKey = PhotoArchiveStore.get(context).loadGeminiKey()
+        if (apiKey.isNullOrBlank()) return@withContext fallback
+
+        val thumbFile = PhotoThumbnailLoader.ensureDiskThumbnail(context, photo)
+        val thumbBytes = thumbFile?.takeIf { it.exists() && it.length() in 1..2_500_000L }?.let {
+            runCatching { it.readBytes() }.getOrNull()
+        }
+
+        val archiveYears = datedPhotos.mapNotNull { it.takenDateIso.take(4).toIntOrNull() }
+        val minYear = archiveYears.minOrNull()
+        val maxYear = archiveYears.maxOrNull()
+
+        val prompt = buildString {
+            appendLine("You are a photo archivist helping determine the real capture date of an undated family photo.")
+            appendLine("Examine visual clues (photo era/film vs digital, clothing, technology, cars, holiday decorations, seasonal weather/foliage, visible text/dates, apparent ages) AND the metadata clues below.")
+            appendLine("Return ONLY valid JSON with these exact keys:")
+            appendLine("""{"suggestedDateIso":"YYYY-MM-DD","confidence":"high|medium|low","reason":"1-2 short sentences citing the clues used","caption":"optional short 1-sentence description","tags":["2 to 5 concise lowercase tags"]}""")
+            appendLine("Rules:")
+            appendLine("- Always pick a realistic YYYY-MM-DD date (if only year+season is known, use the middle of that season, e.g. YYYY-07-15 for summer, YYYY-12-25 for Christmas, YYYY-06-15 if only the year is known).")
+            appendLine("- Use confidence 'high' when adjacent sequential filenames or visible dates strongly pin the date; 'medium' when era/season/context narrow it within ~1-2 years; 'low' for rough decade/era estimates.")
+            appendLine("- Never return today's date as a default.")
+            appendLine()
+            appendLine("Photo metadata:")
+            appendLine("- Original filename: ${photo.originalFileName}")
+            appendLine("- Media type: ${photo.mediaType.label}")
+            if (photo.sourceLabel.isNotBlank()) appendLine("- Source: ${photo.sourceLabel}")
+            if (photo.albumTitle.isNotBlank() && !PhotoArchiveCodec.isAutoMonthlyBucketTitle(photo.albumTitle)) {
+                appendLine("- Source album hint: ${photo.albumTitle}")
+            }
+            if (photo.locationLabel.isNotBlank()) appendLine("- Location: ${photo.locationLabel}")
+            if (photo.caption.isNotBlank()) appendLine("- Existing note: ${photo.caption}")
+            if (photo.peopleTags.isNotEmpty()) appendLine("- Tagged people: ${photo.peopleTags.joinToString(", ")}")
+            if (minYear != null && maxYear != null) {
+                appendLine("- Archive date span: $minYear to $maxYear")
+            }
+            if (neighbors.isNotEmpty()) {
+                appendLine("- Nearby sequential filenames ALREADY dated in this archive (strong clue!):")
+                neighbors.forEach { n ->
+                    appendLine("  * ${n.originalFileName} -> ${n.takenDateIso}${if (n.locationLabel.isNotBlank()) " (${n.locationLabel})" else ""}")
+                }
+            }
+        }
+
+        val raw = runCatching {
+            callGeminiWithFallback(
+                apiKey = apiKey,
+                prompt = prompt,
+                imageBytes = thumbBytes,
+                imageMimeType = "image/jpeg",
+            )
+        }.getOrNull() ?: return@withContext fallback
+
+        parseDateEstimateJson(photo.id, raw) ?: fallback
+    }
+
+    /**
+     * AI Album Discovery: clusters un-albumed photos across the chronological archive into
+     * standout trips, holidays, and events, then asks Gemini to craft memorable album titles,
+     * descriptions, and tags (never naming an album after just a month).
+     */
+    suspend fun suggestCuratedArchiveAlbums(
+        context: Context,
+        index: PhotoArchiveIndex,
+    ): List<AiAlbumSuggestion> = withContext(Dispatchers.IO) {
+        val base = PhotoArchiveCodec.discoverCandidateArchiveAlbums(index, maxCandidates = 12)
+        if (base.isEmpty()) return@withContext emptyList()
+        val apiKey = PhotoArchiveStore.get(context).loadGeminiKey()
+        if (apiKey.isNullOrBlank()) return@withContext base
+
+        val byId = index.photos.associateBy { it.id }
+        val payload = JSONArray()
+        for ((idx, cluster) in base.withIndex()) {
+            val members = cluster.itemIds.mapNotNull { byId[it] }
+            val captions = members.mapNotNull { it.caption.takeIf(String::isNotBlank) }.distinct().take(6)
+            val people = members.flatMap { it.peopleTags }.distinct().take(6)
+            val tags = members.flatMap { it.tags }.filterNot { it == "needs-date-review" }.distinct().take(8)
+            val gps = members.firstOrNull { it.latitude != null && it.longitude != null }
+            payload.put(JSONObject().apply {
+                put("clusterIndex", idx)
+                put("dateRange", cluster.dateRangeLabel)
+                put("itemCount", cluster.itemIds.size)
+                put("holidayHint", members.firstNotNullOfOrNull { PhotoArchiveCodec.holidayHintForDate(it.takenDateIso).takeIf(String::isNotBlank) }.orEmpty())
+                put("locationHint", cluster.locationHint)
+                if (gps != null) put("gps", "${"%.3f".format(Locale.US, gps.latitude)}, ${"%.3f".format(Locale.US, gps.longitude)}")
+                put("people", JSONArray(people))
+                put("sampleCaptions", JSONArray(captions))
+                put("sampleTags", JSONArray(tags))
+            })
+        }
+
+        val prompt = buildString {
+            appendLine("You are helping a family turn chronological photo clusters into meaningful, curated photo albums.")
+            appendLine("IMPORTANT: Never name an album just a month and year like 'May 2023'. Create warm, memorable event/trip/holiday/season titles (e.g., 'Christmas Morning 2022', 'Late July Road Trip 2021', 'Spring Weekend Highlights 2023').")
+            appendLine("If GPS coordinates are provided, infer the general city/park/region name if recognizable.")
+            appendLine("Return ONLY a JSON array matching clusterIndex:")
+            appendLine("""[{"clusterIndex":0,"title":"...","locationHint":"...","summary":"1 concise warm sentence","tags":["3 to 5 lowercase tags"]}]""")
+            appendLine()
+            appendLine(payload.toString())
+        }
+
+        val raw = runCatching { callGeminiWithFallback(apiKey = apiKey, prompt = prompt) }.getOrNull()
+            ?: return@withContext base
+
+        applyAlbumSuggestionsJson(base, raw)
+    }
+
+    /**
+     * AI Prompt Album Builder: builds a proposed album collection matching a natural-language
+     * description (e.g. "Christmas photos across all years", "Summer 2022", "Colorado hiking", "Kids sports").
+     */
+    suspend fun createAlbumFromPrompt(
+        context: Context,
+        index: PhotoArchiveIndex,
+        userPrompt: String,
+    ): AiAlbumSuggestion? = withContext(Dispatchers.IO) {
+        val q = userPrompt.trim()
+        if (q.isBlank() || index.photos.isEmpty()) return@withContext null
+
+        val localMatches = matchPhotosForAlbumPrompt(index.photos, q)
+        val fallback = buildLocalPromptAlbumSuggestion(q, localMatches)
+
+        val apiKey = PhotoArchiveStore.get(context).loadGeminiKey()
+        if (apiKey.isNullOrBlank()) return@withContext fallback
+
+        val candidates = (localMatches + index.photos.sortedByDescending { it.takenAtMillis })
+            .distinctBy { it.id }
+            .take(120)
+
+        val catalog = JSONArray().apply {
+            candidates.forEach { p ->
+                put(JSONObject().apply {
+                    put("id", p.id)
+                    put("date", p.takenDateIso)
+                    put("loc", p.locationLabel)
+                    put("cap", p.caption.take(100))
+                    put("people", JSONArray(p.peopleTags))
+                    put("tags", JSONArray(p.tags))
+                    put("file", p.originalFileName)
+                    if (p.latitude != null && p.longitude != null) {
+                        put("gps", "${"%.2f".format(Locale.US, p.latitude)},${"%.2f".format(Locale.US, p.longitude)}")
+                    }
+                })
+            }
+        }
+
+        val prompt = buildString {
+            appendLine("You are building a curated family photo album based on the user's request.")
+            appendLine("User request: \"$q\"")
+            appendLine("Select ALL matching photo IDs from the candidate list below, and propose a clean album title, 1-sentence summary, optional locationHint, and 3-5 lowercase tags.")
+            appendLine("Return ONLY valid JSON:")
+            appendLine("""{"title":"...","locationHint":"...","summary":"...","tags":["..."],"photoIds":["id1","id2"]}""")
+            appendLine("Candidates:")
+            appendLine(catalog.toString())
+        }
+
+        val raw = runCatching { callGeminiWithFallback(apiKey = apiKey, prompt = prompt) }.getOrNull()
+            ?: return@withContext fallback
+
+        parsePromptAlbumJson(raw, index, localMatches) ?: fallback
+    }
+
     // ── Pure parsing & local fallback helpers (unit-testable) ─────────────────
+
+    internal fun parseDateEstimateJson(photoId: String, raw: String): AiDateEstimate? = runCatching {
+        val obj = JSONObject(stripJsonFence(raw))
+        val iso = obj.optString("suggestedDateIso").trim()
+        if (PhotoArchiveCodec.parseStartDate(iso) == null) return null
+        val confRaw = obj.optString("confidence", "medium").trim().lowercase(Locale.US)
+        val confidence = when (confRaw) {
+            "high", "medium", "low" -> confRaw
+            else -> "medium"
+        }
+        val reason = obj.optString("reason").trim().ifBlank { "Estimated from visual and archive clues." }
+        val caption = obj.optString("caption").trim()
+        val tagsArr = obj.optJSONArray("tags")
+        val tags = if (tagsArr != null) {
+            (0 until tagsArr.length()).mapNotNull { tagsArr.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct().take(6)
+        } else {
+            emptyList()
+        }
+        AiDateEstimate(
+            photoId = photoId,
+            suggestedDateIso = iso,
+            confidence = confidence,
+            reason = reason,
+            suggestedCaption = caption,
+            suggestedTags = tags,
+            usedGemini = true,
+        )
+    }.getOrNull()
+
+    internal fun localNeighborDateEstimate(
+        photo: ArchivedPhotoRecord,
+        neighbors: List<ArchivedPhotoRecord>,
+    ): AiDateEstimate? {
+        val nearest = neighbors.firstOrNull { it.takenDateIso.isNotBlank() } ?: return null
+        val sameDateCount = neighbors.count { it.takenDateIso == nearest.takenDateIso }
+        val conf = if (sameDateCount >= 2) "high" else "medium"
+        return AiDateEstimate(
+            photoId = photo.id,
+            suggestedDateIso = nearest.takenDateIso,
+            confidence = conf,
+            reason = "Adjacent filename ${nearest.originalFileName} in your archive was taken on ${nearest.takenDateIso}.",
+            usedGemini = false,
+        )
+    }
+
+    internal fun matchPhotosForAlbumPrompt(
+        photos: List<ArchivedPhotoRecord>,
+        userPrompt: String,
+    ): List<ArchivedPhotoRecord> {
+        val lower = userPrompt.lowercase(Locale.US)
+        val yearMatch = Regex("\\b((?:19|20)\\d{2})\\b").find(lower)?.groupValues?.get(1)
+        val seasonMonths: Set<Int>? = when {
+            "christmas" in lower || "xmas" in lower -> setOf(12)
+            "halloween" in lower -> setOf(10)
+            "thanksgiving" in lower -> setOf(11)
+            "july 4" in lower || "4th of july" in lower || "fourth of july" in lower -> setOf(7)
+            "winter" in lower -> setOf(12, 1, 2)
+            "spring" in lower -> setOf(3, 4, 5)
+            "summer" in lower -> setOf(6, 7, 8)
+            "fall" in lower || "autumn" in lower -> setOf(9, 10, 11)
+            else -> null
+        }
+        val stopWords = setOf(
+            "the", "and", "for", "with", "from", "all", "our", "photos", "pictures", "videos",
+            "album", "create", "make", "best", "memories", "highlights", "trip", "trips",
+            "year", "years", "across", "in", "of", "at", "on", "to", "my",
+            "summer", "winter", "spring", "fall", "autumn", "christmas", "xmas", "halloween", "thanksgiving",
+        )
+        val keywords = lower.split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 2 && it !in stopWords && it != yearMatch }
+
+        return photos.filter { p ->
+            val d = PhotoArchiveCodec.parseStartDate(p.takenDateIso)
+            val yearOk = yearMatch == null || p.takenDateIso.startsWith(yearMatch)
+            val seasonOk = when {
+                "christmas" in lower || "xmas" in lower ->
+                    (d != null && d.monthValue == 12 && d.dayOfMonth in 20..27) || "christmas" in p.caption.lowercase(Locale.US) || p.tags.any { "christmas" in it.lowercase(Locale.US) }
+                "halloween" in lower ->
+                    (d != null && d.monthValue == 10 && d.dayOfMonth in 26..31) || "halloween" in p.caption.lowercase(Locale.US)
+                "thanksgiving" in lower ->
+                    (d != null && d.monthValue == 11 && d.dayOfMonth in 20..30) || "thanksgiving" in p.caption.lowercase(Locale.US)
+                "july 4" in lower || "4th of july" in lower || "fourth of july" in lower ->
+                    d != null && d.monthValue == 7 && d.dayOfMonth in 2..6
+                seasonMonths != null -> d != null && d.monthValue in seasonMonths
+                else -> true
+            }
+            if (!yearOk || !seasonOk) return@filter false
+            if (keywords.isEmpty()) return@filter yearMatch != null || seasonMonths != null
+            val hay = listOf(
+                p.locationLabel, p.caption, p.aiSummary, p.albumTitle, p.originalFileName,
+                p.tags.joinToString(" "), p.peopleTags.joinToString(" "),
+            ).joinToString(" ").lowercase(Locale.US)
+            keywords.any { it in hay }
+        }.sortedBy { it.takenAtMillis }
+    }
+
+    internal fun buildLocalPromptAlbumSuggestion(
+        userPrompt: String,
+        matched: List<ArchivedPhotoRecord>,
+    ): AiAlbumSuggestion? {
+        if (matched.isEmpty()) return null
+        val dated = matched.filter { it.takenDateIso.isNotBlank() }
+        val range = when {
+            dated.isEmpty() -> "Undated"
+            dated.first().takenDateIso == dated.last().takenDateIso -> dated.first().takenDateIso
+            else -> "${dated.first().takenDateIso} to ${dated.last().takenDateIso}"
+        }
+        val title = userPrompt.trim().replaceFirstChar { it.uppercase(Locale.US) }.take(60)
+        val itemWord = if (matched.size == 1) "item" else "items"
+        return AiAlbumSuggestion(
+            suggestedTitle = title,
+            dateRangeLabel = range,
+            locationHint = matched.firstNotNullOfOrNull { it.locationLabel.takeIf(String::isNotBlank) }.orEmpty(),
+            summary = "${matched.size} $itemWord matching \"$userPrompt\".",
+            tags = matched.flatMap { it.tags }.distinct().take(5),
+            itemIds = matched.map { it.id },
+            usedGemini = false,
+        )
+    }
+
+    internal fun parsePromptAlbumJson(
+        raw: String,
+        index: PhotoArchiveIndex,
+        fallbackMatches: List<ArchivedPhotoRecord>,
+    ): AiAlbumSuggestion? = runCatching {
+        val obj = JSONObject(stripJsonFence(raw))
+        val validIds = index.photos.associateBy { it.id }
+        val picked = mutableListOf<ArchivedPhotoRecord>()
+        obj.optJSONArray("photoIds")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                validIds[arr.optString(i)]?.let(picked::add)
+            }
+        }
+        val finalPhotos = (if (picked.isNotEmpty()) picked else fallbackMatches).distinctBy { it.id }.sortedBy { it.takenAtMillis }
+        if (finalPhotos.isEmpty()) return null
+        val dated = finalPhotos.filter { it.takenDateIso.isNotBlank() }
+        val range = when {
+            dated.isEmpty() -> "Undated"
+            dated.first().takenDateIso == dated.last().takenDateIso -> dated.first().takenDateIso
+            else -> "${dated.first().takenDateIso} to ${dated.last().takenDateIso}"
+        }
+        val tagsArr = obj.optJSONArray("tags")
+        val tags = if (tagsArr != null) {
+            (0 until tagsArr.length()).mapNotNull { tagsArr.optString(it).trim().lowercase(Locale.US).takeIf(String::isNotBlank) }.distinct().take(6)
+        } else {
+            emptyList()
+        }
+        AiAlbumSuggestion(
+            suggestedTitle = obj.optString("title").trim().ifBlank { "New Album" },
+            dateRangeLabel = range,
+            locationHint = obj.optString("locationHint").trim(),
+            summary = obj.optString("summary").trim(),
+            tags = tags,
+            itemIds = finalPhotos.map { it.id },
+            usedGemini = true,
+        )
+    }.getOrNull()
 
     internal fun parsePhotoAnalysisJson(raw: String): PhotoAiAnalysis? = runCatching {
         val obj = JSONObject(stripJsonFence(raw))
@@ -267,7 +599,7 @@ internal object PhotoAiAssistant {
     internal fun parseSearchAnswerJson(raw: String, index: PhotoArchiveIndex): PhotoArchiveSearchAnswer? = runCatching {
         val obj = JSONObject(stripJsonFence(raw))
         val answer = obj.optString("answer").trim()
-        val validAlbums = index.albums.mapTo(HashSet()) { it.id }
+        val validAlbums = index.curatedAlbums().mapTo(HashSet()) { it.id }
         val validPhotos = index.photos.mapTo(HashSet()) { it.id }
         val albumIds = mutableListOf<String>()
         obj.optJSONArray("matchedAlbumIds")?.let { arr ->
@@ -296,7 +628,7 @@ internal object PhotoAiAssistant {
         val tokens = query.lowercase(Locale.US).split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
         if (tokens.isEmpty()) return PhotoArchiveSearchAnswer(answer = "Enter a keyword, year, person, or place to search.")
 
-        val matchedAlbums = index.albums.filter { a ->
+        val matchedAlbums = index.curatedAlbums().filter { a ->
             val hay = listOf(a.title, a.startDateIso, a.endDateIso, a.locationSummary, a.notesMarkdown, a.tags.joinToString(" "))
                 .joinToString(" ").lowercase(Locale.US)
             tokens.all { it in hay } || tokens.count { it in hay } >= ((tokens.size + 1) / 2)

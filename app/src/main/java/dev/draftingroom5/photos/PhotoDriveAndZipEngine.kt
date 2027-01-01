@@ -573,16 +573,35 @@ internal class PhotoArchiveEngine(
             val cfg = store.loadConfig()
             val target = cfg.archiveTarget
             require(target.isConfigured) { "Set your Family Archive folder in Photos settings first." }
+            val albumsRootRef = ensureAlbumsCollectionFolder(target)
             val updatedAlbums = index.albums.toMutableList()
             for (i in updatedAlbums.indices) {
                 val album = updatedAlbums[i]
+                if (!album.isCurated) continue
                 if (albumIdsToWrite.isNotEmpty() && album.id !in albumIdsToWrite) continue
-                val albumPhotos = index.photos.filter { it.albumId == album.id }
-                val folderRef = ensureAlbumFolder(target, album)
-                val updatedAlbum = album.copy(archiveFolderRef = folderRef, updatedAtMillis = System.currentTimeMillis())
+                val albumPhotos = index.photosInAlbum(album)
+                val baseName = PhotoArchiveCodec.albumCollectionBaseName(album)
+                val updatedAlbum = album.copy(
+                    folderName = baseName,
+                    archiveFolderRef = albumsRootRef,
+                    photoIds = albumPhotos.map { it.id },
+                    updatedAtMillis = System.currentTimeMillis(),
+                )
                 updatedAlbums[i] = updatedAlbum
-                writeTextToFolder(target.locationKind, folderRef, PhotoArchiveCodec.ALBUM_MD_FILE_NAME, "text/markdown", PhotoArchiveCodec.renderAlbumMarkdown(updatedAlbum, albumPhotos))
-                writeTextToFolder(target.locationKind, folderRef, PhotoArchiveCodec.ALBUM_JSON_FILE_NAME, "application/json", PhotoArchiveCodec.encodeAlbumJson(updatedAlbum, albumPhotos))
+                writeTextToFolder(
+                    target.locationKind,
+                    albumsRootRef,
+                    "$baseName.md",
+                    "text/markdown",
+                    PhotoArchiveCodec.renderAlbumMarkdown(updatedAlbum, albumPhotos),
+                )
+                writeTextToFolder(
+                    target.locationKind,
+                    albumsRootRef,
+                    "$baseName.json",
+                    "application/json",
+                    PhotoArchiveCodec.encodeAlbumJson(updatedAlbum, albumPhotos),
+                )
             }
             val finalIndex = store.saveIndex(index.copy(albums = updatedAlbums))
             writeTextToFolder(
@@ -723,14 +742,11 @@ internal class PhotoArchiveEngine(
                             continue
                         }
                         try {
-                            val album = resolveOrCreateAlbum(item, albumsById)
-                            val albumFolderRef = ensureAlbumFolder(target, album)
-                            val updatedAlbum = album.copy(archiveFolderRef = albumFolderRef)
-                            albumsById[updatedAlbum.id] = updatedAlbum
-
+                            val dateFolderRef = ensureDateFolder(target, item.takenDateIso)
+                            val curatedAlbum = resolveCuratedAlbumOrNull(item, albumsById)
                             val canonicalName = PhotoArchiveCodec.buildCanonicalArchiveFileName(item.takenAtMillis, item.originalFileName)
-                            val fileRef = uploadOriginalFromZip(target, albumFolderRef, canonicalName, item.mimeType, entry, zf)
-                            val relPath = "${PhotoArchiveCodec.archiveYearFolderName(updatedAlbum.year)}/${updatedAlbum.folderName}/$canonicalName"
+                            val fileRef = uploadOriginalFromZip(target, dateFolderRef, canonicalName, item.mimeType, entry, zf)
+                            val relPath = PhotoArchiveCodec.canonicalDateRelPath(item.takenAtMillis, item.takenDateIso, item.originalFileName)
                             val archived = ArchivedPhotoRecord(
                                 sha256 = item.sha256,
                                 archiveRelPath = relPath,
@@ -742,8 +758,9 @@ internal class PhotoArchiveEngine(
                                 takenAtMillis = item.takenAtMillis,
                                 takenDateIso = item.takenDateIso,
                                 sourceLabel = item.sourceLabel,
-                                albumId = updatedAlbum.id,
-                                albumTitle = updatedAlbum.title,
+                                albumId = curatedAlbum?.id.orEmpty(),
+                                albumTitle = curatedAlbum?.title.orEmpty(),
+                                albumIds = listOfNotNull(curatedAlbum?.id),
                                 latitude = item.latitude,
                                 longitude = item.longitude,
                                 locationLabel = item.locationLabel,
@@ -755,7 +772,9 @@ internal class PhotoArchiveEngine(
                             )
                             archivedPhotos.add(archived)
                             knownHashes.add(item.sha256)
-                            touchedAlbumIds.add(updatedAlbum.id)
+                            if (curatedAlbum != null) {
+                                touchedAlbumIds.add(curatedAlbum.id)
+                            }
                             completedItemIds.add(item.id)
                             archivedCount++
                         } catch (err: Exception) {
@@ -770,10 +789,10 @@ internal class PhotoArchiveEngine(
             }
         }
 
-        // Recompute album date ranges & cover photos for touched albums
+        // Recompute curated album date ranges & pointer lists for touched albums
         for (albumId in touchedAlbumIds) {
             val album = albumsById[albumId] ?: continue
-            val members = archivedPhotos.filter { it.albumId == albumId }.sortedWith(
+            val members = archivedPhotos.filter { albumId in it.allAlbumIds() || it.id in album.photoIds }.sortedWith(
                 compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName },
             )
             if (members.isNotEmpty()) {
@@ -782,8 +801,10 @@ internal class PhotoArchiveEngine(
                 albumsById[albumId] = album.copy(
                     startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
                     endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
+                    photoIds = members.map { it.id },
                     coverPhotoId = album.coverPhotoId.ifBlank { members.first().id },
                     tags = allTags,
+                    isCurated = true,
                     updatedAtMillis = System.currentTimeMillis(),
                 )
             }
@@ -809,7 +830,7 @@ internal class PhotoArchiveEngine(
         )
 
         if (archivedCount > 0 || skips.isNotEmpty()) {
-            onStatus("Writing album.md, album.json, and index.json to Family Archive…")
+            onStatus("Syncing index.json and album collections to Family Archive…")
             pushIndexAndAlbumDocs(index, touchedAlbumIds)
         }
 
@@ -823,9 +844,11 @@ internal class PhotoArchiveEngine(
     }
 
     /**
-     * Updates an archived photo's metadata and optional capture date. When an undated item in
-     * "Needs Date Review" is assigned a real date (YYYY-MM-DD), moves and renames the file in
-     * Google Drive to its proper YYYY/YYYY-MM album folder and syncs index.json + album.md.
+     * Updates an archived photo's metadata and optional capture date. Physical files always live
+     * strictly under `Photos/YYYY/YYYY-MM/` (or `Photos/Needs Date Review/` if undated).
+     * When a date changes, moves and renames the file in Google Drive into the matching date folder
+     * without ever creating synthetic monthly albums. Optional curated album membership is stored
+     * as lightweight pointers in `Albums/`.
      */
     suspend fun updateArchivedPhotoMetadataAndDate(
         photo: ArchivedPhotoRecord,
@@ -834,7 +857,7 @@ internal class PhotoArchiveEngine(
         location: String,
         tags: List<String>,
         people: List<String>,
-        requestedAlbumId: String,
+        requestedAlbumId: String = "",
     ): Result<PhotoArchiveIndex> = withContext(Dispatchers.IO) {
         runCatching {
             val cfg = store.loadConfig()
@@ -852,58 +875,27 @@ internal class PhotoArchiveEngine(
             val finalDateIso = if (parsedMillis > 0L) cleanDateIso else ""
             val finalMillis = if (cleanDateIso == photo.takenDateIso && photo.takenAtMillis > 0L) photo.takenAtMillis else parsedMillis
 
-            val oldAlbum = albumsById[photo.albumId]
-            val userPickedDifferentAlbum = requestedAlbumId.isNotBlank() && requestedAlbumId != photo.albumId
-
-            var destAlbum: PhotoAlbumRecord = when {
-                userPickedDifferentAlbum && albumsById[requestedAlbumId] != null -> albumsById.getValue(requestedAlbumId)
-                (oldAlbum == null || oldAlbum.year <= 0) && finalDateIso.isNotBlank() -> {
-                    val (year, title) = PhotoArchiveCodec.defaultMonthlyAlbumTitle(finalDateIso)
-                    albumsById.values.firstOrNull { it.year == year && it.title.equals(title, ignoreCase = true) }
-                        ?: PhotoAlbumRecord(
-                            title = title,
-                            folderName = PhotoArchiveCodec.buildAlbumFolderName(year, title, finalDateIso),
-                            year = year,
-                            startDateIso = finalDateIso,
-                            endDateIso = finalDateIso,
-                        ).also { albumsById[it.id] = it }
-                }
-                oldAlbum != null -> oldAlbum
-                else -> {
-                    val (year, title) = PhotoArchiveCodec.defaultMonthlyAlbumTitle(finalDateIso)
-                    albumsById.values.firstOrNull { it.year == year && it.title.equals(title, ignoreCase = true) }
-                        ?: PhotoAlbumRecord(
-                            title = title,
-                            folderName = PhotoArchiveCodec.buildAlbumFolderName(year, title, finalDateIso),
-                            year = year,
-                            startDateIso = finalDateIso,
-                            endDateIso = finalDateIso,
-                        ).also { albumsById[it.id] = it }
-                }
-            }
-
             val canonicalName = PhotoArchiveCodec.buildCanonicalArchiveFileName(finalMillis, photo.originalFileName)
+            val targetRelPath = PhotoArchiveCodec.canonicalDateRelPath(finalMillis, finalDateIso, photo.originalFileName)
             var nextRelPath = photo.archiveRelPath
 
-            val folderOrNameChanged = destAlbum.id != photo.albumId ||
-                photo.archiveRelPath.substringAfterLast('/') != canonicalName
+            val dateChanged = finalDateIso != photo.takenDateIso ||
+                (finalDateIso.isNotBlank() && photo.archiveRelPath.contains(PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER, ignoreCase = true))
 
             if (target.isConfigured && target.locationKind == PhotoLocationKind.GOOGLE_DRIVE_FOLDER &&
-                photo.archiveFileRef.isNotBlank() && folderOrNameChanged
+                photo.archiveFileRef.isNotBlank() && dateChanged
             ) {
-                val destFolderRef = ensureAlbumFolder(target, destAlbum)
-                destAlbum = destAlbum.copy(archiveFolderRef = destFolderRef)
-                albumsById[destAlbum.id] = destAlbum
-                val oldFolderRef = oldAlbum?.archiveFolderRef.orEmpty()
+                val destDateFolderRef = ensureDateFolder(target, finalDateIso)
+                val oldLegacyAlbumFolder = albumsById[photo.albumId]?.takeIf { !it.isCurated }?.archiveFolderRef.orEmpty()
                 drive.moveAndRenameFile(
                     fileId = photo.archiveFileRef,
-                    oldParentId = oldFolderRef,
-                    newParentId = destFolderRef,
+                    oldParentId = oldLegacyAlbumFolder,
+                    newParentId = destDateFolderRef,
                     newName = canonicalName,
                 )
-                nextRelPath = "${PhotoArchiveCodec.archiveYearFolderName(destAlbum.year)}/${destAlbum.folderName}/$canonicalName"
-            } else if (destAlbum.id != photo.albumId) {
-                nextRelPath = "${PhotoArchiveCodec.archiveYearFolderName(destAlbum.year)}/${destAlbum.folderName}/$canonicalName"
+                nextRelPath = targetRelPath
+            } else if (dateChanged) {
+                nextRelPath = targetRelPath
             }
 
             val cleanedTags = if (finalDateIso.isNotBlank()) {
@@ -912,6 +904,16 @@ internal class PhotoArchiveEngine(
                 tags
             }
 
+            // Preserve any real curated album memberships, optionally adding requestedAlbumId
+            val existingCuratedIds = photo.allAlbumIds().filter { id -> albumsById[id]?.isCurated == true }
+            val nextCuratedIds = buildList {
+                addAll(existingCuratedIds)
+                if (requestedAlbumId.isNotBlank() && albumsById[requestedAlbumId]?.isCurated == true && requestedAlbumId !in this) {
+                    add(requestedAlbumId)
+                }
+            }
+            val primaryCurated = nextCuratedIds.firstOrNull()?.let { albumsById[it] }
+
             val updatedPhoto = photo.copy(
                 takenAtMillis = finalMillis,
                 takenDateIso = finalDateIso,
@@ -919,33 +921,30 @@ internal class PhotoArchiveEngine(
                 locationLabel = location,
                 tags = cleanedTags,
                 peopleTags = people,
-                albumId = destAlbum.id,
-                albumTitle = destAlbum.title,
+                albumId = primaryCurated?.id.orEmpty(),
+                albumTitle = primaryCurated?.title.orEmpty(),
+                albumIds = nextCuratedIds,
                 archiveRelPath = nextRelPath,
             )
 
             val updatedPhotos = currentIndex.photos.map { if (it.id == photo.id) updatedPhoto else it }
             val touched = linkedSetOf<String>()
-            if (photo.albumId.isNotBlank()) touched.add(photo.albumId)
-            touched.add(destAlbum.id)
+            nextCuratedIds.forEach { touched.add(it) }
 
             for (albumId in touched.toList()) {
                 val alb = albumsById[albumId] ?: continue
-                val members = updatedPhotos.filter { it.albumId == albumId }.sortedWith(
+                if (!alb.isCurated) continue
+                val members = updatedPhotos.filter { albumId in it.allAlbumIds() || it.id in alb.photoIds }.sortedWith(
                     compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName },
                 )
-                if (members.isEmpty() && alb.year <= 0) {
-                    albumsById.remove(albumId)
-                    touched.remove(albumId)
-                } else if (members.isNotEmpty()) {
-                    val dated = members.filter { it.takenDateIso.isNotBlank() }
-                    albumsById[albumId] = alb.copy(
-                        startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
-                        endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
-                        coverPhotoId = if (members.any { it.id == alb.coverPhotoId }) alb.coverPhotoId else members.first().id,
-                        updatedAtMillis = System.currentTimeMillis(),
-                    )
-                }
+                val dated = members.filter { it.takenDateIso.isNotBlank() }
+                albumsById[albumId] = alb.copy(
+                    startDateIso = dated.firstOrNull()?.takenDateIso ?: alb.startDateIso,
+                    endDateIso = dated.lastOrNull()?.takenDateIso ?: alb.endDateIso,
+                    photoIds = members.map { it.id },
+                    coverPhotoId = if (members.any { it.id == alb.coverPhotoId }) alb.coverPhotoId else members.firstOrNull()?.id.orEmpty(),
+                    updatedAtMillis = System.currentTimeMillis(),
+                )
             }
 
             val savedIndex = store.saveIndex(
@@ -962,9 +961,9 @@ internal class PhotoArchiveEngine(
     }
 
     /**
-     * Batch-assigns a real date (YYYY-MM-DD) and optional album title to multiple undated items at once,
-     * moving and renaming every file in Google Drive into the target YYYY/Album folder and syncing
-     * index.json + album.md once at the end.
+     * Batch-assigns a real date (YYYY-MM-DD) to multiple undated items, moving every physical file
+     * in Google Drive into `Photos/YYYY/YYYY-MM/` and optionally adding pointers to a curated album
+     * collection under `Albums/`. Never creates synthetic monthly albums.
      */
     suspend fun batchUpdateUndatedPhotos(
         selectedPhotos: List<ArchivedPhotoRecord>,
@@ -978,58 +977,67 @@ internal class PhotoArchiveEngine(
             val targetMillis = PhotoArchiveCodec.isoDateToEpochMillis(cleanDateIso)
                 ?: error("Use YYYY-MM-DD format, such as 2016-07-04.")
             val targetYear = cleanDateIso.take(4).toInt()
-            val chosenTitle = optionalAlbumTitle.trim().ifBlank {
-                PhotoArchiveCodec.defaultMonthlyAlbumTitle(cleanDateIso).second
-            }
 
             val cfg = store.loadConfig()
             val target = cfg.archiveTarget
             val currentIndex = store.loadIndex()
             val albumsById = currentIndex.albums.associateByTo(LinkedHashMap()) { it.id }
 
-            var destAlbum = albumsById.values.firstOrNull {
-                it.year == targetYear && it.title.equals(chosenTitle, ignoreCase = true)
-            } ?: PhotoAlbumRecord(
-                title = chosenTitle,
-                folderName = PhotoArchiveCodec.buildAlbumFolderName(targetYear, chosenTitle, cleanDateIso),
-                year = targetYear,
-                startDateIso = cleanDateIso,
-                endDateIso = cleanDateIso,
-            ).also { albumsById[it.id] = it }
-
-            if (target.isConfigured && target.locationKind == PhotoLocationKind.GOOGLE_DRIVE_FOLDER) {
-                val destFolderRef = ensureAlbumFolder(target, destAlbum)
-                destAlbum = destAlbum.copy(archiveFolderRef = destFolderRef)
-                albumsById[destAlbum.id] = destAlbum
+            // Only create/attach a curated album if the user explicitly named one
+            val explicitAlbumTitle = optionalAlbumTitle.trim()
+            var curatedAlbum: PhotoAlbumRecord? = if (explicitAlbumTitle.isNotBlank()) {
+                albumsById.values.firstOrNull {
+                    it.isCurated && it.title.equals(explicitAlbumTitle, ignoreCase = true)
+                } ?: PhotoAlbumRecord(
+                    title = explicitAlbumTitle,
+                    folderName = PhotoArchiveCodec.buildAlbumFolderName(targetYear, explicitAlbumTitle, cleanDateIso),
+                    year = targetYear,
+                    startDateIso = cleanDateIso,
+                    endDateIso = cleanDateIso,
+                    isCurated = true,
+                ).also { albumsById[it.id] = it }
+            } else {
+                null
             }
 
-            val touched = linkedSetOf(destAlbum.id)
+            val destDateFolderRef = if (target.isConfigured && target.locationKind == PhotoLocationKind.GOOGLE_DRIVE_FOLDER) {
+                ensureDateFolder(target, cleanDateIso)
+            } else {
+                ""
+            }
+
+            val touched = linkedSetOf<String>()
+            curatedAlbum?.let { touched.add(it.id) }
             val updatedMap = HashMap<String, ArchivedPhotoRecord>(selectedPhotos.size)
             var movedCount = 0
 
             for ((idx, photo) in selectedPhotos.withIndex()) {
                 coroutineContext.ensureActive()
                 onProgress("Dating ${idx + 1} of ${selectedPhotos.size}: ${photo.originalFileName}")
-                val oldAlbum = albumsById[photo.albumId]
-                if (photo.albumId.isNotBlank()) touched.add(photo.albumId)
-
+                val oldLegacyFolder = albumsById[photo.albumId]?.takeIf { !it.isCurated }?.archiveFolderRef.orEmpty()
                 val canonicalName = PhotoArchiveCodec.buildCanonicalArchiveFileName(targetMillis, photo.originalFileName)
                 if (target.isConfigured && target.locationKind == PhotoLocationKind.GOOGLE_DRIVE_FOLDER &&
-                    photo.archiveFileRef.isNotBlank() && destAlbum.archiveFolderRef.isNotBlank()
+                    photo.archiveFileRef.isNotBlank() && destDateFolderRef.isNotBlank()
                 ) {
                     drive.moveAndRenameFile(
                         fileId = photo.archiveFileRef,
-                        oldParentId = oldAlbum?.archiveFolderRef.orEmpty(),
-                        newParentId = destAlbum.archiveFolderRef,
+                        oldParentId = oldLegacyFolder,
+                        newParentId = destDateFolderRef,
                         newName = canonicalName,
                     )
                 }
-                val relPath = "${PhotoArchiveCodec.archiveYearFolderName(destAlbum.year)}/${destAlbum.folderName}/$canonicalName"
+                val relPath = PhotoArchiveCodec.canonicalDateRelPath(targetMillis, cleanDateIso, photo.originalFileName)
+                val nextCuratedIds = buildList {
+                    addAll(photo.allAlbumIds().filter { id -> albumsById[id]?.isCurated == true })
+                    if (curatedAlbum != null && curatedAlbum.id !in this) add(curatedAlbum.id)
+                }
+                val primaryCurated = nextCuratedIds.firstOrNull()?.let { albumsById[it] }
                 updatedMap[photo.id] = photo.copy(
                     takenAtMillis = targetMillis,
                     takenDateIso = cleanDateIso,
-                    albumId = destAlbum.id,
-                    albumTitle = destAlbum.title,
+                    albumId = primaryCurated?.id.orEmpty(),
+                    albumTitle = primaryCurated?.title.orEmpty(),
+                    albumIds = nextCuratedIds,
                     archiveRelPath = relPath,
                     tags = photo.tags.filterNot { it.equals("needs-date-review", ignoreCase = true) },
                 )
@@ -1037,23 +1045,18 @@ internal class PhotoArchiveEngine(
             }
 
             val updatedPhotos = currentIndex.photos.map { updatedMap[it.id] ?: it }
-            for (albumId in touched.toList()) {
-                val alb = albumsById[albumId] ?: continue
-                val members = updatedPhotos.filter { it.albumId == albumId }.sortedWith(
-                    compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName },
+            if (curatedAlbum != null) {
+                val members = updatedPhotos.filter { curatedAlbum.id in it.allAlbumIds() || it.id in curatedAlbum.photoIds }
+                    .sortedWith(compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName })
+                val dated = members.filter { it.takenDateIso.isNotBlank() }
+                albumsById[curatedAlbum.id] = curatedAlbum.copy(
+                    startDateIso = dated.firstOrNull()?.takenDateIso ?: cleanDateIso,
+                    endDateIso = dated.lastOrNull()?.takenDateIso ?: cleanDateIso,
+                    photoIds = members.map { it.id },
+                    coverPhotoId = if (members.any { it.id == curatedAlbum.coverPhotoId }) curatedAlbum.coverPhotoId else members.firstOrNull()?.id.orEmpty(),
+                    isCurated = true,
+                    updatedAtMillis = System.currentTimeMillis(),
                 )
-                if (members.isEmpty() && alb.year <= 0) {
-                    albumsById.remove(albumId)
-                    touched.remove(albumId)
-                } else if (members.isNotEmpty()) {
-                    val dated = members.filter { it.takenDateIso.isNotBlank() }
-                    albumsById[albumId] = alb.copy(
-                        startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
-                        endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
-                        coverPhotoId = if (members.any { it.id == alb.coverPhotoId }) alb.coverPhotoId else members.first().id,
-                        updatedAtMillis = System.currentTimeMillis(),
-                    )
-                }
             }
 
             val savedIndex = store.saveIndex(
@@ -1063,7 +1066,7 @@ internal class PhotoArchiveEngine(
                 ),
             )
             if (target.isConfigured) {
-                onProgress("Syncing index.json and album notes…")
+                onProgress("Syncing index.json and album collections…")
                 pushIndexAndAlbumDocs(savedIndex, touched).getOrThrow()
             }
             savedIndex to movedCount
@@ -1381,13 +1384,11 @@ internal class PhotoArchiveEngine(
                 )
 
                 if (source.mode == PhotoSourceMode.BULK_ARCHIVE) {
-                    val album = resolveOrCreateAlbum(intakeItem, albumsById)
-                    val albumFolderRef = ensureAlbumFolder(archiveTarget, album)
-                    val updatedAlbum = album.copy(archiveFolderRef = albumFolderRef)
-                    albumsById[updatedAlbum.id] = updatedAlbum
+                    val dateFolderRef = ensureDateFolder(archiveTarget, takenDateIso)
+                    val curatedAlbum = resolveCuratedAlbumOrNull(intakeItem, albumsById)
                     val canonicalName = PhotoArchiveCodec.buildCanonicalArchiveFileName(takenAtMillis, fileName)
-                    val fileRef = uploadOriginalFromZip(archiveTarget, albumFolderRef, canonicalName, mimeType, entry, zf)
-                    val relPath = "${PhotoArchiveCodec.archiveYearFolderName(updatedAlbum.year)}/${updatedAlbum.folderName}/$canonicalName"
+                    val fileRef = uploadOriginalFromZip(archiveTarget, dateFolderRef, canonicalName, mimeType, entry, zf)
+                    val relPath = PhotoArchiveCodec.canonicalDateRelPath(takenAtMillis, takenDateIso, fileName)
                     archivedPhotos.add(
                         ArchivedPhotoRecord(
                             sha256 = sha256,
@@ -1400,8 +1401,9 @@ internal class PhotoArchiveEngine(
                             takenAtMillis = takenAtMillis,
                             takenDateIso = takenDateIso,
                             sourceLabel = source.label,
-                            albumId = updatedAlbum.id,
-                            albumTitle = updatedAlbum.title,
+                            albumId = curatedAlbum?.id.orEmpty(),
+                            albumTitle = curatedAlbum?.title.orEmpty(),
+                            albumIds = listOfNotNull(curatedAlbum?.id),
                             latitude = sidecar?.latitude,
                             longitude = sidecar?.longitude,
                             caption = sidecar?.description.orEmpty(),
@@ -1411,7 +1413,9 @@ internal class PhotoArchiveEngine(
                         ),
                     )
                     knownHashes.add(sha256)
-                    touchedAlbumIds.add(updatedAlbum.id)
+                    if (curatedAlbum != null) {
+                        touchedAlbumIds.add(curatedAlbum.id)
+                    }
                     itemsBulkArchived++
                 } else {
                     queue.add(intakeItem)
@@ -1428,7 +1432,7 @@ internal class PhotoArchiveEngine(
         if (itemsBulkArchived > 0) {
             for (albumId in touchedAlbumIds) {
                 val album = albumsById[albumId] ?: continue
-                val members = archivedPhotos.filter { it.albumId == albumId }.sortedWith(
+                val members = archivedPhotos.filter { albumId in it.allAlbumIds() || it.id in album.photoIds }.sortedWith(
                     compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName },
                 )
                 if (members.isNotEmpty()) {
@@ -1436,13 +1440,15 @@ internal class PhotoArchiveEngine(
                     albumsById[albumId] = album.copy(
                         startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
                         endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
+                        photoIds = members.map { it.id },
                         coverPhotoId = album.coverPhotoId.ifBlank { members.first().id },
+                        isCurated = true,
                         updatedAtMillis = System.currentTimeMillis(),
                     )
                 }
             }
             index = store.saveIndex(index.copy(albums = albumsById.values.toList(), photos = archivedPhotos))
-            onStatus("Updating album.md, album.json, and index.json…")
+            onStatus("Updating index.json and album collections…")
             pushIndexAndAlbumDocs(index, touchedAlbumIds)
         }
 
@@ -1616,61 +1622,67 @@ internal class PhotoArchiveEngine(
         return null
     }
 
-    private fun resolveOrCreateAlbum(
+    private fun resolveCuratedAlbumOrNull(
         item: PhotoIntakeItem,
         albumsById: MutableMap<String, PhotoAlbumRecord>,
-    ): PhotoAlbumRecord {
+    ): PhotoAlbumRecord? {
         if (item.assignedAlbumId.isNotBlank()) {
-            albumsById[item.assignedAlbumId]?.let { return it }
+            albumsById[item.assignedAlbumId]?.takeIf { it.isCurated }?.let { return it }
+        }
+        val explicitTitle = item.assignedAlbumTitle.ifBlank {
+            item.suggestedAlbumTitle.ifBlank { item.takeoutAlbumName }
+        }.trim()
+        if (explicitTitle.isBlank() || PhotoArchiveCodec.isAutoMonthlyBucketTitle(explicitTitle)) {
+            return null
         }
         val year = item.takenDateIso.take(4).toIntOrNull()
             ?: if (item.takenAtMillis > 0L) Instant.ofEpochMilli(item.takenAtMillis).atZone(ZoneOffset.UTC).year else 0
-        val explicitTitle = item.assignedAlbumTitle.ifBlank {
-            item.suggestedAlbumTitle.ifBlank { item.takeoutAlbumName }
-        }
-        val chosenTitle = when {
-            year <= 0 && explicitTitle.isNotBlank() && !explicitTitle.equals(PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER, ignoreCase = true) ->
-                "$explicitTitle (Needs Date)"
-            year <= 0 -> PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER
-            explicitTitle.isNotBlank() -> explicitTitle
-            else -> PhotoArchiveCodec.defaultMonthlyAlbumTitle(item.takenDateIso).second
-        }
         albumsById.values.firstOrNull {
-            it.year == year && it.title.equals(chosenTitle, ignoreCase = true)
+            it.isCurated && it.title.equals(explicitTitle, ignoreCase = true)
         }?.let { return it }
 
-        val folderLabel = if (year <= 0) {
-            explicitTitle.takeIf { it.isNotBlank() && !it.equals(PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER, ignoreCase = true) } ?: "Undated"
-        } else {
-            chosenTitle
-        }
         val created = PhotoAlbumRecord(
-            title = chosenTitle,
-            folderName = PhotoArchiveCodec.buildAlbumFolderName(year, folderLabel, item.takenDateIso),
+            title = explicitTitle,
+            folderName = PhotoArchiveCodec.buildAlbumFolderName(year, explicitTitle, item.takenDateIso),
             year = year,
             startDateIso = item.takenDateIso,
             endDateIso = item.takenDateIso,
             locationSummary = item.locationLabel,
-            notesMarkdown = if (year <= 0) "Photos and videos without a verified capture date. Open any item to assign its real date." else "",
-            tags = if (year <= 0) listOf("needs-date-review") else emptyList(),
+            isCurated = true,
         )
         albumsById[created.id] = created
         return created
     }
 
-    private fun ensureAlbumFolder(target: ArchiveStorageTarget, album: PhotoAlbumRecord): String {
-        if (album.archiveFolderRef.isNotBlank()) return album.archiveFolderRef
-        val rootFolderName = PhotoArchiveCodec.archiveYearFolderName(album.year)
+    private fun ensureDateFolder(target: ArchiveStorageTarget, takenDateIso: String): String {
+        val segments = PhotoArchiveCodec.canonicalDateFolderSegments(takenDateIso)
         return when (target.locationKind) {
             PhotoLocationKind.GOOGLE_DRIVE_FOLDER -> {
-                val yearId = drive.findOrCreateFolder(rootFolderName, target.folderRef)
-                drive.findOrCreateFolder(album.folderName, yearId)
+                var parentRef = target.folderRef
+                for (segment in segments) {
+                    parentRef = drive.findOrCreateFolder(segment, parentRef)
+                }
+                parentRef
             }
             PhotoLocationKind.DEVICE_FOLDER -> {
                 val treeUri = Uri.parse(target.folderRef)
+                var parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                for (segment in segments) {
+                    parentDocId = findOrCreateSafFolder(treeUri, parentDocId, segment)
+                }
+                parentDocId
+            }
+        }
+    }
+
+    private fun ensureAlbumsCollectionFolder(target: ArchiveStorageTarget): String {
+        return when (target.locationKind) {
+            PhotoLocationKind.GOOGLE_DRIVE_FOLDER ->
+                drive.findOrCreateFolder(PhotoArchiveCodec.ALBUMS_ROOT_FOLDER, target.folderRef)
+            PhotoLocationKind.DEVICE_FOLDER -> {
+                val treeUri = Uri.parse(target.folderRef)
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                val yearDocId = findOrCreateSafFolder(treeUri, rootDocId, rootFolderName)
-                findOrCreateSafFolder(treeUri, yearDocId, album.folderName)
+                findOrCreateSafFolder(treeUri, rootDocId, PhotoArchiveCodec.ALBUMS_ROOT_FOLDER)
             }
         }
     }

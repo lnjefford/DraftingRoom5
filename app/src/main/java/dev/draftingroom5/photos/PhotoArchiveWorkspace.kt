@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
@@ -115,14 +116,15 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private enum class PhotoTab(val label: String, val icon: ImageVector) {
-    LIBRARY("Library", Icons.Default.PhotoLibrary),
+    PHOTOS("Photos", Icons.Default.PhotoLibrary),
+    ALBUMS("Albums", Icons.Default.CollectionsBookmark),
     MEMORIES("Memories", Icons.Default.AutoAwesome),
     REVIEW("Review", Icons.Default.Checklist),
 }
 
 private enum class ReviewSubMode(val label: String) {
-    TAKEOUT("Takeout Triage"),
     UNDATED("Needs Date"),
+    TAKEOUT("Takeout Triage"),
 }
 
 private data class LightboxRequest(
@@ -150,11 +152,11 @@ internal fun PhotoArchiveWorkspaceScreen(
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
 
-    var activeTab by rememberSaveable { mutableStateOf(PhotoTab.LIBRARY) }
+    var activeTab by rememberSaveable { mutableStateOf(PhotoTab.PHOTOS) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var openAlbumId by rememberSaveable { mutableStateOf<String?>(null) }
     var libraryYearFilter by rememberSaveable { mutableStateOf<Int?>(null) }
-    var reviewSubMode by rememberSaveable { mutableStateOf(ReviewSubMode.TAKEOUT) }
+    var reviewSubMode by rememberSaveable { mutableStateOf(ReviewSubMode.UNDATED) }
 
     var config by remember { mutableStateOf(store.loadConfig()) }
     var archiveIndex by remember { mutableStateOf(store.loadIndex()) }
@@ -172,6 +174,12 @@ internal fun PhotoArchiveWorkspaceScreen(
     var busyMessage by remember { mutableStateOf<String?>(null) }
     var bannerMessage by remember { mutableStateOf<String?>(null) }
     var aiAlbumSuggestions by remember { mutableStateOf<List<AiAlbumSuggestion>>(emptyList()) }
+    var archiveAlbumSuggestions by remember { mutableStateOf<List<AiAlbumSuggestion>>(emptyList()) }
+    var showAiAlbumSuggestionsDialog by remember { mutableStateOf(false) }
+    var showAiPromptAlbumDialog by remember { mutableStateOf(false) }
+    var aiPromptProposal by remember { mutableStateOf<AiAlbumSuggestion?>(null) }
+    var aiPromptBusy by remember { mutableStateOf(false) }
+    var aiDateEstimates by remember { mutableStateOf<Map<String, AiDateEstimate>>(emptyMap()) }
 
     // Search & Ask AI state (top bar, matching Genealogy)
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -183,8 +191,13 @@ internal fun PhotoArchiveWorkspaceScreen(
     var showSharedAppSettings by remember { mutableStateOf(false) }
     var editingIntakeItem by remember { mutableStateOf<PhotoIntakeItem?>(null) }
     var editingArchivedPhoto by remember { mutableStateOf<ArchivedPhotoRecord?>(null) }
+    var editingPhotoPrefillDate by remember { mutableStateOf("") }
     var editingSource by remember { mutableStateOf<PhotoIntakeSource?>(null) }
     var showNewAlbumDialog by remember { mutableStateOf(false) }
+    var pendingAddToAlbumPhotos by remember { mutableStateOf<List<ArchivedPhotoRecord>>(emptyList()) }
+    var pendingBatchDatePhotos by remember { mutableStateOf<List<ArchivedPhotoRecord>>(emptyList()) }
+    var showAddPhotosToOpenAlbum by remember { mutableStateOf(false) }
+    var confirmDeleteAlbum by remember { mutableStateOf<PhotoAlbumRecord?>(null) }
     var showArchiveTargetDialog by remember { mutableStateOf(false) }
     var showTakeoutGuideDialog by remember { mutableStateOf(false) }
     var pendingLocalZipSourceId by remember { mutableStateOf<String?>(null) }
@@ -323,6 +336,28 @@ internal fun PhotoArchiveWorkspaceScreen(
                         }
                     },
                     actions = {
+                        if (!settingsOpen && openAlbum == null) {
+                            IconButton(
+                                enabled = busyMessage == null,
+                                onClick = {
+                                    scope.launch {
+                                        busyMessage = "Syncing Family Archive index.json…"
+                                        val res = engine.syncIndexFromArchive()
+                                        busyMessage = null
+                                        reloadAll()
+                                        bannerMessage = res.fold(
+                                            onSuccess = {
+                                                val word = if (it.photos.size == 1) "item" else "items"
+                                                "Synced %,d archived $word.".format(Locale.US, it.photos.size)
+                                            },
+                                            onFailure = { it.message ?: "Sync failed." },
+                                        )
+                                    }
+                                },
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Sync archive", tint = PhotoMuted)
+                            }
+                        }
                         if (!settingsOpen) {
                             IconButton(onClick = { settingsOpen = true }) {
                                 Icon(Icons.Default.Settings, contentDescription = "Photos settings", tint = PhotoMuted)
@@ -485,23 +520,39 @@ internal fun PhotoArchiveWorkspaceScreen(
                     )
 
                     openAlbum != null -> {
-                        val albumPhotos = remember(archiveIndex.photos, openAlbum.id) {
-                            archiveIndex.photos.filter { it.albumId == openAlbum.id }
-                                .sortedWith(compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName })
+                        val albumPhotos = remember(archiveIndex.photos, openAlbum.id, openAlbum.photoIds) {
+                            archiveIndex.photosInAlbum(openAlbum)
                         }
                         AlbumDetailScreen(
                             album = openAlbum,
                             photos = albumPhotos,
                             hasGeminiKey = hasGeminiKey,
                             busy = busyMessage != null,
+                            onAddPhotos = { showAddPhotosToOpenAlbum = true },
+                            onRemovePhotoFromAlbum = { photo ->
+                                scope.launch {
+                                    busyMessage = "Removing from ${openAlbum.title}…"
+                                    val nextIndex = store.saveIndex(
+                                        archiveIndex.removePhotosFromAlbum(openAlbum.id, listOf(photo.id)),
+                                    )
+                                    archiveIndex = nextIndex
+                                    if (config.archiveTarget.isConfigured) {
+                                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(openAlbum.id))
+                                    }
+                                    busyMessage = null
+                                    bannerMessage = "Removed ${photo.originalFileName} from ${openAlbum.title} (original stays in Photos/)."
+                                }
+                            },
+                            onDeleteAlbum = { confirmDeleteAlbum = openAlbum },
                             onSaveNotesAndMeta = { title, location, tags, notes ->
                                 scope.launch {
-                                    busyMessage = "Saving album.md and album.json…"
+                                    busyMessage = "Saving album collection to Albums/…"
                                     val updatedAlbum = openAlbum.copy(
                                         title = title.trim().ifBlank { openAlbum.title },
                                         locationSummary = location.trim(),
                                         tags = tags,
                                         notesMarkdown = notes,
+                                        isCurated = true,
                                         updatedAtMillis = System.currentTimeMillis(),
                                     )
                                     val nextIndex = store.saveIndex(
@@ -518,14 +569,14 @@ internal fun PhotoArchiveWorkspaceScreen(
                                     } else Result.success(Unit)
                                     busyMessage = null
                                     bannerMessage = syncRes.fold(
-                                        onSuccess = { "Saved album notes and synced album.md to Family Archive." },
+                                        onSuccess = { "Saved album notes and synced to Albums/ in Family Archive." },
                                         onFailure = { "Saved locally. Sync error: ${it.message}" },
                                     )
                                 }
                             },
                             onAiDraftNotes = { quickNotes, onDrafted ->
                                 scope.launch {
-                                    busyMessage = "AI drafting album.md notes…"
+                                    busyMessage = "AI drafting album story notes…"
                                     val (draft, usedGemini) = PhotoAiAssistant.draftAlbumNotes(context, openAlbum, albumPhotos, quickNotes)
                                     busyMessage = null
                                     onDrafted(draft)
@@ -547,16 +598,14 @@ internal fun PhotoArchiveWorkspaceScreen(
                                     var tagged = 0
                                     for ((idx, photo) in members.take(20).withIndex()) {
                                         busyMessage = "AI tagging ${idx + 1} of ${minOf(members.size, 20)}: ${photo.originalFileName}"
-                                        // Ensure a thumbnail exists for Gemini visual tagging if needed
-                                        val localThumb = store.thumbFileFor(photo.sha256).takeIf { it.exists() && it.length() > 0L }?.absolutePath
-                                            ?: photo.cachedThumbPath
+                                        val localThumb = PhotoThumbnailLoader.ensureDiskThumbnail(context, photo)?.absolutePath.orEmpty()
                                         val analysis = PhotoAiAssistant.analyzePhoto(
                                             context = context,
                                             thumbPath = localThumb,
                                             takenDateIso = photo.takenDateIso,
                                             locationLabel = photo.locationLabel,
                                             existingCaption = photo.caption,
-                                            takeoutAlbumName = photo.albumTitle,
+                                            takeoutAlbumName = openAlbum.title,
                                         )
                                         val pos = updatedList.indexOfFirst { it.id == photo.id }
                                         if (pos >= 0) {
@@ -572,7 +621,7 @@ internal fun PhotoArchiveWorkspaceScreen(
                                     val nextIndex = store.saveIndex(archiveIndex.copy(photos = updatedList))
                                     archiveIndex = nextIndex
                                     if (config.archiveTarget.isConfigured) {
-                                        busyMessage = "Syncing AI tags to album.md and index.json…"
+                                        busyMessage = "Syncing AI tags to Albums/ and index.json…"
                                         engine.pushIndexAndAlbumDocs(nextIndex, setOf(openAlbum.id))
                                     }
                                     busyMessage = null
@@ -580,7 +629,10 @@ internal fun PhotoArchiveWorkspaceScreen(
                                 }
                             },
                             onOpenLightbox = { idx -> lightboxRequest = LightboxRequest(albumPhotos, idx) },
-                            onEditPhoto = { editingArchivedPhoto = it },
+                            onEditPhoto = { photo ->
+                                editingPhotoPrefillDate = ""
+                                editingArchivedPhoto = photo
+                            },
                         )
                     }
 
@@ -636,7 +688,7 @@ internal fun PhotoArchiveWorkspaceScreen(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                                    .padding(horizontal = 14.dp, vertical = 4.dp)
                                     .border(1.dp, PhotoBorder, RoundedCornerShape(999.dp)),
                             )
                         }
@@ -657,12 +709,18 @@ internal fun PhotoArchiveWorkspaceScreen(
                             )
                         } else {
                             when (activeTab) {
-                                PhotoTab.LIBRARY -> LibraryTabContent(
+                                PhotoTab.PHOTOS -> PhotosTimelineTabContent(
                                     index = archiveIndex,
                                     selectedYear = libraryYearFilter,
+                                    undatedCount = undatedPhotos.size,
                                     onSelectYear = { libraryYearFilter = it },
-                                    onOpenAlbum = { openAlbumId = it },
-                                    onNewAlbum = { showNewAlbumDialog = true },
+                                    onOpenUndatedReview = {
+                                        reviewSubMode = ReviewSubMode.UNDATED
+                                        activeTab = PhotoTab.REVIEW
+                                    },
+                                    onOpenLightbox = { list, idx -> lightboxRequest = LightboxRequest(list, idx) },
+                                    onAddSelectionToAlbum = { selected -> pendingAddToAlbumPhotos = selected },
+                                    onBatchDateSelection = { selected -> pendingBatchDatePhotos = selected },
                                     onOpenSettings = { settingsOpen = true },
                                     onSyncArchive = {
                                         scope.launch {
@@ -681,13 +739,34 @@ internal fun PhotoArchiveWorkspaceScreen(
                                     },
                                 )
 
+                                PhotoTab.ALBUMS -> AlbumsGridTabContent(
+                                    index = archiveIndex,
+                                    hasGeminiKey = hasGeminiKey,
+                                    busy = busyMessage != null,
+                                    onOpenAlbum = { openAlbumId = it },
+                                    onNewAlbum = { showNewAlbumDialog = true },
+                                    onAiSuggestAlbums = {
+                                        scope.launch {
+                                            busyMessage = "Finding standout trips, holidays, and events with AI…"
+                                            val ideas = PhotoAiAssistant.suggestCuratedArchiveAlbums(context, archiveIndex)
+                                            archiveAlbumSuggestions = ideas
+                                            busyMessage = null
+                                            showAiAlbumSuggestionsDialog = true
+                                        }
+                                    },
+                                    onAiPromptAlbum = {
+                                        aiPromptProposal = null
+                                        showAiPromptAlbumDialog = true
+                                    },
+                                )
+
                                 PhotoTab.MEMORIES -> MemoriesTabContent(
                                     index = archiveIndex,
                                     onOpenLightbox = { list, idx -> lightboxRequest = LightboxRequest(list, idx) },
                                     onOpenGenealogyPerson = onOpenGenealogyPerson,
                                     onJumpToYear = { year ->
                                         libraryYearFilter = year
-                                        activeTab = PhotoTab.LIBRARY
+                                        activeTab = PhotoTab.PHOTOS
                                     },
                                 )
 
@@ -696,9 +775,103 @@ internal fun PhotoArchiveWorkspaceScreen(
                                     onSelectSubMode = { reviewSubMode = it },
                                     intakeQueue = intakeQueue,
                                     undatedPhotos = undatedPhotos,
+                                    aiDateEstimates = aiDateEstimates,
+                                    hasGeminiKey = hasGeminiKey,
                                     sources = config.sources,
                                     suggestions = aiAlbumSuggestions,
                                     busy = busyMessage != null,
+                                    onEstimateBatchWithAi = { batch ->
+                                        scope.launch {
+                                            val nextMap = aiDateEstimates.toMutableMap()
+                                            var found = 0
+                                            for ((idx, photo) in batch.withIndex()) {
+                                                busyMessage = "AI Date Detective ${idx + 1} of ${batch.size}: ${photo.originalFileName}"
+                                                val est = PhotoAiAssistant.estimateUndatedPhotoDate(context, photo, archiveIndex)
+                                                if (est != null) {
+                                                    nextMap[photo.id] = est
+                                                    aiDateEstimates = nextMap.toMap()
+                                                    found++
+                                                }
+                                            }
+                                            busyMessage = null
+                                            bannerMessage = if (found > 0) {
+                                                "AI Date Detective estimated dates for $found of ${batch.size} ${if (batch.size == 1) "photo" else "photos"}."
+                                            } else {
+                                                "No strong date clues found for those items. Try opening them to set dates manually."
+                                            }
+                                        }
+                                    },
+                                    onEstimateSingleWithAi = { photo ->
+                                        scope.launch {
+                                            busyMessage = "AI Date Detective analyzing ${photo.originalFileName}…"
+                                            val est = PhotoAiAssistant.estimateUndatedPhotoDate(context, photo, archiveIndex)
+                                            busyMessage = null
+                                            if (est != null) {
+                                                aiDateEstimates = aiDateEstimates + (photo.id to est)
+                                            } else {
+                                                bannerMessage = "Could not estimate a date for ${photo.originalFileName}."
+                                            }
+                                        }
+                                    },
+                                    onAcceptSingleEstimate = { photo, est ->
+                                        scope.launch {
+                                            busyMessage = "Applying ${est.suggestedDateIso} to ${photo.originalFileName}…"
+                                            val mergedTags = (photo.tags + est.suggestedTags).distinct()
+                                            val mergedCaption = photo.caption.ifBlank { est.suggestedCaption }
+                                            val res = engine.updateArchivedPhotoMetadataAndDate(
+                                                photo = photo,
+                                                newTakenDateIso = est.suggestedDateIso,
+                                                caption = mergedCaption,
+                                                location = photo.locationLabel,
+                                                tags = mergedTags,
+                                                people = photo.peopleTags,
+                                                requestedAlbumId = "",
+                                            )
+                                            busyMessage = null
+                                            res.fold(
+                                                onSuccess = { nextIndex ->
+                                                    archiveIndex = nextIndex
+                                                    aiDateEstimates = aiDateEstimates - photo.id
+                                                    bannerMessage = "Dated ${photo.originalFileName} to ${est.suggestedDateIso} and moved to Photos/."
+                                                },
+                                                onFailure = { err ->
+                                                    bannerMessage = err.message ?: "Could not apply date."
+                                                },
+                                            )
+                                        }
+                                    },
+                                    onAcceptHighConfidenceAll = { pairs ->
+                                        scope.launch {
+                                            var applied = 0
+                                            var current = archiveIndex
+                                            for ((idx, pair) in pairs.withIndex()) {
+                                                val (photo, est) = pair
+                                                busyMessage = "Applying ${idx + 1} of ${pairs.size}: ${photo.originalFileName} -> ${est.suggestedDateIso}"
+                                                val res = engine.updateArchivedPhotoMetadataAndDate(
+                                                    photo = photo,
+                                                    newTakenDateIso = est.suggestedDateIso,
+                                                    caption = photo.caption.ifBlank { est.suggestedCaption },
+                                                    location = photo.locationLabel,
+                                                    tags = (photo.tags + est.suggestedTags).distinct(),
+                                                    people = photo.peopleTags,
+                                                    requestedAlbumId = "",
+                                                )
+                                                res.onSuccess {
+                                                    current = it
+                                                    archiveIndex = it
+                                                    aiDateEstimates = aiDateEstimates - photo.id
+                                                    applied++
+                                                }
+                                            }
+                                            busyMessage = null
+                                            val word = if (applied == 1) "photo" else "photos"
+                                            bannerMessage = "Applied AI dates to $applied high-confidence $word."
+                                        }
+                                    },
+                                    onEditPhotoWithSuggestedDate = { photo, prefill ->
+                                        editingPhotoPrefillDate = prefill
+                                        editingArchivedPhoto = photo
+                                    },
                                     onScanAllSources = {
                                         scope.launch {
                                             val configured = config.sources.filter { it.isConfigured }
@@ -831,6 +1004,7 @@ internal fun PhotoArchiveWorkspaceScreen(
             onDismiss = { lightboxRequest = null },
             onEditPhoto = { photo ->
                 lightboxRequest = null
+                editingPhotoPrefillDate = ""
                 editingArchivedPhoto = photo
             },
             onStatusMessage = { msg -> bannerMessage = msg },
@@ -843,13 +1017,257 @@ internal fun PhotoArchiveWorkspaceScreen(
         }
     }
 
+    if (pendingAddToAlbumPhotos.isNotEmpty()) {
+        val targetPhotos = pendingAddToAlbumPhotos
+        AddToAlbumPickerDialog(
+            selectedCount = targetPhotos.size,
+            curatedAlbums = archiveIndex.curatedAlbums(),
+            onDismiss = { pendingAddToAlbumPhotos = emptyList() },
+            onPickExistingAlbum = { album ->
+                pendingAddToAlbumPhotos = emptyList()
+                scope.launch {
+                    busyMessage = "Adding to ${album.title}…"
+                    val nextIndex = store.saveIndex(
+                        archiveIndex.addPhotosToAlbum(album.id, targetPhotos.map { it.id }),
+                    )
+                    archiveIndex = nextIndex
+                    if (config.archiveTarget.isConfigured) {
+                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(album.id))
+                    }
+                    busyMessage = null
+                    val word = if (targetPhotos.size == 1) "photo" else "photos"
+                    bannerMessage = "Added ${targetPhotos.size} $word to \"${album.title}\"."
+                }
+            },
+            onCreateAndAddAlbum = { newTitle ->
+                pendingAddToAlbumPhotos = emptyList()
+                scope.launch {
+                    busyMessage = "Creating album \"$newTitle\"…"
+                    val dated = targetPhotos.filter { it.takenDateIso.isNotBlank() }.sortedBy { it.takenAtMillis }
+                    val year = dated.firstOrNull()?.takenDateIso?.take(4)?.toIntOrNull() ?: LocalDate.now().year
+                    val created = PhotoAlbumRecord(
+                        title = newTitle,
+                        folderName = PhotoArchiveCodec.buildAlbumFolderName(year, newTitle, dated.firstOrNull()?.takenDateIso.orEmpty()),
+                        year = year,
+                        startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+                        endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
+                        isCurated = true,
+                    )
+                    val withAlbum = archiveIndex.copy(albums = archiveIndex.albums + created)
+                    val nextIndex = store.saveIndex(withAlbum.addPhotosToAlbum(created.id, targetPhotos.map { it.id }))
+                    archiveIndex = nextIndex
+                    if (config.archiveTarget.isConfigured) {
+                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(created.id))
+                    }
+                    busyMessage = null
+                    bannerMessage = "Created album \"$newTitle\" with ${targetPhotos.size} ${if (targetPhotos.size == 1) "item" else "items"}."
+                }
+            },
+        )
+    }
+
+    if (pendingBatchDatePhotos.isNotEmpty()) {
+        val targetPhotos = pendingBatchDatePhotos
+        var dateInput by remember(targetPhotos) { mutableStateOf(targetPhotos.firstOrNull()?.takenDateIso.orEmpty()) }
+        val valid = dateInput.isNotBlank() && PhotoArchiveCodec.parseStartDate(dateInput) != null
+        AlertDialog(
+            onDismissRequest = { pendingBatchDatePhotos = emptyList() },
+            title = { Text("Set Date for ${targetPhotos.size} ${if (targetPhotos.size == 1) "Photo" else "Photos"}") },
+            text = {
+                OutlinedTextField(
+                    value = dateInput,
+                    onValueChange = { dateInput = it },
+                    label = { Text("Capture date (YYYY-MM-DD)") },
+                    isError = dateInput.isNotBlank() && !valid,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = valid,
+                    onClick = {
+                        pendingBatchDatePhotos = emptyList()
+                        scope.launch {
+                            busyMessage = "Updating capture date…"
+                            val res = engine.batchUpdateUndatedPhotos(
+                                selectedPhotos = targetPhotos,
+                                newTakenDateIso = dateInput.trim(),
+                                optionalAlbumTitle = "",
+                                onProgress = { msg -> busyMessage = msg },
+                            )
+                            busyMessage = null
+                            res.fold(
+                                onSuccess = { (nextIndex, moved) ->
+                                    archiveIndex = nextIndex
+                                    bannerMessage = "Updated date to ${dateInput.trim()} for $moved ${if (moved == 1) "item" else "items"}."
+                                },
+                                onFailure = { err -> bannerMessage = err.message ?: "Date update failed." },
+                            )
+                        }
+                    },
+                ) { Text("Apply Date") }
+            },
+            dismissButton = { TextButton(onClick = { pendingBatchDatePhotos = emptyList() }) { Text("Cancel") } },
+        )
+    }
+
+    if (showAddPhotosToOpenAlbum && openAlbum != null) {
+        val existingIds = remember(archiveIndex.photos, openAlbum.id, openAlbum.photoIds) {
+            archiveIndex.photosInAlbum(openAlbum).mapTo(HashSet()) { it.id }
+        }
+        PhotoPickerForAlbumDialog(
+            albumTitle = openAlbum.title,
+            allPhotos = archiveIndex.photos,
+            alreadyInAlbumIds = existingIds,
+            onDismiss = { showAddPhotosToOpenAlbum = false },
+            onAddPhotos = { pickedIds ->
+                showAddPhotosToOpenAlbum = false
+                scope.launch {
+                    busyMessage = "Adding ${pickedIds.size} ${if (pickedIds.size == 1) "photo" else "photos"} to ${openAlbum.title}…"
+                    val nextIndex = store.saveIndex(archiveIndex.addPhotosToAlbum(openAlbum.id, pickedIds))
+                    archiveIndex = nextIndex
+                    if (config.archiveTarget.isConfigured) {
+                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(openAlbum.id))
+                    }
+                    busyMessage = null
+                    bannerMessage = "Added ${pickedIds.size} ${if (pickedIds.size == 1) "item" else "items"} to ${openAlbum.title}."
+                }
+            },
+        )
+    }
+
+    confirmDeleteAlbum?.let { albumToDelete ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteAlbum = null },
+            title = { Text("Delete \"${albumToDelete.title}\"?") },
+            text = {
+                Text(
+                    "This deletes only the album collection. Every photo and video stays safely organized by date in Photos/.",
+                    color = PhotoMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmDeleteAlbum = null
+                        openAlbumId = null
+                        scope.launch {
+                            busyMessage = "Removing album collection…"
+                            val nextIndex = store.saveIndex(archiveIndex.deleteAlbumCollection(albumToDelete.id))
+                            archiveIndex = nextIndex
+                            if (config.archiveTarget.isConfigured) {
+                                engine.pushIndexAndAlbumDocs(nextIndex, emptySet())
+                            }
+                            busyMessage = null
+                            bannerMessage = "Deleted album \"${albumToDelete.title}\" (photos kept in Photos/)."
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PhotoRose, contentColor = PhotoBg),
+                ) { Text("Delete Album") }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteAlbum = null }) { Text("Cancel") } },
+        )
+    }
+
+    if (showAiAlbumSuggestionsDialog) {
+        val photosById = remember(archiveIndex.photos) { archiveIndex.photos.associateBy { it.id } }
+        AiAlbumSuggestionsDialog(
+            suggestions = archiveAlbumSuggestions,
+            photosById = photosById,
+            onDismiss = { showAiAlbumSuggestionsDialog = false },
+            onCreateFromSuggestion = { sug, chosenTitle ->
+                scope.launch {
+                    busyMessage = "Creating album \"$chosenTitle\"…"
+                    val members = sug.itemIds.mapNotNull { photosById[it] }.sortedBy { it.takenAtMillis }
+                    val dated = members.filter { it.takenDateIso.isNotBlank() }
+                    val year = dated.firstOrNull()?.takenDateIso?.take(4)?.toIntOrNull() ?: LocalDate.now().year
+                    val created = PhotoAlbumRecord(
+                        title = chosenTitle,
+                        folderName = PhotoArchiveCodec.buildAlbumFolderName(year, chosenTitle, dated.firstOrNull()?.takenDateIso.orEmpty()),
+                        year = year,
+                        startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+                        endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
+                        locationSummary = sug.locationHint,
+                        notesMarkdown = sug.summary,
+                        tags = sug.tags,
+                        isCurated = true,
+                    )
+                    val withAlbum = archiveIndex.copy(albums = archiveIndex.albums + created)
+                    val nextIndex = store.saveIndex(withAlbum.addPhotosToAlbum(created.id, sug.itemIds))
+                    archiveIndex = nextIndex
+                    archiveAlbumSuggestions = archiveAlbumSuggestions.filterNot { it.id == sug.id }
+                    if (config.archiveTarget.isConfigured) {
+                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(created.id))
+                    }
+                    busyMessage = null
+                    bannerMessage = "Created album \"$chosenTitle\" (${sug.itemIds.size} ${if (sug.itemIds.size == 1) "item" else "items"})."
+                }
+            },
+        )
+    }
+
+    if (showAiPromptAlbumDialog) {
+        val photosById = remember(archiveIndex.photos) { archiveIndex.photos.associateBy { it.id } }
+        AiPromptAlbumDialog(
+            photosById = photosById,
+            busy = aiPromptBusy,
+            proposal = aiPromptProposal,
+            onRunPrompt = { promptText ->
+                scope.launch {
+                    aiPromptBusy = true
+                    aiPromptProposal = PhotoAiAssistant.createAlbumFromPrompt(context, archiveIndex, promptText)
+                    aiPromptBusy = false
+                    if (aiPromptProposal == null) {
+                        bannerMessage = "No photos matched \"$promptText\". Try another year, season, holiday, or keyword."
+                    }
+                }
+            },
+            onDismiss = {
+                showAiPromptAlbumDialog = false
+                aiPromptProposal = null
+            },
+            onCreateAlbum = { title, summary, location, tags, photoIds ->
+                showAiPromptAlbumDialog = false
+                aiPromptProposal = null
+                scope.launch {
+                    busyMessage = "Creating album \"$title\"…"
+                    val members = photoIds.mapNotNull { photosById[it] }.sortedBy { it.takenAtMillis }
+                    val dated = members.filter { it.takenDateIso.isNotBlank() }
+                    val year = dated.firstOrNull()?.takenDateIso?.take(4)?.toIntOrNull() ?: LocalDate.now().year
+                    val created = PhotoAlbumRecord(
+                        title = title,
+                        folderName = PhotoArchiveCodec.buildAlbumFolderName(year, title, dated.firstOrNull()?.takenDateIso.orEmpty()),
+                        year = year,
+                        startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+                        endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
+                        locationSummary = location,
+                        notesMarkdown = summary,
+                        tags = tags,
+                        isCurated = true,
+                    )
+                    val withAlbum = archiveIndex.copy(albums = archiveIndex.albums + created)
+                    val nextIndex = store.saveIndex(withAlbum.addPhotosToAlbum(created.id, photoIds))
+                    archiveIndex = nextIndex
+                    openAlbumId = created.id
+                    if (config.archiveTarget.isConfigured) {
+                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(created.id))
+                    }
+                    busyMessage = null
+                    bannerMessage = "Created album \"$title\" with ${photoIds.size} ${if (photoIds.size == 1) "item" else "items"}."
+                }
+            },
+        )
+    }
+
     editingIntakeItem?.let { item ->
         IntakeItemEditorDialog(
             item = item,
-            existingAlbums = archiveIndex.albums,
+            existingAlbums = archiveIndex.curatedAlbums(),
             onDismiss = { editingIntakeItem = null },
             onSave = { albumTitle, caption, location, tags ->
-                val matched = archiveIndex.albums.firstOrNull { it.title.equals(albumTitle, ignoreCase = true) }
+                val matched = archiveIndex.curatedAlbums().firstOrNull { it.title.equals(albumTitle, ignoreCase = true) }
                 intakeQueue = store.saveIntakeQueue(
                     intakeQueue.map { cur ->
                         if (cur.id == item.id) {
@@ -872,8 +1290,12 @@ internal fun PhotoArchiveWorkspaceScreen(
     editingArchivedPhoto?.let { photo ->
         ArchivedPhotoEditorDialog(
             photo = photo,
-            albums = archiveIndex.albums,
-            onDismiss = { editingArchivedPhoto = null },
+            initialDateOverride = editingPhotoPrefillDate,
+            albums = archiveIndex.curatedAlbums(),
+            onDismiss = {
+                editingArchivedPhoto = null
+                editingPhotoPrefillDate = ""
+            },
             onSave = { takenDateIso, caption, location, tags, people, newAlbumId ->
                 scope.launch {
                     busyMessage = if (takenDateIso != photo.takenDateIso && takenDateIso.isNotBlank()) {
@@ -894,12 +1316,14 @@ internal fun PhotoArchiveWorkspaceScreen(
                     res.fold(
                         onSuccess = { nextIndex ->
                             archiveIndex = nextIndex
+                            aiDateEstimates = aiDateEstimates - photo.id
                             if (openAlbumId != null && nextIndex.albums.none { it.id == openAlbumId }) {
                                 openAlbumId = null
                             }
                             editingArchivedPhoto = null
+                            editingPhotoPrefillDate = ""
                             bannerMessage = if (takenDateIso != photo.takenDateIso && takenDateIso.isNotBlank()) {
-                                "Dated ${photo.originalFileName} to $takenDateIso and synced archive."
+                                "Dated ${photo.originalFileName} to $takenDateIso and moved to Photos/."
                             } else {
                                 "Updated metadata for ${photo.originalFileName}."
                             }
@@ -945,6 +1369,7 @@ internal fun PhotoArchiveWorkspaceScreen(
                     year = year,
                     locationSummary = location,
                     notesMarkdown = notes,
+                    isCurated = true,
                 )
                 val nextIndex = store.saveIndex(archiveIndex.copy(albums = archiveIndex.albums + created))
                 archiveIndex = nextIndex
@@ -989,174 +1414,7 @@ internal fun PhotoArchiveWorkspaceScreen(
     }
 }
 
-// ── Tab 1: Library (Albums by Year + Visual Album Detail Grid) ────────────────
-
-@Composable
-private fun LibraryTabContent(
-    index: PhotoArchiveIndex,
-    selectedYear: Int?,
-    onSelectYear: (Int?) -> Unit,
-    onOpenAlbum: (String) -> Unit,
-    onNewAlbum: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onSyncArchive: () -> Unit,
-) {
-    val availableYears = remember(index.albums) {
-        index.albums.map { it.year }.distinct().sortedWith(compareBy<Int> { if (it <= 0) 0 else 1 }.thenByDescending { it })
-    }
-    val sortedAlbums = remember(index.albums, selectedYear) {
-        index.albums
-            .filter { selectedYear == null || it.year == selectedYear }
-            .sortedWith(
-                compareBy<PhotoAlbumRecord> { if (it.year <= 0) 0 else 1 }
-                    .thenByDescending { it.year }
-                    .thenByDescending { it.startDateIso }
-                    .thenBy { it.title },
-            )
-    }
-    val countsByAlbum = remember(index.photos) { index.photos.groupingBy { it.albumId }.eachCount() }
-    val photoById = remember(index.photos) { index.photos.associateBy { it.id } }
-    val firstPhotoByAlbum = remember(index.photos) { index.photos.groupBy { it.albumId }.mapValues { it.value.firstOrNull() } }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    Text("Family Archive", fontWeight = FontWeight.Bold, color = PhotoIvory)
-                    Text(
-                        "${index.albums.size} ${if (index.albums.size == 1) "album" else "albums"} · %,d ${if (index.photos.size == 1) "item" else "items"}"
-                            .format(Locale.US, index.photos.size),
-                        color = PhotoMuted,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onSyncArchive) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Sync")
-                    }
-                    Button(
-                        onClick = onNewAlbum,
-                        colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Album")
-                    }
-                }
-            }
-        }
-
-        if (availableYears.size > 1) {
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    FilterChip(
-                        selected = selectedYear == null,
-                        onClick = { onSelectYear(null) },
-                        label = { Text("All Years") },
-                    )
-                    availableYears.forEach { year ->
-                        FilterChip(
-                            selected = selectedYear == year,
-                            onClick = { onSelectYear(if (selectedYear == year) null else year) },
-                            label = { Text(if (year <= 0) "Needs Date" else year.toString()) },
-                        )
-                    }
-                }
-            }
-        }
-
-        if (sortedAlbums.isEmpty()) {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(PhotoSurface)
-                        .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
-                        .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text("No archived albums yet", fontWeight = FontWeight.Bold, color = PhotoIvory)
-                    Text(
-                        "Connect your Family Archive folder in Photos settings and tap Sync to load your albums, or import new photos from Google Takeout.",
-                        color = PhotoMuted,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    OutlinedButton(onClick = onOpenSettings) { Text("Open Photos Settings") }
-                }
-            }
-        } else {
-            items(sortedAlbums, key = { it.id }) { album ->
-                val count = countsByAlbum[album.id] ?: 0
-                val isNeedsReview = album.year <= 0
-                val cover = photoById[album.coverPhotoId] ?: firstPhotoByAlbum[album.id]
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(PhotoSurface)
-                        .border(
-                            width = if (isNeedsReview) 1.5.dp else 1.dp,
-                            color = if (isNeedsReview) PhotoAmber.copy(alpha = 0.7f) else PhotoBorder,
-                            shape = RoundedCornerShape(14.dp),
-                        )
-                        .clickable { onOpenAlbum(album.id) }
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    PhotoThumbBox(
-                        thumbPath = cover?.cachedThumbPath.orEmpty(),
-                        mediaType = cover?.mediaType ?: PhotoMediaType.PHOTO,
-                        fileRef = cover?.archiveFileRef.orEmpty(),
-                        sha256 = cover?.sha256.orEmpty(),
-                        modifier = Modifier.size(68.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            album.title,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isNeedsReview) PhotoAmber else PhotoIvory,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val dateInfo = PhotoArchiveCodec.formatAlbumDateLabel(album)
-                        Text(
-                            "$count ${if (count == 1) "item" else "items"} · $dateInfo",
-                            color = PhotoMuted,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        if (album.notesMarkdown.isNotBlank()) {
-                            Text(
-                                album.notesMarkdown.lines().firstOrNull { it.isNotBlank() }.orEmpty(),
-                                color = PhotoIvory.copy(alpha = 0.8f),
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = PhotoMuted)
-                }
-            }
-        }
-    }
-}
+// ── Album Detail Screen (Curated Collection View) ────────────────────────────
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
@@ -1165,6 +1423,9 @@ private fun AlbumDetailScreen(
     photos: List<ArchivedPhotoRecord>,
     hasGeminiKey: Boolean,
     busy: Boolean,
+    onAddPhotos: () -> Unit,
+    onRemovePhotoFromAlbum: (ArchivedPhotoRecord) -> Unit,
+    onDeleteAlbum: () -> Unit,
     onSaveNotesAndMeta: (title: String, location: String, tags: List<String>, notes: String) -> Unit,
     onAiDraftNotes: (quickNotes: String, onDrafted: (String) -> Unit) -> Unit,
     onAiTagAlbumPhotos: () -> Unit,
@@ -1172,6 +1433,7 @@ private fun AlbumDetailScreen(
     onEditPhoto: (ArchivedPhotoRecord) -> Unit,
 ) {
     var notesExpanded by remember(album.id) { mutableStateOf(false) }
+    var manageMode by remember(album.id) { mutableStateOf(false) }
     var title by remember(album.id) { mutableStateOf(album.title) }
     var location by remember(album.id) { mutableStateOf(album.locationSummary) }
     var tagsText by remember(album.id) { mutableStateOf(album.tags.joinToString(", ")) }
@@ -1181,38 +1443,65 @@ private fun AlbumDetailScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         item {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .clip(RoundedCornerShape(16.dp))
                     .background(PhotoSurface)
-                    .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
+                    .border(1.dp, PhotoBorder, RoundedCornerShape(16.dp))
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { notesExpanded = !notesExpanded },
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(PhotoArchiveCodec.formatAlbumDateLabel(album), color = PhotoAmber, fontWeight = FontWeight.SemiBold)
+                        val countWord = if (photos.size == 1) "item" else "items"
                         Text(
-                            "${PhotoArchiveCodec.archiveYearFolderName(album.year)}/${album.folderName} · ${photos.size} ${if (photos.size == 1) "item" else "items"}",
+                            "${photos.size} $countWord · Albums/${PhotoArchiveCodec.albumCollectionBaseName(album)}.json",
                             color = PhotoMuted,
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    TextButton(onClick = { notesExpanded = !notesExpanded }) {
-                        Text(if (notesExpanded) "Hide Notes" else "Edit Notes")
+                    IconButton(onClick = onDeleteAlbum, enabled = !busy) {
+                        Icon(Icons.Default.DeleteOutline, contentDescription = "Delete album", tint = PhotoRose)
+                    }
+                }
+
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = !busy,
+                        onClick = onAddPhotos,
+                        colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add Photos", style = MaterialTheme.typography.labelMedium)
+                    }
+                    OutlinedButton(
+                        onClick = { notesExpanded = !notesExpanded },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(if (notesExpanded) "Hide Notes" else "Story & Notes", style = MaterialTheme.typography.labelMedium)
+                    }
+                    if (photos.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = { manageMode = !manageMode },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(if (manageMode) "Done Removing" else "Remove Items", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
 
@@ -1230,7 +1519,7 @@ private fun AlbumDetailScreen(
                     OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Album title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = location, onValueChange = { location = it }, label = { Text("Location") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = tagsText, onValueChange = { tagsText = it }, label = { Text("Tags (comma separated)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Album notes / story (album.md)") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Album story & notes (.md)") }, minLines = 3, modifier = Modifier.fillMaxWidth())
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             enabled = !busy,
@@ -1247,7 +1536,7 @@ private fun AlbumDetailScreen(
                         ) {
                             Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text(if (hasGeminiKey) "AI Draft" else "Draft")
+                            Text(if (hasGeminiKey) "AI Story" else "Draft")
                         }
                         OutlinedButton(
                             enabled = !busy && photos.isNotEmpty(),
@@ -1262,46 +1551,86 @@ private fun AlbumDetailScreen(
             }
         }
 
-        items(photoRows.size) { rowIdx ->
-            val rowPhotos = photoRows[rowIdx]
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                rowPhotos.forEachIndexed { colIdx, photo ->
-                    val globalIdx = rowIdx * 3 + colIdx
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .aspectRatio(1f),
-                    ) {
-                        PhotoThumbBox(
-                            thumbPath = photo.cachedThumbPath,
-                            mediaType = photo.mediaType,
-                            fileRef = photo.archiveFileRef,
-                            sha256 = photo.sha256,
+        if (photos.isEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PhotoSurface)
+                        .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("No photos in this album yet", fontWeight = FontWeight.SemiBold, color = PhotoIvory)
+                    Text(
+                        "Tap Add Photos above to pick photos from your chronological library. Adding photos to an album never duplicates files.",
+                        color = PhotoMuted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        } else {
+            items(photoRows.size) { rowIdx ->
+                val rowPhotos = photoRows[rowIdx]
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    rowPhotos.forEachIndexed { colIdx, photo ->
+                        val globalIdx = rowIdx * 3 + colIdx
+                        Box(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .clickable { onOpenLightbox(globalIdx) },
-                        )
-                        if (photo.takenDateIso.isBlank()) {
-                            Box(
+                                .weight(1f)
+                                .aspectRatio(1f),
+                        ) {
+                            PhotoThumbBox(
+                                thumbPath = photo.cachedThumbPath,
+                                mediaType = photo.mediaType,
+                                fileRef = photo.archiveFileRef,
+                                sha256 = photo.sha256,
+                                cornerRadius = 0.dp,
+                                showBorder = false,
                                 modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(4.dp)
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .background(PhotoAmber)
-                                    .clickable { onEditPhoto(photo) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(Icons.Default.CalendarMonth, contentDescription = "Set date", tint = PhotoBg, modifier = Modifier.size(13.dp))
+                                    .fillMaxSize()
+                                    .clickable {
+                                        if (manageMode) onRemovePhotoFromAlbum(photo)
+                                        else onOpenLightbox(globalIdx)
+                                    },
+                            )
+                            if (manageMode) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(PhotoRose)
+                                        .clickable { onRemovePhotoFromAlbum(photo) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "Remove from album", tint = PhotoBg, modifier = Modifier.size(14.dp))
+                                }
+                            } else if (photo.takenDateIso.isBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(PhotoAmber)
+                                        .clickable { onEditPhoto(photo) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Default.CalendarMonth, contentDescription = "Set date", tint = PhotoBg, modifier = Modifier.size(13.dp))
+                                }
                             }
                         }
                     }
-                }
-                repeat(3 - rowPhotos.size) {
-                    Spacer(Modifier.weight(1f))
+                    repeat(3 - rowPhotos.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
                 }
             }
         }
@@ -1461,7 +1790,7 @@ private fun MemoriesTabContent(
     }
 }
 
-// ── Tab 3: Review (Takeout Triage + Batch Needs Date Review Cleanup) ──────────
+// ── Tab 4: Review (AI Date Detective + Takeout Triage) ───────────────────────
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
@@ -1470,9 +1799,16 @@ private fun ReviewTabContent(
     onSelectSubMode: (ReviewSubMode) -> Unit,
     intakeQueue: List<PhotoIntakeItem>,
     undatedPhotos: List<ArchivedPhotoRecord>,
+    aiDateEstimates: Map<String, AiDateEstimate>,
+    hasGeminiKey: Boolean,
     sources: List<PhotoIntakeSource>,
     suggestions: List<AiAlbumSuggestion>,
     busy: Boolean,
+    onEstimateBatchWithAi: (List<ArchivedPhotoRecord>) -> Unit,
+    onEstimateSingleWithAi: (ArchivedPhotoRecord) -> Unit,
+    onAcceptSingleEstimate: (ArchivedPhotoRecord, AiDateEstimate) -> Unit,
+    onAcceptHighConfidenceAll: (List<Pair<ArchivedPhotoRecord, AiDateEstimate>>) -> Unit,
+    onEditPhotoWithSuggestedDate: (ArchivedPhotoRecord, String) -> Unit,
     onScanAllSources: () -> Unit,
     onSetDecision: (String, PhotoTriageDecision) -> Unit,
     onKeepAllPending: () -> Unit,
@@ -1486,26 +1822,39 @@ private fun ReviewTabContent(
     onOpenSettings: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
-        // Compact segmented selector for Takeout Triage vs Needs Date Batch Cleanup
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            FilterChip(
-                selected = subMode == ReviewSubMode.TAKEOUT,
-                onClick = { onSelectSubMode(ReviewSubMode.TAKEOUT) },
-                label = { Text("Takeout Triage (${intakeQueue.size})") },
-            )
             FilterChip(
                 selected = subMode == ReviewSubMode.UNDATED,
                 onClick = { onSelectSubMode(ReviewSubMode.UNDATED) },
                 label = { Text("Needs Date (${undatedPhotos.size})") },
             )
+            FilterChip(
+                selected = subMode == ReviewSubMode.TAKEOUT,
+                onClick = { onSelectSubMode(ReviewSubMode.TAKEOUT) },
+                label = { Text("Takeout Triage (${intakeQueue.size})") },
+            )
         }
 
         when (subMode) {
+            ReviewSubMode.UNDATED -> AiDateDetectiveNeedsDateBody(
+                undatedPhotos = undatedPhotos,
+                estimates = aiDateEstimates,
+                hasGeminiKey = hasGeminiKey,
+                busy = busy,
+                onEstimateBatchWithAi = onEstimateBatchWithAi,
+                onEstimateSingleWithAi = onEstimateSingleWithAi,
+                onAcceptSingleEstimate = onAcceptSingleEstimate,
+                onAcceptHighConfidenceAll = onAcceptHighConfidenceAll,
+                onEditPhotoWithSuggestedDate = onEditPhotoWithSuggestedDate,
+                onOpenLightbox = onOpenLightbox,
+                onBatchDateUndated = onBatchDateUndated,
+            )
+
             ReviewSubMode.TAKEOUT -> TakeoutTriageBody(
                 queue = intakeQueue,
                 sources = sources,
@@ -1521,173 +1870,7 @@ private fun ReviewTabContent(
                 onCommitDecisions = onCommitDecisions,
                 onOpenSettings = onOpenSettings,
             )
-
-            ReviewSubMode.UNDATED -> BatchNeedsDateBody(
-                undatedPhotos = undatedPhotos,
-                busy = busy,
-                onOpenLightbox = onOpenLightbox,
-                onBatchDateUndated = onBatchDateUndated,
-            )
         }
-    }
-}
-
-@Composable
-@OptIn(ExperimentalLayoutApi::class)
-private fun BatchNeedsDateBody(
-    undatedPhotos: List<ArchivedPhotoRecord>,
-    busy: Boolean,
-    onOpenLightbox: (List<ArchivedPhotoRecord>, Int) -> Unit,
-    onBatchDateUndated: (List<ArchivedPhotoRecord>, String, String) -> Unit,
-) {
-    var selectedIds by remember(undatedPhotos) { mutableStateOf<Set<String>>(emptySet()) }
-    var batchDateIso by remember { mutableStateOf("") }
-    var batchAlbumTitle by remember { mutableStateOf("") }
-    val dateValid = batchDateIso.isNotBlank() && PhotoArchiveCodec.parseStartDate(batchDateIso) != null
-    val rows = remember(undatedPhotos) { undatedPhotos.chunked(3) }
-
-    if (undatedPhotos.isEmpty()) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(PhotoSurface)
-                .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text("All archived photos have dates!", fontWeight = FontWeight.Bold, color = PhotoSage)
-            Text(
-                "Any future Takeout photos without EXIF, sidecar, or filename dates will appear here so you can date them individually or in batches.",
-                color = PhotoMuted,
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        return
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(PhotoSurface)
-                    .border(1.dp, PhotoAmber.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text("Batch Date Cleanup", fontWeight = FontWeight.Bold, color = PhotoAmber)
-                Text(
-                    "Tap the circle on photos from the same event to select them, or tap any photo to preview full screen. Assign a date once to move all selected files out of Needs Date Review.",
-                    color = PhotoMuted,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        enabled = !busy,
-                        onClick = { selectedIds = undatedPhotos.take(20).mapTo(LinkedHashSet()) { it.id } },
-                    ) { Text("Select First 20") }
-                    if (selectedIds.isNotEmpty()) {
-                        TextButton(onClick = { selectedIds = emptySet() }) { Text("Clear (${selectedIds.size})") }
-                    }
-                }
-                OutlinedTextField(
-                    value = batchDateIso,
-                    onValueChange = { batchDateIso = it },
-                    label = { Text("Date taken (YYYY-MM-DD)") },
-                    supportingText = {
-                        Text(
-                            if (batchDateIso.isBlank() || dateValid) "Example: 1996-12-25 or 2014-07-04"
-                            else "Use YYYY-MM-DD format",
-                        )
-                    },
-                    isError = batchDateIso.isNotBlank() && !dateValid,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = batchAlbumTitle,
-                    onValueChange = { batchAlbumTitle = it },
-                    label = { Text("Album name (optional — defaults to Month Year)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    enabled = !busy && selectedIds.isNotEmpty() && dateValid,
-                    onClick = {
-                        val chosen = undatedPhotos.filter { it.id in selectedIds }
-                        onBatchDateUndated(chosen, batchDateIso.trim(), batchAlbumTitle.trim())
-                        selectedIds = emptySet()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = PhotoSage, contentColor = PhotoBg),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    val count = selectedIds.size
-                    val itemWord = if (count == 1) "Item" else "Items"
-                    Text("Date & Move $count Selected $itemWord")
-                }
-            }
-        }
-
-        items(rows.size) { rowIdx ->
-            val rowPhotos = rows[rowIdx]
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                rowPhotos.forEachIndexed { colIdx, photo ->
-                    val globalIdx = rowIdx * 3 + colIdx
-                    val isSelected = photo.id in selectedIds
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .aspectRatio(1f),
-                    ) {
-                        PhotoThumbBox(
-                            thumbPath = photo.cachedThumbPath,
-                            mediaType = photo.mediaType,
-                            fileRef = photo.archiveFileRef,
-                            sha256 = photo.sha256,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .border(
-                                    width = if (isSelected) 2.5.dp else 0.dp,
-                                    color = if (isSelected) PhotoSage else Color.Transparent,
-                                    shape = RoundedCornerShape(10.dp),
-                                )
-                                .clickable { onOpenLightbox(undatedPhotos, globalIdx) },
-                        )
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(5.dp)
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(if (isSelected) PhotoSage else PhotoBg.copy(alpha = 0.72f))
-                                .border(1.5.dp, if (isSelected) PhotoSage else PhotoIvory, CircleShape)
-                                .clickable {
-                                    selectedIds = if (isSelected) selectedIds - photo.id else selectedIds + photo.id
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (isSelected) {
-                                Icon(Icons.Default.Check, contentDescription = "Selected", tint = PhotoBg, modifier = Modifier.size(15.dp))
-                            }
-                        }
-                    }
-                }
-                repeat(3 - rowPhotos.size) {
-                    Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-        item { Spacer(Modifier.height(16.dp)) }
     }
 }
 
@@ -2322,7 +2505,7 @@ private fun IntakeItemEditorDialog(
                 OutlinedTextField(
                     value = albumTitle,
                     onValueChange = { albumTitle = it },
-                    label = { Text("Album title (blank = automatic month)") },
+                    label = { Text("Optional curated album (blank = date timeline only)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -2355,16 +2538,22 @@ private fun IntakeItemEditorDialog(
 @Composable
 private fun ArchivedPhotoEditorDialog(
     photo: ArchivedPhotoRecord,
+    initialDateOverride: String = "",
     albums: List<PhotoAlbumRecord>,
     onDismiss: () -> Unit,
     onSave: (takenDateIso: String, caption: String, location: String, tags: List<String>, people: List<String>, albumId: String) -> Unit,
 ) {
-    var takenDateIso by remember { mutableStateOf(photo.takenDateIso) }
-    var caption by remember { mutableStateOf(photo.caption) }
-    var location by remember { mutableStateOf(photo.locationLabel) }
-    var tagsText by remember { mutableStateOf(photo.tags.joinToString(", ")) }
-    var peopleText by remember { mutableStateOf(photo.peopleTags.joinToString(", ")) }
-    var selectedAlbumId by remember { mutableStateOf(photo.albumId) }
+    var takenDateIso by remember(photo.id, initialDateOverride) {
+        mutableStateOf(initialDateOverride.ifBlank { photo.takenDateIso })
+    }
+    var caption by remember(photo.id) { mutableStateOf(photo.caption) }
+    var location by remember(photo.id) { mutableStateOf(photo.locationLabel) }
+    var tagsText by remember(photo.id) { mutableStateOf(photo.tags.joinToString(", ")) }
+    var peopleText by remember(photo.id) { mutableStateOf(photo.peopleTags.joinToString(", ")) }
+    val validCuratedIds = remember(albums) { albums.mapTo(HashSet()) { it.id } }
+    var selectedAlbumId by remember(photo.id) {
+        mutableStateOf(photo.allAlbumIds().firstOrNull { it in validCuratedIds }.orEmpty())
+    }
     val dateValid = takenDateIso.isBlank() || PhotoArchiveCodec.parseStartDate(takenDateIso) != null
 
     AlertDialog(
@@ -2384,7 +2573,7 @@ private fun ArchivedPhotoEditorDialog(
                         Text(
                             when {
                                 !dateValid -> "Use YYYY-MM-DD format, such as 2016-07-04."
-                                photo.takenDateIso.isBlank() -> "Enter a real date to automatically move this file out of Needs Date Review."
+                                photo.takenDateIso.isBlank() -> "Moves this file into Photos/YYYY/YYYY-MM/."
                                 else -> "Leave unchanged or enter YYYY-MM-DD."
                             },
                         )
@@ -2397,9 +2586,14 @@ private fun ArchivedPhotoEditorDialog(
                 OutlinedTextField(value = location, onValueChange = { location = it }, label = { Text("Location") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = peopleText, onValueChange = { peopleText = it }, label = { Text("People (comma separated)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = tagsText, onValueChange = { tagsText = it }, label = { Text("Tags (comma separated)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                if (albums.size > 1) {
-                    Text("Album", style = MaterialTheme.typography.labelSmall, color = PhotoMuted)
+                if (albums.isNotEmpty()) {
+                    Text("Add to curated album (optional)", style = MaterialTheme.typography.labelSmall, color = PhotoMuted)
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = selectedAlbumId.isBlank(),
+                            onClick = { selectedAlbumId = "" },
+                            label = { Text("None") },
+                        )
                         albums.forEach { alb ->
                             FilterChip(
                                 selected = selectedAlbumId == alb.id,

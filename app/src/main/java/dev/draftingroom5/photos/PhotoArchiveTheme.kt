@@ -143,6 +143,36 @@ internal object PhotoThumbnailLoader {
         }
     }
 
+    /**
+     * Ensures a photo's thumbnail JPEG exists on local disk (fetching from Google Drive if needed)
+     * so Gemini Vision can analyze cloud-seeded photos for AI Date Detective & visual tagging.
+     */
+    suspend fun ensureDiskThumbnail(
+        context: Context,
+        photo: ArchivedPhotoRecord,
+    ): File? = withContext(Dispatchers.IO) {
+        if (photo.cachedThumbPath.isNotBlank()) {
+            val local = File(photo.cachedThumbPath)
+            if (local.exists() && local.length() > 0L) return@withContext local
+        }
+        val store = PhotoArchiveStore.get(context)
+        val diskKey = photo.sha256.ifBlank { photo.archiveFileRef }
+        if (diskKey.isBlank()) return@withContext null
+        val diskThumb = store.thumbFileFor(diskKey)
+        if (diskThumb.exists() && diskThumb.length() > 0L) return@withContext diskThumb
+        if (photo.archiveFileRef.isNotBlank() && store.hasDriveCredentials()) {
+            val ok = driveFetchPermits.withPermit {
+                if (diskThumb.exists() && diskThumb.length() > 0L) {
+                    true
+                } else {
+                    PhotoDriveClient(store).downloadThumbnail(photo.archiveFileRef, diskThumb)
+                }
+            }
+            if (ok && diskThumb.exists() && diskThumb.length() > 0L) return@withContext diskThumb
+        }
+        null
+    }
+
     private fun decodeSmall(file: File): Bitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
@@ -160,16 +190,19 @@ internal fun PhotoThumbBox(
     modifier: Modifier = Modifier,
     fileRef: String = "",
     sha256: String = "",
+    cornerRadius: androidx.compose.ui.unit.Dp = 10.dp,
+    showBorder: Boolean = true,
 ) {
     val context = LocalContext.current
     val bitmap by produceState<Bitmap?>(initialValue = null, thumbPath, fileRef, sha256) {
         value = PhotoThumbnailLoader.loadThumbnail(context, thumbPath, fileRef, sha256)
     }
+    val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .then(if (cornerRadius > 0.dp) Modifier.clip(shape) else Modifier)
             .background(PhotoSurfaceRaised)
-            .border(1.dp, PhotoBorder, RoundedCornerShape(10.dp)),
+            .then(if (showBorder) Modifier.border(1.dp, PhotoBorder, shape) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap != null) {
@@ -183,18 +216,18 @@ internal fun PhotoThumbBox(
             Icon(
                 imageVector = if (mediaType == PhotoMediaType.VIDEO) Icons.Default.Videocam else Icons.Default.Photo,
                 contentDescription = null,
-                tint = PhotoMuted,
+                tint = PhotoMuted.copy(alpha = 0.55f),
             )
         }
         if (mediaType == PhotoMediaType.VIDEO) {
             Text(
                 text = "VIDEO",
                 color = PhotoIvory,
-                fontSize = 9.sp,
+                fontSize = 8.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(4.dp)
+                    .padding(3.dp)
                     .clip(RoundedCornerShape(4.dp))
                     .background(PhotoBg.copy(alpha = 0.78f))
                     .padding(horizontal = 4.dp, vertical = 1.dp),

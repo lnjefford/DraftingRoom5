@@ -282,7 +282,7 @@ class PhotoArchiveTest {
             year = 0,
         )
         val md = PhotoArchiveCodec.renderAlbumMarkdown(undatedAlbum, emptyList())
-        assertTrue(md.contains("Undated (Needs Date Review)"))
+        assertTrue(md.contains("**Dates:** Undated"))
         assertEquals("Undated · Needs Date Review", PhotoArchiveCodec.formatAlbumDateLabel(undatedAlbum))
 
         // Clustering keeps undated items in Needs Date Review instead of mixing with dated items
@@ -295,6 +295,93 @@ class PhotoArchiveTest {
         )
         assertEquals(2, suggestions.size)
         assertTrue(suggestions.any { it.suggestedTitle == PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER && it.itemIds == listOf("u1") })
+    }
+
+    @Test
+    fun dateFirstPathsPointerAlbumsAndLegacyMonthlyFilteringWork() {
+        val ms = LocalDate.of(2023, 5, 14).atTime(16, 22, 1).toInstant(ZoneOffset.UTC).toEpochMilli()
+        assertEquals(
+            "Photos/2023/2023-05/2023-05-14_16-22-01_IMG_4812.jpg",
+            PhotoArchiveCodec.canonicalDateRelPath(ms, "2023-05-14", "IMG_4812.jpg"),
+        )
+        assertEquals(
+            "Photos/Needs Date Review/DSC_0368.JPG",
+            PhotoArchiveCodec.canonicalDateRelPath(0L, "", "DSC_0368.JPG"),
+        )
+
+        // Months are NOT curated albums; named collections ARE
+        assertTrue(PhotoArchiveCodec.isAutoMonthlyBucketTitle("May 2023"))
+        assertTrue(PhotoArchiveCodec.isAutoMonthlyBucketTitle("Needs Date Review"))
+        assertFalse(PhotoArchiveCodec.isAutoMonthlyBucketTitle("Yellowstone Road Trip"))
+
+        // Legacy index JSON without isCurated auto-hides monthly buckets from curatedAlbums()
+        val legacyJson = """
+            {
+              "schemaVersion": 1,
+              "albums": [
+                {"id":"m1","title":"May 2023","folderName":"2023-05 May 2023","year":2023},
+                {"id":"c1","title":"Yellowstone Trip","folderName":"2023-05 Yellowstone Trip","year":2023}
+              ],
+              "photos": [
+                {"id":"p1","sha256":"s1","archiveRelPath":"Photos/2023/2023-05/p1.jpg","originalFileName":"p1.jpg","mimeType":"image/jpeg","mediaType":"PHOTO","sizeBytes":100,"takenAtMillis":$ms,"takenDateIso":"2023-05-14","sourceLabel":"Shared","albumId":"m1","albumTitle":"May 2023"}
+              ]
+            }
+        """.trimIndent()
+        val decoded = PhotoArchiveCodec.decodeArchiveIndex(legacyJson)
+        assertEquals(listOf("Yellowstone Trip"), decoded.curatedAlbums().map { it.title })
+
+        // Many-to-many pointer albums: one photo can live in multiple albums without duplicating files
+        val alb2 = PhotoAlbumRecord(id = "c2", title = "Best of 2023", folderName = "2023 Best of 2023", year = 2023, isCurated = true)
+        var idx = decoded.copy(albums = decoded.albums + alb2)
+            .addPhotosToAlbum("c1", listOf("p1"))
+            .addPhotosToAlbum("c2", listOf("p1"))
+        assertEquals(listOf("p1"), idx.photosInAlbum(idx.albums.first { it.id == "c1" }).map { it.id })
+        assertEquals(listOf("p1"), idx.photosInAlbum(idx.albums.first { it.id == "c2" }).map { it.id })
+
+        // Removing from c1 or deleting c2 never deletes the photo itself
+        idx = idx.removePhotosFromAlbum("c1", listOf("p1")).deleteAlbumCollection("c2")
+        assertEquals(1, idx.photos.size)
+        assertTrue(idx.photosInAlbum(idx.albums.first { it.id == "c1" }).isEmpty())
+    }
+
+    @Test
+    fun aiDateDetectiveAndAiAlbumDiscoveryWorkDeterministically() {
+        val xmas1 = LocalDate.of(2022, 12, 25).atTime(9, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val xmas2 = LocalDate.of(2022, 12, 25).atTime(10, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val xmas3 = LocalDate.of(2022, 12, 25).atTime(11, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+
+        val pDated1 = ArchivedPhotoRecord(
+            id = "d1", sha256 = "s1", archiveRelPath = "Photos/2022/2022-12/IMG_1001.jpg",
+            originalFileName = "IMG_1001.jpg", mimeType = "image/jpeg", mediaType = PhotoMediaType.PHOTO,
+            sizeBytes = 100L, takenAtMillis = xmas1, takenDateIso = "2022-12-25", sourceLabel = "Shared",
+        )
+        val pDated2 = pDated1.copy(id = "d2", sha256 = "s2", originalFileName = "IMG_1003.jpg", takenAtMillis = xmas2)
+        val pDated3 = pDated1.copy(id = "d3", sha256 = "s3", originalFileName = "IMG_1004.jpg", takenAtMillis = xmas3)
+        val pUndated = pDated1.copy(id = "u1", sha256 = "su", originalFileName = "IMG_1002.jpg", takenAtMillis = 0L, takenDateIso = "")
+
+        val neighbors = PhotoArchiveCodec.findSequentialFilenameNeighbors(pUndated, listOf(pDated1, pDated2, pDated3))
+        assertTrue(neighbors.isNotEmpty())
+        val localEst = PhotoAiAssistant.localNeighborDateEstimate(pUndated, neighbors)
+        assertNotNull(localEst)
+        assertEquals("2022-12-25", localEst!!.suggestedDateIso)
+        assertEquals("high", localEst.confidence)
+
+        val parsedEst = PhotoAiAssistant.parseDateEstimateJson(
+            "u1",
+            """```json{"suggestedDateIso":"2018-07-04","confidence":"medium","reason":"Fireworks and summer clothes","tags":["fireworks","summer"]}```""",
+        )
+        assertNotNull(parsedEst)
+        assertEquals("2018-07-04", parsedEst!!.suggestedDateIso)
+        assertEquals("medium", parsedEst.confidence)
+
+        val idx = PhotoArchiveIndex(photos = listOf(pDated1, pDated2, pDated3, pUndated))
+        val discovered = PhotoArchiveCodec.discoverCandidateArchiveAlbums(idx)
+        assertEquals(1, discovered.size)
+        assertEquals("Christmas 2022", discovered.first().suggestedTitle)
+        assertEquals(3, discovered.first().itemIds.size)
+
+        val promptMatched = PhotoAiAssistant.matchPhotosForAlbumPrompt(idx.photos, "Christmas photos across all years")
+        assertEquals(3, promptMatched.size)
     }
 
     @Test
