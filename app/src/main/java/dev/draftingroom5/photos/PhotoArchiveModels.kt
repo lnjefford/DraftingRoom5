@@ -1066,6 +1066,137 @@ internal object PhotoArchiveCodec {
         )
     }
 
+    fun findOnThisDayMemories(
+        photos: List<ArchivedPhotoRecord>,
+        today: LocalDate = LocalDate.now(ZoneOffset.UTC),
+    ): Pair<String, List<ArchivedPhotoRecord>> {
+        val dated = photos.mapNotNull { p ->
+            val d = parseStartDate(p.takenDateIso) ?: return@mapNotNull null
+            p to d
+        }
+        val monthName = today.month.name.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) }
+        val exact = dated.filter { (_, d) ->
+            d.monthValue == today.monthValue && d.dayOfMonth == today.dayOfMonth && d.year < today.year
+        }.sortedByDescending { it.second }.map { it.first }
+        if (exact.isNotEmpty()) {
+            return "On This Day · $monthName ${today.dayOfMonth}" to exact
+        }
+        val exactAnyYear = dated.filter { (_, d) ->
+            d.monthValue == today.monthValue && d.dayOfMonth == today.dayOfMonth
+        }.sortedByDescending { it.second }.map { it.first }
+        if (exactAnyYear.isNotEmpty()) {
+            return "On This Day · $monthName ${today.dayOfMonth}" to exactAnyYear
+        }
+        val thisWeek = dated.filter { (_, d) ->
+            val shifted = runCatching { LocalDate.of(today.year, d.monthValue, d.dayOfMonth.coerceAtMost(28)) }.getOrNull()
+                ?: return@filter false
+            kotlin.math.abs(shifted.dayOfYear - today.dayOfYear) <= 3 && d.year < today.year
+        }.sortedByDescending { it.second }.map { it.first }
+        if (thisWeek.isNotEmpty()) {
+            return "This Week in Family History" to thisWeek
+        }
+        val recent = dated.sortedByDescending { it.first.takenAtMillis }.take(12).map { it.first }
+        return "Recent Archive Highlights" to recent
+    }
+
+    fun buildYearSummaries(index: PhotoArchiveIndex): List<PhotoYearSummary> {
+        val albumsByYear = index.albums.filter { it.year > 0 }.groupBy { it.year }
+        val photosByYear = index.photos.mapNotNull { p ->
+            val y = p.takenDateIso.take(4).toIntOrNull() ?: return@mapNotNull null
+            if (y <= 0) null else y to p
+        }.groupBy({ it.first }, { it.second })
+
+        val years = (albumsByYear.keys + photosByYear.keys).sortedDescending()
+        return years.map { year ->
+            val yearPhotos = photosByYear[year].orEmpty().sortedByDescending { it.takenAtMillis }
+            val yearAlbums = albumsByYear[year].orEmpty()
+            val videoCount = yearPhotos.count { it.mediaType == PhotoMediaType.VIDEO }
+            val photoCount = yearPhotos.size - videoCount
+            PhotoYearSummary(
+                year = year,
+                photoCount = photoCount,
+                videoCount = videoCount,
+                albumCount = yearAlbums.size,
+                coverPhoto = yearPhotos.firstOrNull { it.mediaType == PhotoMediaType.PHOTO } ?: yearPhotos.firstOrNull(),
+                topAlbums = yearAlbums.sortedByDescending { it.startDateIso }.take(4).map { it.title },
+                topPeople = yearPhotos.flatMap { it.peopleTags }.groupingBy { it }.eachCount()
+                    .entries.sortedByDescending { it.value }.take(5).map { it.key },
+                topTags = yearPhotos.flatMap { it.tags }.filterNot { it == "needs-date-review" }
+                    .groupingBy { it }.eachCount().entries.sortedByDescending { it.value }.take(6).map { it.key },
+            )
+        }
+    }
+
+    fun clusterGpsPhotos(
+        photos: List<ArchivedPhotoRecord>,
+        radiusKm: Double = 25.0,
+    ): List<PhotoMapCluster> {
+        val gpsPhotos = photos.filter { it.latitude != null && it.longitude != null }
+            .sortedByDescending { it.takenAtMillis }
+        if (gpsPhotos.isEmpty()) return emptyList()
+
+        data class MutableCluster(
+            var sumLat: Double,
+            var sumLon: Double,
+            val items: MutableList<ArchivedPhotoRecord>,
+        ) {
+            val lat: Double get() = sumLat / items.size
+            val lon: Double get() = sumLon / items.size
+        }
+
+        val clusters = mutableListOf<MutableCluster>()
+        for (p in gpsPhotos) {
+            val lat = p.latitude!!
+            val lon = p.longitude!!
+            val hit = clusters.firstOrNull { haversineKm(it.lat, it.lon, lat, lon) <= radiusKm }
+            if (hit != null) {
+                hit.sumLat += lat
+                hit.sumLon += lon
+                hit.items.add(p)
+            } else {
+                clusters.add(MutableCluster(lat, lon, mutableListOf(p)))
+            }
+        }
+        return clusters.mapIndexed { idx, c ->
+            val label = c.items.firstNotNullOfOrNull { it.locationLabel.takeIf(String::isNotBlank) }
+                ?: c.items.firstNotNullOfOrNull { it.albumTitle.takeIf(String::isNotBlank) }
+                ?: String.format(Locale.US, "%.2f, %.2f", c.lat, c.lon)
+            PhotoMapCluster(
+                id = "cluster-$idx",
+                label = label,
+                latitude = c.lat,
+                longitude = c.lon,
+                photos = c.items,
+            )
+        }.sortedByDescending { it.photos.size }
+    }
+
+    fun buildPeopleDirectory(photos: List<ArchivedPhotoRecord>): List<PhotoPersonSummary> {
+        val grouped = LinkedHashMap<String, MutableList<ArchivedPhotoRecord>>()
+        val displayNames = LinkedHashMap<String, String>()
+        for (p in photos) {
+            for (raw in p.peopleTags) {
+                val clean = raw.trim()
+                if (clean.isBlank()) continue
+                val key = clean.lowercase(Locale.ROOT)
+                displayNames.putIfAbsent(key, clean)
+                grouped.getOrPut(key) { mutableListOf() }.add(p)
+            }
+        }
+        return grouped.entries.map { (key, list) ->
+            val ordered = list.sortedByDescending { it.takenAtMillis }
+            val years = ordered.mapNotNull { it.takenDateIso.take(4).toIntOrNull() }.filter { it > 0 }
+            PhotoPersonSummary(
+                name = displayNames[key] ?: key,
+                photoCount = ordered.size,
+                coverPhoto = ordered.firstOrNull { it.mediaType == PhotoMediaType.PHOTO } ?: ordered.firstOrNull(),
+                minYear = years.minOrNull(),
+                maxYear = years.maxOrNull(),
+                photos = ordered,
+            )
+        }.sortedWith(compareByDescending<PhotoPersonSummary> { it.photoCount }.thenBy { it.name })
+    }
+
     private fun readStringList(arr: JSONArray?): List<String> {
         if (arr == null) return emptyList()
         val out = mutableListOf<String>()
@@ -1075,3 +1206,31 @@ internal object PhotoArchiveCodec {
         return out.distinct()
     }
 }
+
+internal data class PhotoYearSummary(
+    val year: Int,
+    val photoCount: Int,
+    val videoCount: Int,
+    val albumCount: Int,
+    val coverPhoto: ArchivedPhotoRecord?,
+    val topAlbums: List<String> = emptyList(),
+    val topPeople: List<String> = emptyList(),
+    val topTags: List<String> = emptyList(),
+)
+
+internal data class PhotoMapCluster(
+    val id: String,
+    val label: String,
+    val latitude: Double,
+    val longitude: Double,
+    val photos: List<ArchivedPhotoRecord>,
+)
+
+internal data class PhotoPersonSummary(
+    val name: String,
+    val photoCount: Int,
+    val coverPhoto: ArchivedPhotoRecord?,
+    val minYear: Int? = null,
+    val maxYear: Int? = null,
+    val photos: List<ArchivedPhotoRecord> = emptyList(),
+)

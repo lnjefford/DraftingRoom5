@@ -1,12 +1,15 @@
 package dev.draftingroom5.photos
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import dev.draftingroom5.genealogy.extractDriveFolderId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -49,13 +52,13 @@ internal class PhotoDriveClient(private val store: PhotoArchiveStore) {
     }
 
     private fun validAccessToken(): String {
-        val cfg = store.loadDriveCredentials() ?: error("Google Drive is not connected. Import your dr5-drive-config.json in Setup.")
+        val cfg = store.loadDriveCredentials() ?: error("Google Drive is not connected. Import your dr5-drive-config.json in Photos settings.")
         val now = System.currentTimeMillis()
         if (cfg.accessToken.isNotBlank() && (cfg.accessTokenExpiresAtMillis == 0L || cfg.accessTokenExpiresAtMillis > now + 60_000L)) {
             return cfg.accessToken
         }
         require(cfg.refreshToken.isNotBlank() && cfg.clientId.isNotBlank()) {
-            "Google Drive token expired. Re-import dr5-drive-config.json in Setup."
+            "Google Drive token expired. Re-import dr5-drive-config.json in Photos settings."
         }
         val body = buildString {
             append("grant_type=refresh_token")
@@ -293,6 +296,78 @@ internal class PhotoDriveClient(private val store: PhotoArchiveStore) {
         }
     }
 
+    /**
+     * Fetches a lightweight thumbnail from Google Drive (via thumbnailLink resized to 480px,
+     * falling back to scaled image bytes if thumbnailLink is not yet generated) and writes it
+     * atomically to [destFile].
+     */
+    fun downloadThumbnail(fileId: String, destFile: File): Boolean = runCatching {
+        if (fileId.isBlank()) return@runCatching false
+        if (destFile.exists() && destFile.length() > 0L) return@runCatching true
+        val token = validAccessToken()
+        val metaUrl = "https://www.googleapis.com/drive/v3/files/${enc(fileId)}?fields=thumbnailLink,mimeType,size&supportsAllDrives=true"
+        val meta = JSONObject(apiGet(token, metaUrl))
+        val rawLink = meta.optString("thumbnailLink").trim()
+        val mime = meta.optString("mimeType")
+        val sizeBytes = meta.optString("size").toLongOrNull() ?: 0L
+
+        destFile.parentFile?.mkdirs()
+        val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
+
+        if (rawLink.isNotBlank()) {
+            val sizedLink = rawLink.replace(Regex("=s\\d+"), "=s480")
+            val downloaded = fetchUrlBytes(sizedLink, token) ?: fetchUrlBytes(sizedLink, null)
+            if (downloaded != null && downloaded.isNotEmpty()) {
+                tmp.writeBytes(downloaded)
+                if (tmp.renameTo(destFile)) return@runCatching true
+                tmp.copyTo(destFile, overwrite = true)
+                tmp.delete()
+                return@runCatching destFile.exists() && destFile.length() > 0L
+            }
+        }
+
+        // Fallback for freshly uploaded images where Drive hasn't generated thumbnailLink yet
+        if (mime.startsWith("image/") && sizeBytes in 1L..(12L * 1024L * 1024L)) {
+            val mediaUrl = "https://www.googleapis.com/drive/v3/files/${enc(fileId)}?alt=media&supportsAllDrives=true"
+            val bytes = fetchUrlBytes(mediaUrl, token) ?: return@runCatching false
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+            var sample = 1
+            while (maxDim / sample > 480) sample *= 2
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+                ?: return@runCatching false
+            try {
+                FileOutputStream(tmp).use { out -> bmp.compress(Bitmap.CompressFormat.JPEG, 82, out) }
+            } finally {
+                bmp.recycle()
+            }
+            if (tmp.renameTo(destFile)) return@runCatching true
+            tmp.copyTo(destFile, overwrite = true)
+            tmp.delete()
+            return@runCatching destFile.exists() && destFile.length() > 0L
+        }
+        false
+    }.getOrDefault(false)
+
+    private fun fetchUrlBytes(url: String, bearerToken: String?): ByteArray? = runCatching {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 25_000
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            if (!bearerToken.isNullOrBlank()) {
+                setRequestProperty("Authorization", "Bearer $bearerToken")
+            }
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            conn.inputStream.use { it.readBytes() }
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+
     private fun uploadMultipart(
         token: String,
         parentFolderId: String,
@@ -451,7 +526,7 @@ internal class PhotoDriveClient(private val store: PhotoArchiveStore) {
  * Coordinates scanning Google Takeout ZIP archives (from Google Drive or local SAF folders/files),
  * enforcing per-source start-date cutoffs, SHA-256 deduplication, thumbnail extraction,
  * bulk-seed importing (for Shared Family account), and committing triaged keepers into
- * the canonical Master Archive (YYYY/AlbumFolder/ + album.md + album.json + index.json).
+ * the canonical Family Archive (YYYY/AlbumFolder/ + album.md + album.json + index.json).
  */
 internal class PhotoArchiveEngine(
     private val context: Context,
@@ -464,7 +539,7 @@ internal class PhotoArchiveEngine(
         runCatching {
             val cfg = store.loadConfig()
             val target = cfg.archiveTarget
-            require(target.isConfigured) { "Set your Master Archive folder in Setup first." }
+            require(target.isConfigured) { "Set your Family Archive folder in Photos settings first." }
             val remoteRaw = when (target.locationKind) {
                 PhotoLocationKind.GOOGLE_DRIVE_FOLDER ->
                     drive.downloadTextFileByName(target.folderRef, PhotoArchiveCodec.INDEX_FILE_NAME)?.second
@@ -490,7 +565,7 @@ internal class PhotoArchiveEngine(
         runCatching {
             val cfg = store.loadConfig()
             val target = cfg.archiveTarget
-            require(target.isConfigured) { "Set your Master Archive folder in Setup first." }
+            require(target.isConfigured) { "Set your Family Archive folder in Photos settings first." }
             val updatedAlbums = index.albums.toMutableList()
             for (i in updatedAlbums.indices) {
                 val album = updatedAlbums[i]
@@ -523,10 +598,10 @@ internal class PhotoArchiveEngine(
         val source = cfg.sources.firstOrNull { it.id == sourceId }
             ?: return@withContext TakeoutScanSummary("Unknown source", error = "Source was not found.")
         if (!source.isConfigured) {
-            return@withContext TakeoutScanSummary(source.label, error = "Add a folder for ${source.label} in Setup first.")
+            return@withContext TakeoutScanSummary(source.label, error = "Add a folder for ${source.label} in Photos settings first.")
         }
         if (source.mode == PhotoSourceMode.BULK_ARCHIVE && !cfg.archiveTarget.isConfigured) {
-            return@withContext TakeoutScanSummary(source.label, error = "Configure your Master Archive folder before bulk importing ${source.label}.")
+            return@withContext TakeoutScanSummary(source.label, error = "Configure your Family Archive folder before bulk importing ${source.label}.")
         }
         try {
             onStatus("Checking ${source.label} for Google Takeout ZIP files…")
@@ -549,7 +624,7 @@ internal class PhotoArchiveEngine(
         val source = cfg.sources.firstOrNull { it.id == sourceId }
             ?: return@withContext TakeoutScanSummary("Local ZIP", error = "Source not found.")
         if (source.mode == PhotoSourceMode.BULK_ARCHIVE && !cfg.archiveTarget.isConfigured) {
-            return@withContext TakeoutScanSummary(source.label, error = "Configure your Master Archive folder before bulk importing.")
+            return@withContext TakeoutScanSummary(source.label, error = "Configure your Family Archive folder before bulk importing.")
         }
         try {
             val zipKey = "local:${displayName.lowercase(Locale.ROOT)}"
@@ -586,7 +661,7 @@ internal class PhotoArchiveEngine(
         val cfg = store.loadConfig()
         val target = cfg.archiveTarget
         if (!target.isConfigured) {
-            return@withContext ArchiveCommitSummary(error = "Configure your Master Archive folder in Setup first.")
+            return@withContext ArchiveCommitSummary(error = "Configure your Family Archive folder in Photos settings first.")
         }
         val queue = store.loadIntakeQueue()
         val keeps = queue.filter { it.decision == PhotoTriageDecision.KEEP }
@@ -727,7 +802,7 @@ internal class PhotoArchiveEngine(
         )
 
         if (archivedCount > 0 || skips.isNotEmpty()) {
-            onStatus("Writing album.md, album.json, and index.json to Master Archive…")
+            onStatus("Writing album.md, album.json, and index.json to Family Archive…")
             pushIndexAndAlbumDocs(index, touchedAlbumIds)
         }
 
@@ -876,6 +951,185 @@ internal class PhotoArchiveEngine(
                 pushIndexAndAlbumDocs(savedIndex, touched).getOrThrow()
             }
             savedIndex
+        }
+    }
+
+    /**
+     * Batch-assigns a real date (YYYY-MM-DD) and optional album title to multiple undated items at once,
+     * moving and renaming every file in Google Drive into the target YYYY/Album folder and syncing
+     * index.json + album.md once at the end.
+     */
+    suspend fun batchUpdateUndatedPhotos(
+        selectedPhotos: List<ArchivedPhotoRecord>,
+        newTakenDateIso: String,
+        optionalAlbumTitle: String = "",
+        onProgress: (String) -> Unit = {},
+    ): Result<Pair<PhotoArchiveIndex, Int>> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(selectedPhotos.isNotEmpty()) { "Select at least one item first." }
+            val cleanDateIso = newTakenDateIso.trim()
+            val targetMillis = PhotoArchiveCodec.isoDateToEpochMillis(cleanDateIso)
+                ?: error("Use YYYY-MM-DD format, such as 2016-07-04.")
+            val targetYear = cleanDateIso.take(4).toInt()
+            val chosenTitle = optionalAlbumTitle.trim().ifBlank {
+                PhotoArchiveCodec.defaultMonthlyAlbumTitle(cleanDateIso).second
+            }
+
+            val cfg = store.loadConfig()
+            val target = cfg.archiveTarget
+            val currentIndex = store.loadIndex()
+            val albumsById = currentIndex.albums.associateByTo(LinkedHashMap()) { it.id }
+
+            var destAlbum = albumsById.values.firstOrNull {
+                it.year == targetYear && it.title.equals(chosenTitle, ignoreCase = true)
+            } ?: PhotoAlbumRecord(
+                title = chosenTitle,
+                folderName = PhotoArchiveCodec.buildAlbumFolderName(targetYear, chosenTitle, cleanDateIso),
+                year = targetYear,
+                startDateIso = cleanDateIso,
+                endDateIso = cleanDateIso,
+            ).also { albumsById[it.id] = it }
+
+            if (target.isConfigured && target.locationKind == PhotoLocationKind.GOOGLE_DRIVE_FOLDER) {
+                val destFolderRef = ensureAlbumFolder(target, destAlbum)
+                destAlbum = destAlbum.copy(archiveFolderRef = destFolderRef)
+                albumsById[destAlbum.id] = destAlbum
+            }
+
+            val touched = linkedSetOf(destAlbum.id)
+            val updatedMap = HashMap<String, ArchivedPhotoRecord>(selectedPhotos.size)
+            var movedCount = 0
+
+            for ((idx, photo) in selectedPhotos.withIndex()) {
+                coroutineContext.ensureActive()
+                onProgress("Dating ${idx + 1} of ${selectedPhotos.size}: ${photo.originalFileName}")
+                val oldAlbum = albumsById[photo.albumId]
+                if (photo.albumId.isNotBlank()) touched.add(photo.albumId)
+
+                val canonicalName = PhotoArchiveCodec.buildCanonicalArchiveFileName(targetMillis, photo.originalFileName)
+                if (target.isConfigured && target.locationKind == PhotoLocationKind.GOOGLE_DRIVE_FOLDER &&
+                    photo.archiveFileRef.isNotBlank() && destAlbum.archiveFolderRef.isNotBlank()
+                ) {
+                    drive.moveAndRenameFile(
+                        fileId = photo.archiveFileRef,
+                        oldParentId = oldAlbum?.archiveFolderRef.orEmpty(),
+                        newParentId = destAlbum.archiveFolderRef,
+                        newName = canonicalName,
+                    )
+                }
+                val relPath = "${PhotoArchiveCodec.archiveYearFolderName(destAlbum.year)}/${destAlbum.folderName}/$canonicalName"
+                updatedMap[photo.id] = photo.copy(
+                    takenAtMillis = targetMillis,
+                    takenDateIso = cleanDateIso,
+                    albumId = destAlbum.id,
+                    albumTitle = destAlbum.title,
+                    archiveRelPath = relPath,
+                    tags = photo.tags.filterNot { it.equals("needs-date-review", ignoreCase = true) },
+                )
+                movedCount++
+            }
+
+            val updatedPhotos = currentIndex.photos.map { updatedMap[it.id] ?: it }
+            for (albumId in touched.toList()) {
+                val alb = albumsById[albumId] ?: continue
+                val members = updatedPhotos.filter { it.albumId == albumId }.sortedWith(
+                    compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName },
+                )
+                if (members.isEmpty() && alb.year <= 0) {
+                    albumsById.remove(albumId)
+                    touched.remove(albumId)
+                } else if (members.isNotEmpty()) {
+                    val dated = members.filter { it.takenDateIso.isNotBlank() }
+                    albumsById[albumId] = alb.copy(
+                        startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+                        endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
+                        coverPhotoId = if (members.any { it.id == alb.coverPhotoId }) alb.coverPhotoId else members.first().id,
+                        updatedAtMillis = System.currentTimeMillis(),
+                    )
+                }
+            }
+
+            val savedIndex = store.saveIndex(
+                currentIndex.copy(
+                    albums = albumsById.values.toList(),
+                    photos = updatedPhotos,
+                ),
+            )
+            if (target.isConfigured) {
+                onProgress("Syncing index.json and album notes…")
+                pushIndexAndAlbumDocs(savedIndex, touched).getOrThrow()
+            }
+            savedIndex to movedCount
+        }
+    }
+
+    /**
+     * Downloads (or reuses cached) full-resolution original photo/video into cacheDir/photo-viewer/
+     * for full-screen viewing, pinch-zooming, sharing, or external video playback.
+     */
+    suspend fun ensureLocalOriginalForViewing(photo: ArchivedPhotoRecord): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val viewerDir = File(appContext.cacheDir, "photo-viewer").apply { mkdirs() }
+            val safeName = PhotoArchiveCodec.sanitizeFolderSegment(photo.originalFileName, fallback = "photo.jpg").replace(' ', '_')
+            val dest = File(viewerDir, "${photo.sha256.take(16)}_$safeName")
+            if (dest.exists() && dest.length() > 0L) {
+                dest.setLastModified(System.currentTimeMillis())
+                return@runCatching dest
+            }
+            val cfg = store.loadConfig()
+            val target = cfg.archiveTarget
+            require(photo.archiveFileRef.isNotBlank()) { "Original file reference is missing from index." }
+            when (target.locationKind) {
+                PhotoLocationKind.GOOGLE_DRIVE_FOLDER -> {
+                    val tmp = File(viewerDir, "${dest.name}.tmp")
+                    drive.downloadFileToDisk(photo.archiveFileRef, tmp)
+                    if (!tmp.renameTo(dest)) {
+                        tmp.copyTo(dest, overwrite = true)
+                        tmp.delete()
+                    }
+                }
+                PhotoLocationKind.DEVICE_FOLDER -> {
+                    val treeUri = Uri.parse(target.folderRef)
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, photo.archiveFileRef)
+                    appContext.contentResolver.openInputStream(docUri)?.use { input ->
+                        FileOutputStream(dest).use { out -> input.copyTo(out, 64 * 1024) }
+                    } ?: error("Could not read original file from local archive folder.")
+                }
+            }
+            trimViewerCacheIfNeeded(viewerDir, maxBytes = 250L * 1024L * 1024L)
+            dest
+        }
+    }
+
+    /**
+     * Saves the untouched original photo or video to the phone's Downloads/DraftingRoom5 folder.
+     */
+    suspend fun saveOriginalToPhoneDownloads(photo: ArchivedPhotoRecord): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val localFile = ensureLocalOriginalForViewing(photo).getOrThrow()
+            val displayName = photo.archiveRelPath.substringAfterLast('/').ifBlank { photo.originalFileName }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, photo.mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/DraftingRoom5")
+            }
+            val resolver = appContext.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not create file in Downloads.")
+            resolver.openOutputStream(uri)?.use { out ->
+                localFile.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
+            } ?: error("Could not write to Downloads.")
+            "Saved original to Downloads/DraftingRoom5/$displayName"
+        }
+    }
+
+    private fun trimViewerCacheIfNeeded(viewerDir: File, maxBytes: Long) {
+        val files = viewerDir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
+        var total = files.sumOf { it.length() }
+        for (f in files) {
+            if (total <= maxBytes) break
+            total -= f.length()
+            f.delete()
         }
     }
 

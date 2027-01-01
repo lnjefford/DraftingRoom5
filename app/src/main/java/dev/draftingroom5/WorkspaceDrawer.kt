@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.Icons
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
@@ -33,12 +34,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.draftingroom5.genealogy.GenealogyAiKeyStore
+import dev.draftingroom5.genealogy.GenealogyDriveCredentialStore
 import kotlinx.coroutines.launch
 
 /** Shared workspace navigation shell. Every workspace opens the same left drawer from the app mark. */
@@ -59,12 +63,21 @@ internal fun WorkspaceDrawer(
 ) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    var showAppSettings by remember { mutableStateOf(false) }
+
     fun closeAndSelect(workspace: AppWorkspace) {
         scope.launch {
             drawerState.close()
             if (workspace != active) onSelect(workspace)
         }
     }
+
+    if (showAppSettings) {
+        DraftingRoom5Theme {
+            SharedAppSettingsDialog(onDismiss = { showAppSettings = false })
+        }
+    }
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -81,6 +94,12 @@ internal fun WorkspaceDrawer(
                         onBackUpNow = onBackUpNow,
                         onRestoreLatest = onRestoreLatest,
                         onOpenBackupSettings = onOpenBackupSettings,
+                        onOpenAppSettings = {
+                            scope.launch {
+                                drawerState.close()
+                                showAppSettings = true
+                            }
+                        },
                     )
                 }
             }
@@ -103,7 +122,15 @@ internal fun WorkspaceDrawerContent(
     onRestoreLatest: () -> Unit = {},
     onOpenBackupSettings: () -> Unit = {},
     initialBackupExpanded: Boolean = false,
+    onOpenAppSettings: (() -> Unit)? = null,
 ) {
+    val context = LocalContext.current
+    val settingsRevision = SharedAppSettingsBus.revision
+    val sharedSummary = remember(settingsRevision) {
+        val hasGemini = runCatching { GenealogyAiKeyStore(context).hasKey() }.getOrDefault(false)
+        val hasDrive = runCatching { GenealogyDriveCredentialStore(context).hasConfig() }.getOrDefault(false)
+        sharedSettingsSummary(hasGemini, hasDrive)
+    }
     var backupExpanded by remember { mutableStateOf(initialBackupExpanded) }
     var confirmRestore by remember { mutableStateOf(false) }
     if (confirmRestore) AppConfirmationDialog(
@@ -119,7 +146,7 @@ internal fun WorkspaceDrawerContent(
     )
     val utilityListState = rememberLazyListState()
     LaunchedEffect(backupExpanded) {
-        if (backupExpanded) utilityListState.scrollToItem(3)
+        if (backupExpanded) utilityListState.scrollToItem(4)
     }
     Column(Modifier.fillMaxHeight()) {
         Row(
@@ -146,6 +173,22 @@ internal fun WorkspaceDrawerContent(
             verticalArrangement = Arrangement.Bottom,
         ) {
             item { HorizontalDivider() }
+            if (onOpenAppSettings != null) {
+                item {
+                    NavigationDrawerItem(
+                        label = {
+                            Column {
+                                Text("App settings")
+                                Text(sharedSummary, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+                            }
+                        },
+                        selected = false,
+                        icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                        onClick = onOpenAppSettings,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
+            }
             item {
                 NavigationDrawerItem(
                     label = {

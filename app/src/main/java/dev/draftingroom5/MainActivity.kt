@@ -790,6 +790,7 @@ private fun DraftingRoom5App(
             AppRoute.Photos -> dev.draftingroom5.photos.PhotoArchiveTheme {
                 dev.draftingroom5.photos.PhotoArchiveWorkspaceScreen(
                     onSwitchWorkspace = navigation::switchWorkspace,
+                    onOpenGenealogyPerson = { id -> navigation.navigate(AppRoute.GenealogyPerson(id)) },
                     updatePresentation = updateSettingsPresentation(updateStatus, updateBusy, updateActionMessage, BuildConfig.VERSION_NAME),
                     onUpdate = checkAndInstallUpdate,
                     backupStatus = backupStatus,

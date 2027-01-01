@@ -1,8 +1,7 @@
 package dev.draftingroom5.photos
 
 import android.content.Intent
-import android.net.Uri
-import android.provider.OpenableColumns
+import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +17,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,28 +25,31 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.CloudSync
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.PhotoAlbum
-import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,19 +60,18 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -79,10 +81,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -91,10 +93,13 @@ import dev.draftingroom5.AppWorkspace
 import dev.draftingroom5.AutomaticBackupStatus
 import dev.draftingroom5.BrandTitle
 import dev.draftingroom5.BuildConfig
+import dev.draftingroom5.DraftingRoom5Theme
+import dev.draftingroom5.SharedAppSettingsBus
+import dev.draftingroom5.SharedAppSettingsDialog
 import dev.draftingroom5.UpdateSettingsPresentation
 import dev.draftingroom5.WorkspaceDrawer
 import dev.draftingroom5.genealogy.extractDriveFolderId
-import dev.draftingroom5.genealogy.extractSafFolderDisplayName
+import dev.draftingroom5.sharedSettingsSummary
 import dev.draftingroom5.updateSettingsPresentation
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -102,19 +107,28 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.UUID
 
-internal enum class PhotoTab(val label: String, val icon: ImageVector) {
-    TRIAGE("Triage", Icons.Default.PhotoLibrary),
-    ALBUMS("Albums", Icons.Default.PhotoAlbum),
-    SEARCH("Search", Icons.Default.Search),
-    SETUP("Setup", Icons.Default.Settings),
+private enum class PhotoTab(val label: String) {
+    LIBRARY("Library"),
+    MEMORIES("Memories"),
+    REVIEW("Review"),
 }
 
+private enum class ReviewSubMode(val label: String) {
+    TAKEOUT("Takeout Triage"),
+    UNDATED("Needs Date"),
+}
+
+private data class LightboxRequest(
+    val photos: List<ArchivedPhotoRecord>,
+    val initialIndex: Int,
+)
+
 @Composable
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 internal fun PhotoArchiveWorkspaceScreen(
     onSwitchWorkspace: (AppWorkspace) -> Unit,
+    onOpenGenealogyPerson: (String) -> Unit = {},
     updatePresentation: UpdateSettingsPresentation = updateSettingsPresentation(AppUpdateStatus(), false, null, BuildConfig.VERSION_NAME),
     onUpdate: () -> Unit = {},
     backupStatus: AutomaticBackupStatus = AutomaticBackupStatus(),
@@ -125,12 +139,16 @@ internal fun PhotoArchiveWorkspaceScreen(
     onOpenBackupSettings: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val store = remember { PhotoArchiveStore.get(context) }
+    val engine = remember { PhotoArchiveEngine(context, store) }
     val scope = rememberCoroutineScope()
-    val store = remember(context) { PhotoArchiveStore.get(context) }
-    val engine = remember(context, store) { PhotoArchiveEngine(context, store) }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
-    var activeTab by rememberSaveable { mutableStateOf(PhotoTab.TRIAGE) }
+    var activeTab by rememberSaveable { mutableStateOf(PhotoTab.LIBRARY) }
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var openAlbumId by rememberSaveable { mutableStateOf<String?>(null) }
+    var libraryYearFilter by rememberSaveable { mutableStateOf<Int?>(null) }
+    var reviewSubMode by rememberSaveable { mutableStateOf(ReviewSubMode.TAKEOUT) }
 
     var config by remember { mutableStateOf(store.loadConfig()) }
     var archiveIndex by remember { mutableStateOf(store.loadIndex()) }
@@ -138,26 +156,32 @@ internal fun PhotoArchiveWorkspaceScreen(
     var hasDriveCreds by remember { mutableStateOf(store.hasDriveCredentials()) }
     var hasGeminiKey by remember { mutableStateOf(store.hasGeminiKey()) }
 
+    val sharedSettingsRev = SharedAppSettingsBus.revision
+    LaunchedEffect(sharedSettingsRev) {
+        hasDriveCreds = store.hasDriveCredentials()
+        hasGeminiKey = store.hasGeminiKey()
+        if (hasDriveCreds) PhotoThumbnailLoader.clearFailedCache()
+    }
+
     var busyMessage by remember { mutableStateOf<String?>(null) }
     var bannerMessage by remember { mutableStateOf<String?>(null) }
-    var albumSuggestions by remember { mutableStateOf<List<AiAlbumSuggestion>>(emptyList()) }
+    var aiAlbumSuggestions by remember { mutableStateOf<List<AiAlbumSuggestion>>(emptyList()) }
 
-    // Modal state
+    // Search & Ask AI state (top bar, matching Genealogy)
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var searchResult by remember { mutableStateOf<PhotoArchiveSearchAnswer?>(null) }
+    var searchBusy by remember { mutableStateOf(false) }
+
+    // Overlays & dialogs
+    var lightboxRequest by remember { mutableStateOf<LightboxRequest?>(null) }
+    var showSharedAppSettings by remember { mutableStateOf(false) }
     var editingIntakeItem by remember { mutableStateOf<PhotoIntakeItem?>(null) }
     var editingArchivedPhoto by remember { mutableStateOf<ArchivedPhotoRecord?>(null) }
     var editingSource by remember { mutableStateOf<PhotoIntakeSource?>(null) }
     var showNewAlbumDialog by remember { mutableStateOf(false) }
-    var showDriveJsonDialog by remember { mutableStateOf(false) }
-    var showGeminiKeyDialog by remember { mutableStateOf(false) }
     var showArchiveTargetDialog by remember { mutableStateOf(false) }
     var showTakeoutGuideDialog by remember { mutableStateOf(false) }
     var pendingLocalZipSourceId by remember { mutableStateOf<String?>(null) }
-    var pendingSafPickerTarget by remember { mutableStateOf<String?>(null) } // "archive" or sourceId
-
-    // Search tab state
-    var searchQuery by rememberSaveable { mutableStateOf("") }
-    var searchResult by remember { mutableStateOf<PhotoArchiveSearchAnswer?>(null) }
-    var searchBusy by remember { mutableStateOf(false) }
 
     fun reloadAll() {
         config = store.loadConfig()
@@ -167,83 +191,86 @@ internal fun PhotoArchiveWorkspaceScreen(
         hasGeminiKey = store.hasGeminiKey()
     }
 
-    // File pickers
-    val driveConfigFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            val raw = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-            }.getOrNull()
-            val imported = raw?.let { store.importDriveCredentialsJson(it) }
-            reloadAll()
-            bannerMessage = if (imported != null) {
-                "Google Drive credentials imported."
-            } else {
-                "Could not read a valid Google Drive OAuth config JSON."
-            }
-        }
-    }
-
     val localZipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val srcId = pendingLocalZipSourceId
+        val srcId = pendingLocalZipSourceId ?: return@rememberLauncherForActivityResult
         pendingLocalZipSourceId = null
-        if (uri != null && srcId != null) {
-            val displayName = resolveDisplayName(context, uri) ?: "takeout.zip"
+        if (uri == null) return@rememberLauncherForActivityResult
+        val name = resolveSafDisplayName(context, uri) ?: "takeout.zip"
+        scope.launch {
+            busyMessage = "Importing $name…"
+            val report = engine.importLocalTakeoutZip(srcId, uri, name) { msg -> busyMessage = msg }
+            busyMessage = null
+            reloadAll()
+            bannerMessage = formatScanReport(report)
+            if (report.itemsQueued > 0) {
+                settingsOpen = false
+                activeTab = PhotoTab.REVIEW
+                reviewSubMode = ReviewSubMode.TAKEOUT
+            }
+        }
+    }
+
+    val archiveFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(uri, flags)
+        }
+        val displayName = resolveTreeDisplayName(uri)
+        val updated = config.copy(
+            archiveTarget = ArchiveStorageTarget(
+                locationKind = PhotoLocationKind.DEVICE_FOLDER,
+                folderRef = uri.toString(),
+                folderName = displayName,
+            ),
+        )
+        config = store.saveConfig(updated)
+        bannerMessage = "Family Archive folder set to $displayName."
+    }
+
+    val sourceFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val target = editingSource ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        editingSource = target.copy(
+            locationKind = PhotoLocationKind.DEVICE_FOLDER,
+            folderRef = uri.toString(),
+            folderName = resolveTreeDisplayName(uri),
+        )
+    }
+
+    val runAiSearch: () -> Unit = {
+        val q = searchQuery.trim()
+        if (q.isNotBlank() && !searchBusy) {
+            keyboardController?.hide()
             scope.launch {
-                busyMessage = "Importing $displayName…"
-                val report = engine.importLocalTakeoutZip(srcId, uri, displayName) { msg ->
-                    busyMessage = msg
-                }
-                busyMessage = null
-                reloadAll()
-                bannerMessage = formatScanReport(report)
+                searchBusy = true
+                searchResult = PhotoAiAssistant.searchArchive(context, archiveIndex, q)
+                searchBusy = false
             }
         }
     }
 
-    val safFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        val targetTag = pendingSafPickerTarget
-        pendingSafPickerTarget = null
-        if (uri != null && targetTag != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                )
-            }
-            val displayName = extractSafFolderDisplayName(context, uri.toString()) ?: "Selected folder"
-            if (targetTag == "archive") {
-                config = store.saveConfig(
-                    config.copy(
-                        archiveTarget = ArchiveStorageTarget(
-                            locationKind = PhotoLocationKind.DEVICE_FOLDER,
-                            folderRef = uri.toString(),
-                            folderName = displayName,
-                        ),
-                    ),
-                )
-                bannerMessage = "Master Archive folder set to $displayName."
-            } else {
-                val updated = config.sources.map { s ->
-                    if (s.id == targetTag) {
-                        s.copy(
-                            locationKind = PhotoLocationKind.DEVICE_FOLDER,
-                            folderRef = uri.toString(),
-                            folderName = displayName,
-                        )
-                    } else s
-                }
-                config = store.saveConfig(config.copy(sources = updated))
-                editingSource = updated.firstOrNull { it.id == targetTag }
-                bannerMessage = "Source folder set to $displayName."
-            }
-        }
+    val undatedPhotos = remember(archiveIndex.photos) {
+        archiveIndex.photos.filter { it.takenDateIso.isBlank() || it.takenAtMillis <= 0L }
+            .sortedBy { it.originalFileName }
     }
-
-    BackHandler(enabled = openAlbumId != null) {
-        openAlbumId = null
-    }
+    val reviewBadgeCount = intakeQueue.size + undatedPhotos.size
 
     val openAlbum = openAlbumId?.let { id -> archiveIndex.albums.firstOrNull { it.id == id } }
+
+    BackHandler(enabled = settingsOpen || openAlbum != null || searchQuery.isNotBlank()) {
+        when {
+            settingsOpen -> settingsOpen = false
+            openAlbum != null -> openAlbumId = null
+            searchQuery.isNotBlank() -> {
+                searchQuery = ""
+                searchResult = null
+            }
+        }
+    }
 
     WorkspaceDrawer(
         active = AppWorkspace.PHOTOS,
@@ -258,55 +285,45 @@ internal fun PhotoArchiveWorkspaceScreen(
         onOpenBackupSettings = onOpenBackupSettings,
     ) { openDrawer ->
         Scaffold(
+            modifier = Modifier.fillMaxSize().background(PhotoBg),
             containerColor = PhotoBg,
             topBar = {
                 TopAppBar(
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = PhotoSurface,
+                        containerColor = PhotoBg,
                         titleContentColor = PhotoIvory,
                         navigationIconContentColor = PhotoIvory,
-                        actionIconContentColor = PhotoAmber,
+                        actionIconContentColor = PhotoMuted,
                     ),
                     navigationIcon = {
-                        if (openAlbum != null) {
-                            IconButton(onClick = { openAlbumId = null }) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to albums")
+                        when {
+                            settingsOpen -> IconButton(onClick = { settingsOpen = false }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = PhotoIvory)
+                            }
+                            openAlbum != null -> IconButton(onClick = { openAlbumId = null }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to library", tint = PhotoIvory)
+                            }
+                            searchQuery.isNotBlank() -> IconButton(onClick = { searchQuery = ""; searchResult = null }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Exit search", tint = PhotoIvory)
                             }
                         }
                     },
                     title = {
-                        if (openAlbum != null) {
-                            Text(openAlbum.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                        } else {
-                            BrandTitle("Photos", onLogoClick = openDrawer, activeWorkspace = AppWorkspace.PHOTOS)
+                        when {
+                            settingsOpen -> Text("Photos settings", color = PhotoIvory)
+                            openAlbum != null -> Text(openAlbum.title, maxLines = 1, overflow = TextOverflow.Ellipsis, color = PhotoIvory)
+                            searchQuery.isNotBlank() -> Text("Search & Ask AI", color = PhotoIvory)
+                            else -> BrandTitle("Photos", onLogoClick = openDrawer, activeWorkspace = AppWorkspace.PHOTOS)
                         }
                     },
                     actions = {
-                        if (openAlbum == null) {
-                            IconButton(
-                                enabled = busyMessage == null,
-                                onClick = { showTakeoutGuideDialog = true },
-                            ) {
-                                Icon(Icons.Default.Tune, contentDescription = "Takeout walkthrough")
+                        if (!settingsOpen) {
+                            IconButton(onClick = { settingsOpen = true }) {
+                                Icon(Icons.Default.Settings, contentDescription = "Photos settings", tint = PhotoMuted)
                             }
                         }
                     },
                 )
-            },
-            bottomBar = {
-                if (openAlbum == null) {
-                    NavigationBar(containerColor = PhotoSurface, contentColor = PhotoIvory) {
-                        PhotoTab.entries.forEach { tab ->
-                            val badgeSuffix = if (tab == PhotoTab.TRIAGE && intakeQueue.isNotEmpty()) " (${intakeQueue.size})" else ""
-                            NavigationBarItem(
-                                selected = activeTab == tab,
-                                onClick = { activeTab = tab },
-                                icon = { Icon(tab.icon, contentDescription = tab.label) },
-                                label = { Text("${tab.label}$badgeSuffix", maxLines = 1) },
-                            )
-                        }
-                    }
-                }
             },
         ) { innerPadding ->
             Column(
@@ -347,316 +364,485 @@ internal fun PhotoArchiveWorkspaceScreen(
                     }
                 }
 
-                if (openAlbum != null) {
-                    AlbumDetailScreen(
-                        album = openAlbum,
-                        photos = archiveIndex.photos.filter { it.albumId == openAlbum.id }.sortedBy { it.takenAtMillis },
+                when {
+                    settingsOpen -> PhotosSettingsScreen(
+                        config = config,
+                        index = archiveIndex,
+                        hasDriveCreds = hasDriveCreds,
                         hasGeminiKey = hasGeminiKey,
                         busy = busyMessage != null,
-                        onSaveNotesAndMeta = { title, location, tags, notes ->
+                        onOpenSharedAppSettings = { showSharedAppSettings = true },
+                        onConfigureArchiveTarget = { showArchiveTargetDialog = true },
+                        onSyncIndex = {
                             scope.launch {
-                                busyMessage = "Saving album.md and album.json…"
-                                val updatedAlbum = openAlbum.copy(
-                                    title = title.trim().ifBlank { openAlbum.title },
-                                    locationSummary = location.trim(),
-                                    tags = tags,
-                                    notesMarkdown = notes,
-                                    updatedAtMillis = System.currentTimeMillis(),
-                                )
-                                val nextIndex = store.saveIndex(
-                                    archiveIndex.copy(
-                                        albums = archiveIndex.albums.map { if (it.id == openAlbum.id) updatedAlbum else it },
-                                        photos = archiveIndex.photos.map {
-                                            if (it.albumId == openAlbum.id) it.copy(albumTitle = updatedAlbum.title) else it
-                                        },
-                                    ),
-                                )
-                                archiveIndex = nextIndex
-                                val syncRes = if (config.archiveTarget.isConfigured) {
-                                    engine.pushIndexAndAlbumDocs(nextIndex, setOf(openAlbum.id))
-                                } else Result.success(Unit)
+                                busyMessage = "Syncing Family Archive index.json…"
+                                val res = engine.syncIndexFromArchive()
                                 busyMessage = null
-                                bannerMessage = syncRes.fold(
-                                    onSuccess = { "Saved album notes and synced album.md to Master Archive." },
-                                    onFailure = { "Saved locally. Archive sync error: ${it.message}" },
+                                reloadAll()
+                                bannerMessage = res.fold(
+                                    onSuccess = {
+                                        val word = if (it.photos.size == 1) "item" else "items"
+                                        "Synced %,d archived $word from your Family Archive.".format(Locale.US, it.photos.size)
+                                    },
+                                    onFailure = { it.message ?: "Sync failed." },
                                 )
                             }
                         },
-                        onAiDraftNotes = { quickNotes, onDrafted ->
+                        onAddSource = {
+                            editingSource = PhotoIntakeSource(label = "New Takeout Source", mode = PhotoSourceMode.TRIAGE)
+                        },
+                        onEditSource = { editingSource = it },
+                        onScanSource = { src ->
                             scope.launch {
-                                busyMessage = "AI drafting album.md notes…"
-                                val members = archiveIndex.photos.filter { it.albumId == openAlbum.id }
-                                val (draft, usedGemini) = PhotoAiAssistant.draftAlbumNotes(context, openAlbum, members, quickNotes)
+                                val report = engine.scanSource(src.id) { msg -> busyMessage = msg }
                                 busyMessage = null
-                                onDrafted(draft)
-                                bannerMessage = if (usedGemini) {
-                                    "Drafted album notes with Gemini. Review and save when ready."
-                                } else {
-                                    "Drafted album notes locally. Add a Gemini API key in Setup for richer stories."
+                                reloadAll()
+                                bannerMessage = formatScanReport(report)
+                                if (report.itemsQueued > 0) {
+                                    settingsOpen = false
+                                    activeTab = PhotoTab.REVIEW
+                                    reviewSubMode = ReviewSubMode.TAKEOUT
                                 }
                             }
                         },
-                        onAiTagAlbumPhotos = {
+                        onImportZipForSource = { src ->
+                            pendingLocalZipSourceId = src.id
+                            localZipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+                        },
+                        onTrashProcessedZips = { src ->
                             scope.launch {
-                                val members = archiveIndex.photos.filter { it.albumId == openAlbum.id && it.caption.isBlank() }
-                                if (members.isEmpty()) {
-                                    bannerMessage = "Every item in this album already has a caption."
-                                    return@launch
-                                }
-                                var updatedList = archiveIndex.photos.toMutableList()
-                                var tagged = 0
-                                for ((idx, photo) in members.take(20).withIndex()) {
-                                    busyMessage = "AI tagging ${idx + 1} of ${minOf(members.size, 20)}: ${photo.originalFileName}"
-                                    val analysis = PhotoAiAssistant.analyzePhoto(
-                                        context = context,
-                                        thumbPath = photo.cachedThumbPath,
-                                        takenDateIso = photo.takenDateIso,
-                                        locationLabel = photo.locationLabel,
-                                        existingCaption = photo.caption,
-                                        takeoutAlbumName = photo.albumTitle,
-                                    )
-                                    val pos = updatedList.indexOfFirst { it.id == photo.id }
-                                    if (pos >= 0) {
-                                        updatedList[pos] = updatedList[pos].copy(
-                                            caption = analysis.caption.ifBlank { photo.caption },
-                                            aiSummary = analysis.caption,
-                                            tags = (photo.tags + analysis.tags).distinct(),
-                                            locationLabel = photo.locationLabel.ifBlank { analysis.locationHint },
-                                        )
-                                        tagged++
-                                    }
-                                }
-                                val allTags = (openAlbum.tags + updatedList.filter { it.albumId == openAlbum.id }.flatMap { it.tags }).distinct().take(12)
-                                val nextIndex = store.saveIndex(
-                                    archiveIndex.copy(
-                                        albums = archiveIndex.albums.map { if (it.id == openAlbum.id) it.copy(tags = allTags) else it },
-                                        photos = updatedList,
-                                    ),
+                                busyMessage = "Moving processed Takeout ZIPs to Drive Trash…"
+                                val res = engine.trashProcessedDriveZips(src.id)
+                                busyMessage = null
+                                reloadAll()
+                                bannerMessage = res.fold(
+                                    onSuccess = { n -> "Moved $n processed ${if (n == 1) "ZIP" else "ZIPs"} to Drive Trash." },
+                                    onFailure = { it.message ?: "Could not trash processed ZIPs." },
                                 )
-                                archiveIndex = nextIndex
-                                if (config.archiveTarget.isConfigured) {
-                                    busyMessage = "Syncing updated tags to album.json and index.json…"
-                                    engine.pushIndexAndAlbumDocs(nextIndex, setOf(openAlbum.id))
-                                }
-                                busyMessage = null
-                                bannerMessage = "Tagged $tagged ${if (tagged == 1) "item" else "items"} in ${openAlbum.title}."
                             }
                         },
-                        onEditPhoto = { editingArchivedPhoto = it },
+                        onOpenTakeoutGuide = { showTakeoutGuideDialog = true },
                     )
-                } else {
-                    when (activeTab) {
-                        PhotoTab.TRIAGE -> TriageTabContent(
-                            config = config,
-                            intakeQueue = intakeQueue,
-                            albumSuggestions = albumSuggestions,
+
+                    openAlbum != null -> {
+                        val albumPhotos = remember(archiveIndex.photos, openAlbum.id) {
+                            archiveIndex.photos.filter { it.albumId == openAlbum.id }
+                                .sortedWith(compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName })
+                        }
+                        AlbumDetailScreen(
+                            album = openAlbum,
+                            photos = albumPhotos,
+                            hasGeminiKey = hasGeminiKey,
                             busy = busyMessage != null,
-                            onScanAll = {
+                            onSaveNotesAndMeta = { title, location, tags, notes ->
                                 scope.launch {
-                                    val enabled = config.sources.filter { it.enabled && it.isConfigured }
-                                    if (enabled.isEmpty()) {
-                                        bannerMessage = "Configure at least one Takeout folder in Setup first."
-                                        activeTab = PhotoTab.SETUP
+                                    busyMessage = "Saving album.md and album.json…"
+                                    val updatedAlbum = openAlbum.copy(
+                                        title = title.trim().ifBlank { openAlbum.title },
+                                        locationSummary = location.trim(),
+                                        tags = tags,
+                                        notesMarkdown = notes,
+                                        updatedAtMillis = System.currentTimeMillis(),
+                                    )
+                                    val nextIndex = store.saveIndex(
+                                        archiveIndex.copy(
+                                            albums = archiveIndex.albums.map { if (it.id == openAlbum.id) updatedAlbum else it },
+                                            photos = archiveIndex.photos.map {
+                                                if (it.albumId == openAlbum.id) it.copy(albumTitle = updatedAlbum.title) else it
+                                            },
+                                        ),
+                                    )
+                                    archiveIndex = nextIndex
+                                    val syncRes = if (config.archiveTarget.isConfigured) {
+                                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(openAlbum.id))
+                                    } else Result.success(Unit)
+                                    busyMessage = null
+                                    bannerMessage = syncRes.fold(
+                                        onSuccess = { "Saved album notes and synced album.md to Family Archive." },
+                                        onFailure = { "Saved locally. Sync error: ${it.message}" },
+                                    )
+                                }
+                            },
+                            onAiDraftNotes = { quickNotes, onDrafted ->
+                                scope.launch {
+                                    busyMessage = "AI drafting album.md notes…"
+                                    val (draft, usedGemini) = PhotoAiAssistant.draftAlbumNotes(context, openAlbum, albumPhotos, quickNotes)
+                                    busyMessage = null
+                                    onDrafted(draft)
+                                    bannerMessage = if (usedGemini) {
+                                        "Drafted album notes with Gemini. Review and save when ready."
+                                    } else {
+                                        "Drafted notes locally. Add your Gemini API key in App Settings for richer stories."
+                                    }
+                                }
+                            },
+                            onAiTagAlbumPhotos = {
+                                scope.launch {
+                                    val members = albumPhotos.filter { it.caption.isBlank() }
+                                    if (members.isEmpty()) {
+                                        bannerMessage = "Every item in this album already has a caption."
                                         return@launch
                                     }
-                                    val messages = mutableListOf<String>()
-                                    for (src in enabled) {
-                                        val report = engine.scanSource(src.id) { msg -> busyMessage = msg }
-                                        messages.add(formatScanReport(report))
-                                    }
-                                    busyMessage = null
-                                    reloadAll()
-                                    bannerMessage = messages.joinToString(" · ")
-                                }
-                            },
-                            onImportLocalZip = {
-                                val triageSrc = config.sources.firstOrNull { it.mode == PhotoSourceMode.TRIAGE }
-                                    ?: config.sources.firstOrNull()
-                                if (triageSrc == null) {
-                                    activeTab = PhotoTab.SETUP
-                                } else {
-                                    pendingLocalZipSourceId = triageSrc.id
-                                    localZipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
-                                }
-                            },
-                            onAiSuggestAlbums = {
-                                scope.launch {
-                                    val candidates = intakeQueue.filter { it.decision != PhotoTriageDecision.SKIP }
-                                    if (candidates.isEmpty()) {
-                                        bannerMessage = "No items in the triage queue to organize."
-                                        return@launch
-                                    }
-                                    busyMessage = "AI grouping ${candidates.size} ${if (candidates.size == 1) "item" else "items"} into candidate albums…"
-                                    albumSuggestions = PhotoAiAssistant.suggestAlbums(context, candidates)
-                                    busyMessage = null
-                                    bannerMessage = "Generated ${albumSuggestions.size} album ${if (albumSuggestions.size == 1) "suggestion" else "suggestions"}."
-                                }
-                            },
-                            onApplyAlbumSuggestion = { suggestion ->
-                                val idSet = suggestion.itemIds.toSet()
-                                intakeQueue = store.saveIntakeQueue(
-                                    intakeQueue.map { item ->
-                                        if (item.id in idSet) {
-                                            item.copy(
-                                                assignedAlbumTitle = suggestion.suggestedTitle,
-                                                suggestedAlbumTitle = suggestion.suggestedTitle,
-                                                locationLabel = item.locationLabel.ifBlank { suggestion.locationHint },
-                                                aiTags = (item.aiTags + suggestion.tags).distinct(),
-                                                decision = if (item.decision == PhotoTriageDecision.PENDING) PhotoTriageDecision.KEEP else item.decision,
+                                    val updatedList = archiveIndex.photos.toMutableList()
+                                    var tagged = 0
+                                    for ((idx, photo) in members.take(20).withIndex()) {
+                                        busyMessage = "AI tagging ${idx + 1} of ${minOf(members.size, 20)}: ${photo.originalFileName}"
+                                        // Ensure a thumbnail exists for Gemini visual tagging if needed
+                                        val localThumb = store.thumbFileFor(photo.sha256).takeIf { it.exists() && it.length() > 0L }?.absolutePath
+                                            ?: photo.cachedThumbPath
+                                        val analysis = PhotoAiAssistant.analyzePhoto(
+                                            context = context,
+                                            thumbPath = localThumb,
+                                            takenDateIso = photo.takenDateIso,
+                                            locationLabel = photo.locationLabel,
+                                            existingCaption = photo.caption,
+                                            takeoutAlbumName = photo.albumTitle,
+                                        )
+                                        val pos = updatedList.indexOfFirst { it.id == photo.id }
+                                        if (pos >= 0) {
+                                            updatedList[pos] = updatedList[pos].copy(
+                                                caption = analysis.caption.ifBlank { updatedList[pos].caption },
+                                                aiSummary = analysis.caption,
+                                                tags = (updatedList[pos].tags + analysis.tags).distinct(),
+                                                locationLabel = updatedList[pos].locationLabel.ifBlank { analysis.locationHint },
                                             )
-                                        } else item
+                                            tagged++
+                                        }
+                                    }
+                                    val nextIndex = store.saveIndex(archiveIndex.copy(photos = updatedList))
+                                    archiveIndex = nextIndex
+                                    if (config.archiveTarget.isConfigured) {
+                                        busyMessage = "Syncing AI tags to album.md and index.json…"
+                                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(openAlbum.id))
+                                    }
+                                    busyMessage = null
+                                    bannerMessage = "AI tagged $tagged ${if (tagged == 1) "item" else "items"} in ${openAlbum.title}."
+                                }
+                            },
+                            onOpenLightbox = { idx -> lightboxRequest = LightboxRequest(albumPhotos, idx) },
+                            onEditPhoto = { editingArchivedPhoto = it },
+                        )
+                    }
+
+                    else -> {
+                        // Top Pill Search & Ask AI Bar (matching Genealogy)
+                        if (archiveIndex.photos.isNotEmpty() || searchQuery.isNotBlank()) {
+                            TextField(
+                                value = searchQuery,
+                                onValueChange = { next ->
+                                    searchQuery = next
+                                    searchResult = if (next.isBlank()) null else PhotoAiAssistant.localSearchArchive(archiveIndex, next)
+                                },
+                                placeholder = {
+                                    Text(
+                                        if (archiveIndex.photos.isNotEmpty()) {
+                                            "Search %,d photos or ask AI…".format(Locale.US, archiveIndex.photos.size)
+                                        } else {
+                                            "Search photos or ask AI…"
+                                        },
+                                        color = PhotoMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = PhotoMuted) },
+                                trailingIcon = {
+                                    if (searchQuery.isNotEmpty()) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            IconButton(onClick = runAiSearch, enabled = !searchBusy) {
+                                                if (searchBusy) {
+                                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = PhotoAmber)
+                                                } else {
+                                                    Icon(Icons.Default.AutoAwesome, contentDescription = "Ask AI", tint = PhotoAmber)
+                                                }
+                                            }
+                                            IconButton(onClick = { searchQuery = ""; searchResult = null }) {
+                                                Icon(Icons.Default.Clear, contentDescription = "Clear search", tint = PhotoMuted)
+                                            }
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { runAiSearch() }),
+                                shape = RoundedCornerShape(999.dp),
+                                colors = TextFieldDefaults.colors(
+                                    focusedContainerColor = PhotoSurface,
+                                    unfocusedContainerColor = PhotoSurface,
+                                    focusedIndicatorColor = Color.Transparent,
+                                    unfocusedIndicatorColor = Color.Transparent,
+                                    focusedTextColor = PhotoIvory,
+                                    unfocusedTextColor = PhotoIvory,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                                    .border(1.dp, PhotoBorder, RoundedCornerShape(999.dp)),
+                            )
+                        }
+
+                        if (searchQuery.isNotBlank()) {
+                            SearchResultsContent(
+                                index = archiveIndex,
+                                result = searchResult,
+                                busy = searchBusy,
+                                hasGeminiKey = hasGeminiKey,
+                                onAskAi = runAiSearch,
+                                onOpenAlbum = { albumId ->
+                                    searchQuery = ""
+                                    searchResult = null
+                                    openAlbumId = albumId
+                                },
+                                onOpenLightbox = { list, idx -> lightboxRequest = LightboxRequest(list, idx) },
+                            )
+                        } else {
+                            // 3-Tab Underline Bar (matching Genealogy: Library | Memories | Review)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 8.dp, end = 8.dp, top = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Bottom,
+                            ) {
+                                PhotoTab.entries.forEach { tab ->
+                                    val active = tab == activeTab
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { activeTab = tab }
+                                            .padding(top = 8.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.height(22.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = tab.label,
+                                                color = if (active) PhotoAmber else PhotoMuted,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (tab == PhotoTab.REVIEW && reviewBadgeCount > 0) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .height(17.dp)
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(PhotoAmber)
+                                                        .padding(horizontal = 5.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(
+                                                        text = if (reviewBadgeCount > 99) "99+" else reviewBadgeCount.toString(),
+                                                        color = PhotoBg,
+                                                        fontSize = 10.sp,
+                                                        lineHeight = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Box(
+                                            Modifier
+                                                .fillMaxWidth(0.75f)
+                                                .height(2.dp)
+                                                .background(if (active) PhotoAmber else Color.Transparent),
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = PhotoBorder)
+
+                            when (activeTab) {
+                                PhotoTab.LIBRARY -> LibraryTabContent(
+                                    index = archiveIndex,
+                                    selectedYear = libraryYearFilter,
+                                    onSelectYear = { libraryYearFilter = it },
+                                    onOpenAlbum = { openAlbumId = it },
+                                    onNewAlbum = { showNewAlbumDialog = true },
+                                    onOpenSettings = { settingsOpen = true },
+                                    onSyncArchive = {
+                                        scope.launch {
+                                            busyMessage = "Syncing index.json from Family Archive…"
+                                            val res = engine.syncIndexFromArchive()
+                                            busyMessage = null
+                                            reloadAll()
+                                            bannerMessage = res.fold(
+                                                onSuccess = {
+                                                    val word = if (it.photos.size == 1) "item" else "items"
+                                                    "Synced %,d archived $word.".format(Locale.US, it.photos.size)
+                                                },
+                                                onFailure = { it.message ?: "Sync failed." },
+                                            )
+                                        }
                                     },
                                 )
-                                albumSuggestions = albumSuggestions.filterNot { it.id == suggestion.id }
-                                bannerMessage = "Assigned ${suggestion.itemIds.size} ${if (suggestion.itemIds.size == 1) "item" else "items"} to \"${suggestion.suggestedTitle}\"."
-                            },
-                            onDismissSuggestion = { suggestion ->
-                                albumSuggestions = albumSuggestions.filterNot { it.id == suggestion.id }
-                            },
-                            onSetDecision = { itemId, decision ->
-                                intakeQueue = store.saveIntakeQueue(
-                                    intakeQueue.map { if (it.id == itemId) it.copy(decision = decision) else it },
+
+                                PhotoTab.MEMORIES -> MemoriesTabContent(
+                                    index = archiveIndex,
+                                    onOpenLightbox = { list, idx -> lightboxRequest = LightboxRequest(list, idx) },
+                                    onOpenGenealogyPerson = onOpenGenealogyPerson,
+                                    onJumpToYear = { year ->
+                                        libraryYearFilter = year
+                                        activeTab = PhotoTab.LIBRARY
+                                    },
                                 )
-                            },
-                            onAiTagItem = { item ->
-                                scope.launch {
-                                    busyMessage = "AI analyzing ${item.originalFileName}…"
-                                    val analysis = PhotoAiAssistant.analyzePhoto(
-                                        context = context,
-                                        thumbPath = item.cachedThumbPath,
-                                        takenDateIso = item.takenDateIso,
-                                        locationLabel = item.locationLabel,
-                                        existingCaption = item.effectiveCaption,
-                                        takeoutAlbumName = item.takeoutAlbumName,
-                                    )
-                                    intakeQueue = store.saveIntakeQueue(
-                                        intakeQueue.map { cur ->
-                                            if (cur.id == item.id) {
-                                                cur.copy(
-                                                    aiCaption = analysis.caption,
-                                                    aiTags = (cur.aiTags + analysis.tags).distinct(),
-                                                    locationLabel = cur.locationLabel.ifBlank { analysis.locationHint },
-                                                )
-                                            } else cur
-                                        },
-                                    )
-                                    busyMessage = null
-                                }
-                            },
-                            onEditItem = { editingIntakeItem = it },
-                            onCommit = {
-                                scope.launch {
-                                    busyMessage = "Archiving selected keepers…"
-                                    val summary = engine.commitTriagedDecisions { msg -> busyMessage = msg }
-                                    busyMessage = null
-                                    reloadAll()
-                                    bannerMessage = formatCommitSummary(summary)
-                                }
-                            },
-                            onOpenSetup = { activeTab = PhotoTab.SETUP },
-                        )
 
-                        PhotoTab.ALBUMS -> AlbumsTabContent(
-                            index = archiveIndex,
-                            onOpenAlbum = { openAlbumId = it },
-                            onNewAlbum = { showNewAlbumDialog = true },
-                            onSyncArchive = {
-                                scope.launch {
-                                    busyMessage = "Syncing index.json from Master Archive…"
-                                    val res = engine.syncIndexFromArchive()
-                                    busyMessage = null
-                                    reloadAll()
-                                    bannerMessage = res.fold(
-                                        onSuccess = { idx ->
-                                            "Synced ${idx.albums.size} ${if (idx.albums.size == 1) "album" else "albums"} and ${idx.photos.size} ${if (idx.photos.size == 1) "item" else "items"}."
-                                        },
-                                        onFailure = { it.message ?: "Archive sync failed." },
-                                    )
-                                }
-                            },
-                        )
-
-                        PhotoTab.SEARCH -> SearchTabContent(
-                            index = archiveIndex,
-                            query = searchQuery,
-                            result = searchResult,
-                            busy = searchBusy,
-                            hasGeminiKey = hasGeminiKey,
-                            onQueryChange = {
-                                searchQuery = it
-                                searchResult = if (it.isBlank()) null else PhotoAiAssistant.localSearchArchive(archiveIndex, it)
-                            },
-                            onAskAi = {
-                                scope.launch {
-                                    searchBusy = true
-                                    searchResult = PhotoAiAssistant.searchArchive(context, archiveIndex, searchQuery)
-                                    searchBusy = false
-                                }
-                            },
-                            onOpenAlbum = { openAlbumId = it },
-                            onInspectPhoto = { editingArchivedPhoto = it },
-                        )
-
-                        PhotoTab.SETUP -> SetupTabContent(
-                            config = config,
-                            index = archiveIndex,
-                            hasDriveCreds = hasDriveCreds,
-                            hasGeminiKey = hasGeminiKey,
-                            busy = busyMessage != null,
-                            onImportDriveJsonFile = { driveConfigFilePicker.launch(arrayOf("application/json", "*/*")) },
-                            onPasteDriveJson = { showDriveJsonDialog = true },
-                            onConfigureGemini = { showGeminiKeyDialog = true },
-                            onConfigureArchiveTarget = { showArchiveTargetDialog = true },
-                            onSyncIndex = {
-                                scope.launch {
-                                    busyMessage = "Syncing Master Archive index.json…"
-                                    val res = engine.syncIndexFromArchive()
-                                    busyMessage = null
-                                    reloadAll()
-                                    bannerMessage = res.fold(
-                                        onSuccess = { "Master Archive index synced (${it.photos.size} archived ${if (it.photos.size == 1) "item" else "items"})." },
-                                        onFailure = { it.message ?: "Sync failed." },
-                                    )
-                                }
-                            },
-                            onAddSource = {
-                                editingSource = PhotoIntakeSource(label = "New Takeout Source", mode = PhotoSourceMode.TRIAGE)
-                            },
-                            onEditSource = { editingSource = it },
-                            onScanSource = { src ->
-                                scope.launch {
-                                    val report = engine.scanSource(src.id) { msg -> busyMessage = msg }
-                                    busyMessage = null
-                                    reloadAll()
-                                    bannerMessage = formatScanReport(report)
-                                    if (report.itemsQueued > 0) activeTab = PhotoTab.TRIAGE
-                                }
-                            },
-                            onImportZipForSource = { src ->
-                                pendingLocalZipSourceId = src.id
-                                localZipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
-                            },
-                            onTrashProcessedZips = { src ->
-                                scope.launch {
-                                    busyMessage = "Moving processed Takeout ZIPs to Drive Trash…"
-                                    val res = engine.trashProcessedDriveZips(src.id)
-                                    busyMessage = null
-                                    reloadAll()
-                                    bannerMessage = res.fold(
-                                        onSuccess = { n -> "Moved $n processed ${if (n == 1) "ZIP" else "ZIPs"} to Drive Trash." },
-                                        onFailure = { it.message ?: "Could not trash processed ZIPs." },
-                                    )
-                                }
-                            },
-                            onOpenTakeoutGuide = { showTakeoutGuideDialog = true },
-                        )
+                                PhotoTab.REVIEW -> ReviewTabContent(
+                                    subMode = reviewSubMode,
+                                    onSelectSubMode = { reviewSubMode = it },
+                                    intakeQueue = intakeQueue,
+                                    undatedPhotos = undatedPhotos,
+                                    sources = config.sources,
+                                    suggestions = aiAlbumSuggestions,
+                                    busy = busyMessage != null,
+                                    onScanAllSources = {
+                                        scope.launch {
+                                            val configured = config.sources.filter { it.isConfigured }
+                                            if (configured.isEmpty()) {
+                                                bannerMessage = "Add your Takeout folders in Photos settings first."
+                                                return@launch
+                                            }
+                                            val summaries = mutableListOf<String>()
+                                            for (src in configured) {
+                                                val rep = engine.scanSource(src.id) { msg -> busyMessage = msg }
+                                                summaries.add(formatScanReport(rep))
+                                            }
+                                            busyMessage = null
+                                            reloadAll()
+                                            bannerMessage = summaries.joinToString(" ")
+                                        }
+                                    },
+                                    onSetDecision = { itemId, decision ->
+                                        intakeQueue = store.saveIntakeQueue(
+                                            intakeQueue.map { if (it.id == itemId) it.copy(decision = decision) else it },
+                                        )
+                                    },
+                                    onKeepAllPending = {
+                                        intakeQueue = store.saveIntakeQueue(
+                                            intakeQueue.map {
+                                                if (it.decision == PhotoTriageDecision.PENDING) it.copy(decision = PhotoTriageDecision.KEEP) else it
+                                            },
+                                        )
+                                    },
+                                    onEditItem = { editingIntakeItem = it },
+                                    onAiSuggestAlbums = {
+                                        scope.launch {
+                                            busyMessage = "Grouping items into suggested albums…"
+                                            val result = PhotoAiAssistant.suggestAlbums(context, intakeQueue)
+                                            aiAlbumSuggestions = result
+                                            busyMessage = null
+                                            bannerMessage = "Prepared ${result.size} album ${if (result.size == 1) "suggestion" else "suggestions"}."
+                                        }
+                                    },
+                                    onApplyAlbumSuggestion = { sug ->
+                                        val ids = sug.itemIds.toSet()
+                                        intakeQueue = store.saveIntakeQueue(
+                                            intakeQueue.map { item ->
+                                                if (item.id in ids) {
+                                                    item.copy(
+                                                        suggestedAlbumTitle = sug.suggestedTitle,
+                                                        assignedAlbumTitle = sug.suggestedTitle,
+                                                        locationLabel = item.locationLabel.ifBlank { sug.locationHint },
+                                                        aiTags = (item.aiTags + sug.tags).distinct(),
+                                                    )
+                                                } else item
+                                            },
+                                        )
+                                        bannerMessage = "Applied album \"${sug.suggestedTitle}\" to ${ids.size} ${if (ids.size == 1) "item" else "items"}."
+                                    },
+                                    onAiTagItem = { item ->
+                                        scope.launch {
+                                            busyMessage = "Analyzing ${item.originalFileName} with Gemini…"
+                                            val analysis = PhotoAiAssistant.analyzePhoto(
+                                                context = context,
+                                                thumbPath = item.cachedThumbPath,
+                                                takenDateIso = item.takenDateIso,
+                                                locationLabel = item.locationLabel,
+                                                existingCaption = item.effectiveCaption,
+                                                takeoutAlbumName = item.takeoutAlbumName,
+                                            )
+                                            intakeQueue = store.saveIntakeQueue(
+                                                intakeQueue.map { cur ->
+                                                    if (cur.id == item.id) {
+                                                        cur.copy(
+                                                            aiCaption = analysis.caption,
+                                                            aiTags = analysis.tags,
+                                                            locationLabel = cur.locationLabel.ifBlank { analysis.locationHint },
+                                                        )
+                                                    } else cur
+                                                },
+                                            )
+                                            busyMessage = null
+                                        }
+                                    },
+                                    onCommitDecisions = {
+                                        scope.launch {
+                                            val report = engine.commitTriagedDecisions { msg -> busyMessage = msg }
+                                            busyMessage = null
+                                            aiAlbumSuggestions = emptyList()
+                                            reloadAll()
+                                            bannerMessage = formatCommitReport(report)
+                                        }
+                                    },
+                                    onOpenLightbox = { list, idx -> lightboxRequest = LightboxRequest(list, idx) },
+                                    onBatchDateUndated = { selectedList, dateIso, albumTitle ->
+                                        scope.launch {
+                                            busyMessage = "Dating ${selectedList.size} ${if (selectedList.size == 1) "item" else "items"}…"
+                                            val res = engine.batchUpdateUndatedPhotos(
+                                                selectedPhotos = selectedList,
+                                                newTakenDateIso = dateIso,
+                                                optionalAlbumTitle = albumTitle,
+                                                onProgress = { msg -> busyMessage = msg },
+                                            )
+                                            busyMessage = null
+                                            res.fold(
+                                                onSuccess = { (nextIndex, moved) ->
+                                                    archiveIndex = nextIndex
+                                                    val itemWord = if (moved == 1) "item" else "items"
+                                                    bannerMessage = "Dated and moved $moved $itemWord to $dateIso."
+                                                },
+                                                onFailure = { err ->
+                                                    bannerMessage = err.message ?: "Batch date update failed."
+                                                },
+                                            )
+                                        }
+                                    },
+                                    onOpenSettings = { settingsOpen = true },
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // ── Dialogs ───────────────────────────────────────────────────────────────
+    // ── Overlays & Dialogs ────────────────────────────────────────────────────
+
+    lightboxRequest?.let { req ->
+        PhotoLightboxDialog(
+            photos = req.photos,
+            initialIndex = req.initialIndex,
+            engine = engine,
+            onDismiss = { lightboxRequest = null },
+            onEditPhoto = { photo ->
+                lightboxRequest = null
+                editingArchivedPhoto = photo
+            },
+            onStatusMessage = { msg -> bannerMessage = msg },
+        )
+    }
+
+    if (showSharedAppSettings) {
+        DraftingRoom5Theme {
+            SharedAppSettingsDialog(onDismiss = { showSharedAppSettings = false })
+        }
+    }
 
     editingIntakeItem?.let { item ->
         IntakeItemEditorDialog(
@@ -732,25 +918,19 @@ internal fun PhotoArchiveWorkspaceScreen(
         SourceEditorDialog(
             source = src,
             onDismiss = { editingSource = null },
-            onPickDeviceFolder = {
-                pendingSafPickerTarget = src.id
-                safFolderPicker.launch(null)
-            },
-            onSave = { updated ->
-                val exists = config.sources.any { it.id == updated.id }
-                val nextSources = if (exists) {
-                    config.sources.map { if (it.id == updated.id) updated else it }
-                } else {
-                    config.sources + updated
-                }
+            onPickDeviceFolder = { sourceFolderPicker.launch(null) },
+            onSave = { saved ->
+                val exists = config.sources.any { it.id == saved.id }
+                val nextSources = if (exists) config.sources.map { if (it.id == saved.id) saved else it } else config.sources + saved
                 config = store.saveConfig(config.copy(sources = nextSources))
                 editingSource = null
-                bannerMessage = "Saved source \"${updated.label}\"."
+                bannerMessage = "Saved source \"${saved.label}\"."
             },
             onDelete = if (config.sources.any { it.id == src.id }) {
                 {
                     config = store.saveConfig(config.copy(sources = config.sources.filterNot { it.id == src.id }))
                     editingSource = null
+                    bannerMessage = "Removed source \"${src.label}\"."
                 }
             } else null,
         )
@@ -760,56 +940,22 @@ internal fun PhotoArchiveWorkspaceScreen(
         NewAlbumDialog(
             onDismiss = { showNewAlbumDialog = false },
             onCreate = { title, year, location, notes ->
-                val album = PhotoAlbumRecord(
-                    id = UUID.randomUUID().toString(),
+                val created = PhotoAlbumRecord(
                     title = title,
                     folderName = PhotoArchiveCodec.buildAlbumFolderName(year, title),
                     year = year,
                     locationSummary = location,
                     notesMarkdown = notes,
                 )
-                val nextIndex = store.saveIndex(archiveIndex.copy(albums = archiveIndex.albums + album))
+                val nextIndex = store.saveIndex(archiveIndex.copy(albums = archiveIndex.albums + created))
                 archiveIndex = nextIndex
                 showNewAlbumDialog = false
+                openAlbumId = created.id
                 if (config.archiveTarget.isConfigured) {
                     scope.launch {
-                        busyMessage = "Creating album folder and album.md…"
-                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(album.id))
-                        busyMessage = null
-                        reloadAll()
+                        engine.pushIndexAndAlbumDocs(nextIndex, setOf(created.id))
                     }
                 }
-            },
-        )
-    }
-
-    if (showDriveJsonDialog) {
-        PasteDriveConfigDialog(
-            onDismiss = { showDriveJsonDialog = false },
-            onImport = { raw ->
-                val ok = store.importDriveCredentialsJson(raw) != null
-                reloadAll()
-                showDriveJsonDialog = false
-                bannerMessage = if (ok) "Google Drive credentials saved." else "Invalid Drive config JSON."
-            },
-        )
-    }
-
-    if (showGeminiKeyDialog) {
-        GeminiKeyDialog(
-            hasExisting = hasGeminiKey,
-            onDismiss = { showGeminiKeyDialog = false },
-            onSave = { key ->
-                val ok = store.saveGeminiKey(key)
-                reloadAll()
-                showGeminiKeyDialog = false
-                bannerMessage = if (ok) "Gemini API key saved." else "Could not save Gemini API key."
-            },
-            onClear = {
-                store.clearGeminiKey()
-                reloadAll()
-                showGeminiKeyDialog = false
-                bannerMessage = "Gemini API key cleared."
             },
         )
     }
@@ -820,11 +966,10 @@ internal fun PhotoArchiveWorkspaceScreen(
             onDismiss = { showArchiveTargetDialog = false },
             onPickDeviceFolder = {
                 showArchiveTargetDialog = false
-                pendingSafPickerTarget = "archive"
-                safFolderPicker.launch(null)
+                archiveFolderPicker.launch(null)
             },
-            onSaveDrive = { ref, name ->
-                val cleanId = extractDriveFolderId(ref)
+            onSaveDrive = { rawRef, name ->
+                val cleanId = extractDriveFolderId(rawRef)
                 config = store.saveConfig(
                     config.copy(
                         archiveTarget = ArchiveStorageTarget(
@@ -835,7 +980,7 @@ internal fun PhotoArchiveWorkspaceScreen(
                     ),
                 )
                 showArchiveTargetDialog = false
-                bannerMessage = "Master Archive Drive folder saved."
+                bannerMessage = "Family Archive Drive folder saved."
             },
         )
     }
@@ -845,326 +990,34 @@ internal fun PhotoArchiveWorkspaceScreen(
     }
 }
 
-// ── Tab 1: Triage ─────────────────────────────────────────────────────────────
+// ── Tab 1: Library (Albums by Year + Visual Album Detail Grid) ────────────────
 
 @Composable
-@OptIn(ExperimentalLayoutApi::class)
-private fun TriageTabContent(
-    config: PhotoArchiveConfig,
-    intakeQueue: List<PhotoIntakeItem>,
-    albumSuggestions: List<AiAlbumSuggestion>,
-    busy: Boolean,
-    onScanAll: () -> Unit,
-    onImportLocalZip: () -> Unit,
-    onAiSuggestAlbums: () -> Unit,
-    onApplyAlbumSuggestion: (AiAlbumSuggestion) -> Unit,
-    onDismissSuggestion: (AiAlbumSuggestion) -> Unit,
-    onSetDecision: (String, PhotoTriageDecision) -> Unit,
-    onAiTagItem: (PhotoIntakeItem) -> Unit,
-    onEditItem: (PhotoIntakeItem) -> Unit,
-    onCommit: () -> Unit,
-    onOpenSetup: () -> Unit,
-) {
-    val keepCount = intakeQueue.count { it.decision == PhotoTriageDecision.KEEP }
-    val skipCount = intakeQueue.count { it.decision == PhotoTriageDecision.SKIP }
-    val pendingCount = intakeQueue.count { it.decision == PhotoTriageDecision.PENDING }
-    var filterMode by rememberSaveable { mutableIntStateOf(0) } // 0=All, 1=Pending, 2=Keep, 3=Skip
-
-    val visibleItems = when (filterMode) {
-        1 -> intakeQueue.filter { it.decision == PhotoTriageDecision.PENDING }
-        2 -> intakeQueue.filter { it.decision == PhotoTriageDecision.KEEP }
-        3 -> intakeQueue.filter { it.decision == PhotoTriageDecision.SKIP }
-        else -> intakeQueue
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(PhotoSurface)
-                    .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Takeout Intake Queue", fontWeight = FontWeight.Bold, color = PhotoIvory)
-                        Text(
-                            "$pendingCount unreviewed · $keepCount kept · $skipCount skipped",
-                            color = PhotoMuted,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    OutlinedButton(onClick = onOpenSetup, enabled = !busy) {
-                        Text("Sources")
-                    }
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onScanAll,
-                        enabled = !busy,
-                        colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
-                    ) {
-                        Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Scan Sources")
-                    }
-                    OutlinedButton(onClick = onImportLocalZip, enabled = !busy) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Import ZIP")
-                    }
-                    if (intakeQueue.isNotEmpty()) {
-                        OutlinedButton(onClick = onAiSuggestAlbums, enabled = !busy) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("AI Organize Albums")
-                        }
-                    }
-                }
-                if (keepCount > 0 || skipCount > 0) {
-                    val keepWord = if (keepCount == 1) "keeper" else "keepers"
-                    val skipWord = if (skipCount == 1) "skip" else "skips"
-                    val label = when {
-                        keepCount > 0 && skipCount > 0 -> "Archive $keepCount $keepWord & clear $skipCount $skipWord"
-                        keepCount > 0 -> "Archive $keepCount $keepWord to Master Archive"
-                        else -> "Clear $skipCount skipped ${if (skipCount == 1) "item" else "items"}"
-                    }
-                    Button(
-                        onClick = onCommit,
-                        enabled = !busy,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = PhotoSage, contentColor = PhotoBg),
-                    ) {
-                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(label, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-        }
-
-        if (albumSuggestions.isNotEmpty()) {
-            item {
-                Text("AI Album Suggestions", fontWeight = FontWeight.SemiBold, color = PhotoAmber)
-            }
-            items(albumSuggestions, key = { it.id }) { suggestion ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(PhotoSurfaceRaised)
-                        .border(1.dp, PhotoAmber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = PhotoAmber, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(suggestion.suggestedTitle, fontWeight = FontWeight.Bold, color = PhotoIvory, modifier = Modifier.weight(1f))
-                        Text(
-                            "${suggestion.itemIds.size} ${if (suggestion.itemIds.size == 1) "item" else "items"}",
-                            color = PhotoAmber,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                    Text("${suggestion.dateRangeLabel}${if (suggestion.locationHint.isNotBlank()) " · ${suggestion.locationHint}" else ""}", color = PhotoMuted, style = MaterialTheme.typography.bodySmall)
-                    if (suggestion.summary.isNotBlank()) {
-                        Text(suggestion.summary, color = PhotoIvory.copy(alpha = 0.9f), style = MaterialTheme.typography.bodySmall)
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { onApplyAlbumSuggestion(suggestion) },
-                            colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
-                        ) {
-                            Text("Keep & Assign Album")
-                        }
-                        TextButton(onClick = { onDismissSuggestion(suggestion) }) {
-                            Text("Dismiss", color = PhotoMuted)
-                        }
-                    }
-                }
-            }
-        }
-
-        if (intakeQueue.isNotEmpty()) {
-            item {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf("All (${intakeQueue.size})", "Pending ($pendingCount)", "Keep ($keepCount)", "Skip ($skipCount)")
-                        .forEachIndexed { idx, label ->
-                            FilterChip(
-                                selected = filterMode == idx,
-                                onClick = { filterMode = idx },
-                                label = { Text(label) },
-                            )
-                        }
-                }
-            }
-        }
-
-        if (visibleItems.isEmpty()) {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(PhotoSurface)
-                        .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
-                        .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        if (intakeQueue.isEmpty()) "All caught up" else "No items match this filter",
-                        fontWeight = FontWeight.Bold,
-                        color = PhotoIvory,
-                    )
-                    Text(
-                        if (!config.archiveTarget.isConfigured) {
-                            "Head to Setup to link your Master Archive folder and Takeout folders. Start by bulk importing your Shared Family Takeout, then set a start date for your account and your wife's account."
-                        } else {
-                            "Tap Scan Sources whenever a new Google Takeout ZIP lands in Drive, or tap Import ZIP to review a local Takeout archive."
-                        },
-                        color = PhotoMuted,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            }
-        } else {
-            items(visibleItems, key = { it.id }) { item ->
-                IntakePhotoCard(
-                    item = item,
-                    busy = busy,
-                    onKeep = { onSetDecision(item.id, if (item.decision == PhotoTriageDecision.KEEP) PhotoTriageDecision.PENDING else PhotoTriageDecision.KEEP) },
-                    onSkip = { onSetDecision(item.id, if (item.decision == PhotoTriageDecision.SKIP) PhotoTriageDecision.PENDING else PhotoTriageDecision.SKIP) },
-                    onAiTag = { onAiTagItem(item) },
-                    onEdit = { onEditItem(item) },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-@OptIn(ExperimentalLayoutApi::class)
-private fun IntakePhotoCard(
-    item: PhotoIntakeItem,
-    busy: Boolean,
-    onKeep: () -> Unit,
-    onSkip: () -> Unit,
-    onAiTag: () -> Unit,
-    onEdit: () -> Unit,
-) {
-    val borderColor = when (item.decision) {
-        PhotoTriageDecision.KEEP -> PhotoSage
-        PhotoTriageDecision.SKIP -> PhotoRose.copy(alpha = 0.6f)
-        PhotoTriageDecision.PENDING -> PhotoBorder
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(PhotoSurface)
-            .border(1.5.dp, borderColor, RoundedCornerShape(14.dp))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
-            PhotoThumbBox(
-                thumbPath = item.cachedThumbPath,
-                mediaType = item.mediaType,
-                modifier = Modifier.size(92.dp),
-            )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SmallBadge(item.sourceLabel, PhotoAmber.copy(alpha = 0.2f), PhotoAmber)
-                    Text(item.takenDateIso.ifBlank { "Undated" }, color = PhotoMuted, style = MaterialTheme.typography.labelSmall)
-                    if (item.latitude != null) {
-                        Icon(Icons.Default.LocationOn, contentDescription = "Has GPS", tint = PhotoSage, modifier = Modifier.size(14.dp))
-                    }
-                }
-                Text(item.originalFileName, color = PhotoIvory, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val albumLabel = item.assignedAlbumTitle.ifBlank { item.suggestedAlbumTitle.ifBlank { item.takeoutAlbumName } }
-                if (albumLabel.isNotBlank()) {
-                    Text("Album: $albumLabel", color = PhotoSage, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (item.effectiveCaption.isNotBlank()) {
-                    Text(item.effectiveCaption, color = PhotoIvory.copy(alpha = 0.88f), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-                if (item.effectiveTags.isNotEmpty()) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        item.effectiveTags.take(5).forEach { tag ->
-                            SmallBadge("#$tag", PhotoSurfaceRaised, PhotoMuted)
-                        }
-                    }
-                }
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Button(
-                onClick = onKeep,
-                enabled = !busy,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (item.decision == PhotoTriageDecision.KEEP) PhotoSage else PhotoSurfaceRaised,
-                    contentColor = if (item.decision == PhotoTriageDecision.KEEP) PhotoBg else PhotoIvory,
-                ),
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(if (item.decision == PhotoTriageDecision.KEEP) "Kept" else "Keep")
-            }
-            OutlinedButton(
-                onClick = onSkip,
-                enabled = !busy,
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp), tint = if (item.decision == PhotoTriageDecision.SKIP) PhotoRose else PhotoMuted)
-                Spacer(Modifier.width(4.dp))
-                Text(if (item.decision == PhotoTriageDecision.SKIP) "Skipped" else "Skip", color = if (item.decision == PhotoTriageDecision.SKIP) PhotoRose else PhotoIvory)
-            }
-            IconButton(onClick = onAiTag, enabled = !busy) {
-                Icon(Icons.Default.AutoAwesome, contentDescription = "AI tag photo", tint = PhotoAmber)
-            }
-            IconButton(onClick = onEdit, enabled = !busy) {
-                Icon(Icons.Default.Edit, contentDescription = "Edit album and notes", tint = PhotoMuted)
-            }
-        }
-    }
-}
-
-// ── Tab 2: Albums & Album Detail ──────────────────────────────────────────────
-
-@Composable
-@OptIn(ExperimentalLayoutApi::class)
-private fun AlbumsTabContent(
+private fun LibraryTabContent(
     index: PhotoArchiveIndex,
+    selectedYear: Int?,
+    onSelectYear: (Int?) -> Unit,
     onOpenAlbum: (String) -> Unit,
     onNewAlbum: () -> Unit,
+    onOpenSettings: () -> Unit,
     onSyncArchive: () -> Unit,
 ) {
-    val sortedAlbums = remember(index.albums) {
-        index.albums.sortedWith(
-            compareBy<PhotoAlbumRecord> { if (it.year <= 0) 0 else 1 }
-                .thenByDescending { it.year }
-                .thenByDescending { it.startDateIso }
-                .thenBy { it.title },
-        )
+    val availableYears = remember(index.albums) {
+        index.albums.map { it.year }.distinct().sortedWith(compareBy<Int> { if (it <= 0) 0 else 1 }.thenByDescending { it })
+    }
+    val sortedAlbums = remember(index.albums, selectedYear) {
+        index.albums
+            .filter { selectedYear == null || it.year == selectedYear }
+            .sortedWith(
+                compareBy<PhotoAlbumRecord> { if (it.year <= 0) 0 else 1 }
+                    .thenByDescending { it.year }
+                    .thenByDescending { it.startDateIso }
+                    .thenBy { it.title },
+            )
     }
     val countsByAlbum = remember(index.photos) { index.photos.groupingBy { it.albumId }.eachCount() }
-    val thumbByPhotoId = remember(index.photos) { index.photos.associate { it.id to (it.cachedThumbPath to it.mediaType) } }
+    val photoById = remember(index.photos) { index.photos.associateBy { it.id } }
+    val firstPhotoByAlbum = remember(index.photos) { index.photos.groupBy { it.albumId }.mapValues { it.value.firstOrNull() } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1178,15 +1031,20 @@ private fun AlbumsTabContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column {
-                    Text("Master Archive", fontWeight = FontWeight.Bold, color = PhotoIvory)
+                    Text("Family Archive", fontWeight = FontWeight.Bold, color = PhotoIvory)
                     Text(
-                        "${index.albums.size} ${if (index.albums.size == 1) "album" else "albums"} · ${index.photos.size} ${if (index.photos.size == 1) "item" else "items"}",
+                        "${index.albums.size} ${if (index.albums.size == 1) "album" else "albums"} · %,d ${if (index.photos.size == 1) "item" else "items"}"
+                            .format(Locale.US, index.photos.size),
                         color = PhotoMuted,
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onSyncArchive) { Text("Sync") }
+                    OutlinedButton(onClick = onSyncArchive) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Sync")
+                    }
                     Button(
                         onClick = onNewAlbum,
                         colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
@@ -1194,6 +1052,30 @@ private fun AlbumsTabContent(
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Album")
+                    }
+                }
+            }
+        }
+
+        if (availableYears.size > 1) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = selectedYear == null,
+                        onClick = { onSelectYear(null) },
+                        label = { Text("All Years") },
+                    )
+                    availableYears.forEach { year ->
+                        FilterChip(
+                            selected = selectedYear == year,
+                            onClick = { onSelectYear(if (selectedYear == year) null else year) },
+                            label = { Text(if (year <= 0) "Needs Date" else year.toString()) },
+                        )
                     }
                 }
             }
@@ -1208,22 +1090,22 @@ private fun AlbumsTabContent(
                         .background(PhotoSurface)
                         .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
                         .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text("No archived albums yet", fontWeight = FontWeight.Bold, color = PhotoIvory)
                     Text(
-                        "Albums appear automatically when you bulk-import your Shared Family Takeout or archive keepers from Triage. Each album writes its own human-readable album.md and album.json into your Master Archive.",
+                        "Connect your Family Archive folder in Photos settings and tap Sync to load your albums, or import new photos from Google Takeout.",
                         color = PhotoMuted,
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    OutlinedButton(onClick = onOpenSettings) { Text("Open Photos Settings") }
                 }
             }
         } else {
             items(sortedAlbums, key = { it.id }) { album ->
                 val count = countsByAlbum[album.id] ?: 0
                 val isNeedsReview = album.year <= 0
-                val cover = thumbByPhotoId[album.coverPhotoId]
-                    ?: index.photos.firstOrNull { it.albumId == album.id }?.let { it.cachedThumbPath to it.mediaType }
+                val cover = photoById[album.coverPhotoId] ?: firstPhotoByAlbum[album.id]
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1240,8 +1122,10 @@ private fun AlbumsTabContent(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     PhotoThumbBox(
-                        thumbPath = cover?.first.orEmpty(),
-                        mediaType = cover?.second ?: PhotoMediaType.PHOTO,
+                        thumbPath = cover?.cachedThumbPath.orEmpty(),
+                        mediaType = cover?.mediaType ?: PhotoMediaType.PHOTO,
+                        fileRef = cover?.archiveFileRef.orEmpty(),
+                        sha256 = cover?.sha256.orEmpty(),
                         modifier = Modifier.size(68.dp),
                     )
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1268,6 +1152,7 @@ private fun AlbumsTabContent(
                             )
                         }
                     }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = PhotoMuted)
                 }
             }
         }
@@ -1284,16 +1169,563 @@ private fun AlbumDetailScreen(
     onSaveNotesAndMeta: (title: String, location: String, tags: List<String>, notes: String) -> Unit,
     onAiDraftNotes: (quickNotes: String, onDrafted: (String) -> Unit) -> Unit,
     onAiTagAlbumPhotos: () -> Unit,
+    onOpenLightbox: (Int) -> Unit,
     onEditPhoto: (ArchivedPhotoRecord) -> Unit,
 ) {
+    var notesExpanded by remember(album.id) { mutableStateOf(false) }
     var title by remember(album.id) { mutableStateOf(album.title) }
     var location by remember(album.id) { mutableStateOf(album.locationSummary) }
     var tagsText by remember(album.id) { mutableStateOf(album.tags.joinToString(", ")) }
     var notes by remember(album.id) { mutableStateOf(album.notesMarkdown) }
 
+    val photoRows = remember(photos) { photos.chunked(3) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(PhotoSurface)
+                    .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { notesExpanded = !notesExpanded },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(PhotoArchiveCodec.formatAlbumDateLabel(album), color = PhotoAmber, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "${PhotoArchiveCodec.archiveYearFolderName(album.year)}/${album.folderName} · ${photos.size} ${if (photos.size == 1) "item" else "items"}",
+                            color = PhotoMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(onClick = { notesExpanded = !notesExpanded }) {
+                        Text(if (notesExpanded) "Hide Notes" else "Edit Notes")
+                    }
+                }
+
+                if (!notesExpanded && album.notesMarkdown.isNotBlank()) {
+                    Text(
+                        album.notesMarkdown.trim(),
+                        color = PhotoIvory.copy(alpha = 0.9f),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (notesExpanded) {
+                    OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Album title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = location, onValueChange = { location = it }, label = { Text("Location") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = tagsText, onValueChange = { tagsText = it }, label = { Text("Tags (comma separated)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Album notes / story (album.md)") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                val parsedTags = tagsText.split(',').map { it.trim() }.filter { it.isNotBlank() }.distinct()
+                                onSaveNotesAndMeta(title, location, parsedTags, notes)
+                                notesExpanded = false
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = PhotoSage, contentColor = PhotoBg),
+                        ) { Text("Save Notes") }
+                        OutlinedButton(
+                            enabled = !busy,
+                            onClick = { onAiDraftNotes(notes) { drafted -> notes = drafted } },
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (hasGeminiKey) "AI Draft" else "Draft")
+                        }
+                        OutlinedButton(
+                            enabled = !busy && photos.isNotEmpty(),
+                            onClick = onAiTagAlbumPhotos,
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("AI Tag Photos")
+                        }
+                    }
+                }
+            }
+        }
+
+        items(photoRows.size) { rowIdx ->
+            val rowPhotos = photoRows[rowIdx]
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                rowPhotos.forEachIndexed { colIdx, photo ->
+                    val globalIdx = rowIdx * 3 + colIdx
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .aspectRatio(1f),
+                    ) {
+                        PhotoThumbBox(
+                            thumbPath = photo.cachedThumbPath,
+                            mediaType = photo.mediaType,
+                            fileRef = photo.archiveFileRef,
+                            sha256 = photo.sha256,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable { onOpenLightbox(globalIdx) },
+                        )
+                        if (photo.takenDateIso.isBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(4.dp)
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(PhotoAmber)
+                                    .clickable { onEditPhoto(photo) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Default.CalendarMonth, contentDescription = "Set date", tint = PhotoBg, modifier = Modifier.size(13.dp))
+                            }
+                        }
+                    }
+                }
+                repeat(3 - rowPhotos.size) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+// ── Tab 2: Memories (On This Day, Interactive Photo Map, People & Tree, Years) ─
+
+@Composable
+private fun MemoriesTabContent(
+    index: PhotoArchiveIndex,
+    onOpenLightbox: (List<ArchivedPhotoRecord>, Int) -> Unit,
+    onOpenGenealogyPerson: (String) -> Unit,
+    onJumpToYear: (Int) -> Unit,
+) {
+    val (onThisDayTitle, onThisDayPhotos) = remember(index.photos) {
+        PhotoArchiveCodec.findOnThisDayMemories(index.photos)
+    }
+    val mapClusters = remember(index.photos) {
+        PhotoArchiveCodec.clusterGpsPhotos(index.photos)
+    }
+    val people = remember(index.photos) {
+        PhotoArchiveCodec.buildPeopleDirectory(index.photos)
+    }
+    val yearSummaries = remember(index) {
+        PhotoArchiveCodec.buildYearSummaries(index)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        // 1. On This Day / Highlights
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(PhotoSurface)
+                    .border(1.dp, PhotoAmber.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = PhotoAmber, modifier = Modifier.size(18.dp))
+                    Text(onThisDayTitle, fontWeight = FontWeight.Bold, color = PhotoIvory)
+                }
+                if (onThisDayPhotos.isEmpty()) {
+                    Text(
+                        "Sync your Family Archive to see flashbacks from this day across the years.",
+                        color = PhotoMuted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(onThisDayPhotos.take(20), key = { it.id }) { photo ->
+                            val idx = onThisDayPhotos.indexOf(photo)
+                            Column(
+                                modifier = Modifier
+                                    .width(104.dp)
+                                    .clickable { onOpenLightbox(onThisDayPhotos, idx.coerceAtLeast(0)) },
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                PhotoThumbBox(
+                                    thumbPath = photo.cachedThumbPath,
+                                    mediaType = photo.mediaType,
+                                    fileRef = photo.archiveFileRef,
+                                    sha256 = photo.sha256,
+                                    modifier = Modifier.size(104.dp),
+                                )
+                                Text(
+                                    photo.takenDateIso.take(4).ifBlank { "Memory" },
+                                    color = PhotoAmber,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    photo.caption.ifBlank { photo.albumTitle },
+                                    color = PhotoMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Interactive Family Photo Map (osmdroid)
+        item {
+            PhotoArchiveMapCard(
+                clusters = mapClusters,
+                onOpenLightbox = onOpenLightbox,
+            )
+        }
+
+        // 3. People Browser + Genealogy Tree Cross-Links
+        item {
+            PhotoPeopleSection(
+                people = people,
+                onOpenLightbox = onOpenLightbox,
+                onOpenGenealogyPerson = onOpenGenealogyPerson,
+            )
+        }
+
+        // 4. Year in Review timeline
+        if (yearSummaries.isNotEmpty()) {
+            item {
+                Text("Year in Review", fontWeight = FontWeight.Bold, color = PhotoIvory, modifier = Modifier.padding(top = 4.dp))
+            }
+            items(yearSummaries, key = { it.year }) { summary ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PhotoSurface)
+                        .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
+                        .clickable { onJumpToYear(summary.year) }
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PhotoThumbBox(
+                        thumbPath = summary.coverPhoto?.cachedThumbPath.orEmpty(),
+                        mediaType = summary.coverPhoto?.mediaType ?: PhotoMediaType.PHOTO,
+                        fileRef = summary.coverPhoto?.archiveFileRef.orEmpty(),
+                        sha256 = summary.coverPhoto?.sha256.orEmpty(),
+                        modifier = Modifier.size(64.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(summary.year.toString(), fontWeight = FontWeight.Bold, color = PhotoAmber, style = MaterialTheme.typography.titleMedium)
+                        val photoWord = if (summary.photoCount == 1) "photo" else "photos"
+                        val videoWord = if (summary.videoCount == 1) "video" else "videos"
+                        val albumWord = if (summary.albumCount == 1) "album" else "albums"
+                        Text(
+                            "${summary.photoCount} $photoWord · ${summary.videoCount} $videoWord · ${summary.albumCount} $albumWord",
+                            color = PhotoMuted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (summary.topAlbums.isNotEmpty()) {
+                            Text(
+                                summary.topAlbums.joinToString(" · "),
+                                color = PhotoIvory.copy(alpha = 0.8f),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = PhotoMuted)
+                }
+            }
+        }
+    }
+}
+
+// ── Tab 3: Review (Takeout Triage + Batch Needs Date Review Cleanup) ──────────
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun ReviewTabContent(
+    subMode: ReviewSubMode,
+    onSelectSubMode: (ReviewSubMode) -> Unit,
+    intakeQueue: List<PhotoIntakeItem>,
+    undatedPhotos: List<ArchivedPhotoRecord>,
+    sources: List<PhotoIntakeSource>,
+    suggestions: List<AiAlbumSuggestion>,
+    busy: Boolean,
+    onScanAllSources: () -> Unit,
+    onSetDecision: (String, PhotoTriageDecision) -> Unit,
+    onKeepAllPending: () -> Unit,
+    onEditItem: (PhotoIntakeItem) -> Unit,
+    onAiSuggestAlbums: () -> Unit,
+    onApplyAlbumSuggestion: (AiAlbumSuggestion) -> Unit,
+    onAiTagItem: (PhotoIntakeItem) -> Unit,
+    onCommitDecisions: () -> Unit,
+    onOpenLightbox: (List<ArchivedPhotoRecord>, Int) -> Unit,
+    onBatchDateUndated: (List<ArchivedPhotoRecord>, String, String) -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Compact segmented selector for Takeout Triage vs Needs Date Batch Cleanup
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChip(
+                selected = subMode == ReviewSubMode.TAKEOUT,
+                onClick = { onSelectSubMode(ReviewSubMode.TAKEOUT) },
+                label = { Text("Takeout Triage (${intakeQueue.size})") },
+            )
+            FilterChip(
+                selected = subMode == ReviewSubMode.UNDATED,
+                onClick = { onSelectSubMode(ReviewSubMode.UNDATED) },
+                label = { Text("Needs Date (${undatedPhotos.size})") },
+            )
+        }
+
+        when (subMode) {
+            ReviewSubMode.TAKEOUT -> TakeoutTriageBody(
+                queue = intakeQueue,
+                sources = sources,
+                suggestions = suggestions,
+                busy = busy,
+                onScanAllSources = onScanAllSources,
+                onSetDecision = onSetDecision,
+                onKeepAllPending = onKeepAllPending,
+                onEditItem = onEditItem,
+                onAiSuggestAlbums = onAiSuggestAlbums,
+                onApplyAlbumSuggestion = onApplyAlbumSuggestion,
+                onAiTagItem = onAiTagItem,
+                onCommitDecisions = onCommitDecisions,
+                onOpenSettings = onOpenSettings,
+            )
+
+            ReviewSubMode.UNDATED -> BatchNeedsDateBody(
+                undatedPhotos = undatedPhotos,
+                busy = busy,
+                onOpenLightbox = onOpenLightbox,
+                onBatchDateUndated = onBatchDateUndated,
+            )
+        }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun BatchNeedsDateBody(
+    undatedPhotos: List<ArchivedPhotoRecord>,
+    busy: Boolean,
+    onOpenLightbox: (List<ArchivedPhotoRecord>, Int) -> Unit,
+    onBatchDateUndated: (List<ArchivedPhotoRecord>, String, String) -> Unit,
+) {
+    var selectedIds by remember(undatedPhotos) { mutableStateOf<Set<String>>(emptySet()) }
+    var batchDateIso by remember { mutableStateOf("") }
+    var batchAlbumTitle by remember { mutableStateOf("") }
+    val dateValid = batchDateIso.isNotBlank() && PhotoArchiveCodec.parseStartDate(batchDateIso) != null
+    val rows = remember(undatedPhotos) { undatedPhotos.chunked(3) }
+
+    if (undatedPhotos.isEmpty()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(PhotoSurface)
+                .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("All archived photos have dates!", fontWeight = FontWeight.Bold, color = PhotoSage)
+            Text(
+                "Any future Takeout photos without EXIF, sidecar, or filename dates will appear here so you can date them individually or in batches.",
+                color = PhotoMuted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(PhotoSurface)
+                    .border(1.dp, PhotoAmber.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Batch Date Cleanup", fontWeight = FontWeight.Bold, color = PhotoAmber)
+                Text(
+                    "Tap the circle on photos from the same event to select them, or tap any photo to preview full screen. Assign a date once to move all selected files out of Needs Date Review.",
+                    color = PhotoMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = { selectedIds = undatedPhotos.take(20).mapTo(LinkedHashSet()) { it.id } },
+                    ) { Text("Select First 20") }
+                    if (selectedIds.isNotEmpty()) {
+                        TextButton(onClick = { selectedIds = emptySet() }) { Text("Clear (${selectedIds.size})") }
+                    }
+                }
+                OutlinedTextField(
+                    value = batchDateIso,
+                    onValueChange = { batchDateIso = it },
+                    label = { Text("Date taken (YYYY-MM-DD)") },
+                    supportingText = {
+                        Text(
+                            if (batchDateIso.isBlank() || dateValid) "Example: 1996-12-25 or 2014-07-04"
+                            else "Use YYYY-MM-DD format",
+                        )
+                    },
+                    isError = batchDateIso.isNotBlank() && !dateValid,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = batchAlbumTitle,
+                    onValueChange = { batchAlbumTitle = it },
+                    label = { Text("Album name (optional — defaults to Month Year)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    enabled = !busy && selectedIds.isNotEmpty() && dateValid,
+                    onClick = {
+                        val chosen = undatedPhotos.filter { it.id in selectedIds }
+                        onBatchDateUndated(chosen, batchDateIso.trim(), batchAlbumTitle.trim())
+                        selectedIds = emptySet()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PhotoSage, contentColor = PhotoBg),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    val count = selectedIds.size
+                    val itemWord = if (count == 1) "Item" else "Items"
+                    Text("Date & Move $count Selected $itemWord")
+                }
+            }
+        }
+
+        items(rows.size) { rowIdx ->
+            val rowPhotos = rows[rowIdx]
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                rowPhotos.forEachIndexed { colIdx, photo ->
+                    val globalIdx = rowIdx * 3 + colIdx
+                    val isSelected = photo.id in selectedIds
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .aspectRatio(1f),
+                    ) {
+                        PhotoThumbBox(
+                            thumbPath = photo.cachedThumbPath,
+                            mediaType = photo.mediaType,
+                            fileRef = photo.archiveFileRef,
+                            sha256 = photo.sha256,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .border(
+                                    width = if (isSelected) 2.5.dp else 0.dp,
+                                    color = if (isSelected) PhotoSage else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                .clickable { onOpenLightbox(undatedPhotos, globalIdx) },
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(5.dp)
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(if (isSelected) PhotoSage else PhotoBg.copy(alpha = 0.72f))
+                                .border(1.5.dp, if (isSelected) PhotoSage else PhotoIvory, CircleShape)
+                                .clickable {
+                                    selectedIds = if (isSelected) selectedIds - photo.id else selectedIds + photo.id
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (isSelected) {
+                                Icon(Icons.Default.Check, contentDescription = "Selected", tint = PhotoBg, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                }
+                repeat(3 - rowPhotos.size) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun TakeoutTriageBody(
+    queue: List<PhotoIntakeItem>,
+    sources: List<PhotoIntakeSource>,
+    suggestions: List<AiAlbumSuggestion>,
+    busy: Boolean,
+    onScanAllSources: () -> Unit,
+    onSetDecision: (String, PhotoTriageDecision) -> Unit,
+    onKeepAllPending: () -> Unit,
+    onEditItem: (PhotoIntakeItem) -> Unit,
+    onAiSuggestAlbums: () -> Unit,
+    onApplyAlbumSuggestion: (AiAlbumSuggestion) -> Unit,
+    onAiTagItem: (PhotoIntakeItem) -> Unit,
+    onCommitDecisions: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val keepCount = queue.count { it.decision == PhotoTriageDecision.KEEP }
+    val skipCount = queue.count { it.decision == PhotoTriageDecision.SKIP }
+    val pendingCount = queue.count { it.decision == PhotoTriageDecision.PENDING }
+    var filterMode by remember { mutableStateOf("ALL") }
+
+    val filtered = remember(queue, filterMode) {
+        when (filterMode) {
+            "PENDING" -> queue.filter { it.decision == PhotoTriageDecision.PENDING }
+            "KEEP" -> queue.filter { it.decision == PhotoTriageDecision.KEEP }
+            "SKIP" -> queue.filter { it.decision == PhotoTriageDecision.SKIP }
+            else -> queue
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
@@ -1306,239 +1738,338 @@ private fun AlbumDetailScreen(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Album Notes & Metadata (album.md)", fontWeight = FontWeight.Bold, color = PhotoAmber)
-                Text(
-                    "Folder: ${PhotoArchiveCodec.archiveYearFolderName(album.year)}/${album.folderName}",
-                    color = PhotoMuted,
-                    style = MaterialTheme.typography.labelSmall,
-                )
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Album title") },
-                    singleLine = true,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = location,
-                    onValueChange = { location = it },
-                    label = { Text("Location") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = tagsText,
-                    onValueChange = { tagsText = it },
-                    label = { Text("Tags (comma separated)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = notes,
-                    onValueChange = { notes = it },
-                    label = { Text("Album notes / story (saved as album.md)") },
-                    minLines = 4,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Incoming Takeout Queue", fontWeight = FontWeight.Bold, color = PhotoIvory)
+                        Text(
+                            if (queue.isEmpty()) "No incoming Takeout items waiting for review"
+                            else "$pendingCount undecided · $keepCount kept · $skipCount skipped",
+                            color = PhotoMuted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    OutlinedButton(enabled = !busy, onClick = onScanAllSources) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Scan")
+                    }
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        enabled = !busy,
-                        onClick = {
-                            val parsedTags = tagsText.split(',').map { it.trim() }.filter { it.isNotBlank() }.distinct()
-                            onSaveNotesAndMeta(title, location, parsedTags, notes)
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = PhotoSage, contentColor = PhotoBg),
-                    ) {
-                        Text("Save & Sync album.md")
+                    if (queue.isNotEmpty()) {
+                        OutlinedButton(enabled = !busy, onClick = onAiSuggestAlbums) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("AI Organize")
+                        }
                     }
-                    OutlinedButton(
-                        enabled = !busy,
-                        onClick = { onAiDraftNotes(notes) { drafted -> notes = drafted } },
-                    ) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (hasGeminiKey) "AI Draft Notes" else "Draft Notes")
+                    if (pendingCount > 0) {
+                        OutlinedButton(enabled = !busy, onClick = onKeepAllPending) {
+                            Text("Keep All ($pendingCount)")
+                        }
                     }
-                    OutlinedButton(
-                        enabled = !busy && photos.isNotEmpty(),
-                        onClick = onAiTagAlbumPhotos,
-                    ) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("AI Tag Photos")
+                    if (keepCount > 0 || skipCount > 0) {
+                        Button(
+                            enabled = !busy,
+                            onClick = onCommitDecisions,
+                            colors = ButtonDefaults.buttonColors(containerColor = PhotoSage, contentColor = PhotoBg),
+                        ) {
+                            val keepWord = if (keepCount == 1) "Keeper" else "Keepers"
+                            val label = when {
+                                keepCount > 0 && skipCount > 0 -> "Archive $keepCount & Skip $skipCount"
+                                keepCount > 0 -> "Archive $keepCount $keepWord"
+                                else -> "Clear $skipCount Skipped"
+                            }
+                            Text(label)
+                        }
                     }
                 }
             }
         }
 
-        item {
-            Text(
-                "${photos.size} Archived ${if (photos.size == 1) "Item" else "Items"}",
-                fontWeight = FontWeight.SemiBold,
-                color = PhotoIvory,
-            )
-        }
-
-        items(photos, key = { it.id }) { photo ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(PhotoSurface)
-                    .border(1.dp, PhotoBorder, RoundedCornerShape(12.dp))
-                    .clickable { onEditPhoto(photo) }
-                    .padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PhotoThumbBox(
-                    thumbPath = photo.cachedThumbPath,
-                    mediaType = photo.mediaType,
-                    modifier = Modifier.size(64.dp),
-                )
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(photo.originalFileName, color = PhotoIvory, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        "${photo.takenDateIso.ifBlank { "Undated" }} · ${photo.sourceLabel}",
-                        color = if (photo.takenDateIso.isBlank()) PhotoAmber else PhotoMuted,
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                    if (photo.caption.isNotBlank()) {
-                        Text(photo.caption, color = PhotoIvory.copy(alpha = 0.9f), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                    if (photo.tags.isNotEmpty() || photo.peopleTags.isNotEmpty()) {
-                        Text(
-                            (photo.peopleTags.map { "@$it" } + photo.tags.map { "#$it" }).joinToString(" "),
-                            color = PhotoAmber,
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+        if (suggestions.isNotEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PhotoSurfaceRaised)
+                        .border(1.dp, PhotoAmber.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Suggested Albums", fontWeight = FontWeight.Bold, color = PhotoAmber)
+                    suggestions.forEach { sug ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PhotoSurface)
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(sug.suggestedTitle, fontWeight = FontWeight.SemiBold, color = PhotoIvory)
+                                Text(
+                                    "${sug.itemIds.size} ${if (sug.itemIds.size == 1) "item" else "items"} · ${sug.dateRangeLabel}",
+                                    color = PhotoMuted,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            TextButton(onClick = { onApplyAlbumSuggestion(sug) }) { Text("Apply") }
+                        }
                     }
                 }
-                Icon(Icons.Default.Edit, contentDescription = "Edit photo", tint = PhotoMuted, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        if (queue.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf("ALL" to "All (${queue.size})", "PENDING" to "Undecided ($pendingCount)", "KEEP" to "Keep ($keepCount)", "SKIP" to "Skip ($skipCount)")
+                        .forEach { (key, label) ->
+                            FilterChip(selected = filterMode == key, onClick = { filterMode = key }, label = { Text(label) })
+                        }
+                }
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PhotoSurface)
+                        .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val configuredCount = sources.count { it.isConfigured }
+                    Text(
+                        if (configuredCount == 0) "No Takeout folders linked yet" else "All caught up!",
+                        fontWeight = FontWeight.Bold,
+                        color = PhotoIvory,
+                    )
+                    Text(
+                        if (configuredCount == 0) {
+                            "Open Photos settings (gear icon) to link your Takeout folders and start date cutoffs."
+                        } else {
+                            "Tap Scan above whenever a new bi-monthly Google Takeout lands in Drive."
+                        },
+                        color = PhotoMuted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (configuredCount == 0) {
+                        OutlinedButton(onClick = onOpenSettings) { Text("Open Photos Settings") }
+                    }
+                }
+            }
+        } else {
+            items(filtered, key = { it.id }) { item ->
+                IntakeTriageCard(
+                    item = item,
+                    busy = busy,
+                    onKeep = { onSetDecision(item.id, PhotoTriageDecision.KEEP) },
+                    onSkip = { onSetDecision(item.id, PhotoTriageDecision.SKIP) },
+                    onEdit = { onEditItem(item) },
+                    onAiTag = { onAiTagItem(item) },
+                )
             }
         }
     }
 }
 
-// ── Tab 3: Search ─────────────────────────────────────────────────────────────
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun IntakeTriageCard(
+    item: PhotoIntakeItem,
+    busy: Boolean,
+    onKeep: () -> Unit,
+    onSkip: () -> Unit,
+    onEdit: () -> Unit,
+    onAiTag: () -> Unit,
+) {
+    val borderColor = when (item.decision) {
+        PhotoTriageDecision.KEEP -> PhotoSage
+        PhotoTriageDecision.SKIP -> PhotoRose.copy(alpha = 0.6f)
+        PhotoTriageDecision.PENDING -> PhotoBorder
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(PhotoSurface)
+            .border(1.5.dp, borderColor, RoundedCornerShape(14.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+            PhotoThumbBox(
+                thumbPath = item.cachedThumbPath,
+                mediaType = item.mediaType,
+                sha256 = item.sha256,
+                modifier = Modifier.size(88.dp),
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SmallBadge(item.sourceLabel, PhotoAmber.copy(alpha = 0.2f), PhotoAmber)
+                    Text(item.takenDateIso.ifBlank { "Undated" }, color = PhotoMuted, style = MaterialTheme.typography.labelSmall)
+                    if (item.latitude != null) {
+                        Icon(Icons.Default.LocationOn, contentDescription = "Has GPS", tint = PhotoSage, modifier = Modifier.size(14.dp))
+                    }
+                }
+                Text(item.originalFileName, color = PhotoIvory, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val albumLabel = item.assignedAlbumTitle.ifBlank { item.suggestedAlbumTitle.ifBlank { item.takeoutAlbumName } }
+                if (albumLabel.isNotBlank()) {
+                    Text("Album: $albumLabel", color = PhotoSage, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (item.effectiveCaption.isNotBlank()) {
+                    Text(item.effectiveCaption, color = PhotoIvory.copy(alpha = 0.88f), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                enabled = !busy,
+                onClick = onKeep,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (item.decision == PhotoTriageDecision.KEEP) PhotoSage else PhotoSurfaceRaised,
+                    contentColor = if (item.decision == PhotoTriageDecision.KEEP) PhotoBg else PhotoIvory,
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Keep")
+            }
+            OutlinedButton(
+                enabled = !busy,
+                onClick = onSkip,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp), tint = PhotoRose)
+                Spacer(Modifier.width(4.dp))
+                Text("Skip", color = if (item.decision == PhotoTriageDecision.SKIP) PhotoRose else PhotoIvory)
+            }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = onAiTag, enabled = !busy) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = "AI tag & caption", tint = PhotoAmber)
+            }
+            IconButton(onClick = onEdit, enabled = !busy) {
+                Icon(Icons.Default.Edit, contentDescription = "Edit album and notes", tint = PhotoMuted)
+            }
+        }
+    }
+}
+
+// ── Search Results Body (inline under pill Search bar, matching Genealogy) ────
 
 @Composable
-private fun SearchTabContent(
+private fun SearchResultsContent(
     index: PhotoArchiveIndex,
-    query: String,
     result: PhotoArchiveSearchAnswer?,
     busy: Boolean,
     hasGeminiKey: Boolean,
-    onQueryChange: (String) -> Unit,
     onAskAi: () -> Unit,
     onOpenAlbum: (String) -> Unit,
-    onInspectPhoto: (ArchivedPhotoRecord) -> Unit,
+    onOpenLightbox: (List<ArchivedPhotoRecord>, Int) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = onQueryChange,
-                    label = { Text("Search albums, captions, tags, dates, or people") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    trailingIcon = {
-                        if (query.isNotBlank()) {
-                            IconButton(onClick = { onQueryChange("") }) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear search")
-                            }
-                        }
-                    },
-                )
-                Button(
-                    onClick = onAskAi,
-                    enabled = !busy && query.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
-                ) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(if (hasGeminiKey) "Ask Gemini Archive Search" else "Search Archive")
-                }
-            }
-        }
-
         if (busy) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = PhotoAmber)
-                    Text("Searching your Master Archive…", color = PhotoMuted)
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = PhotoAmber)
+                    Text("Asking Gemini across your Family Archive…", color = PhotoMuted)
                 }
             }
         }
-
         if (result != null) {
             item {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(14.dp))
                         .background(PhotoSurfaceRaised)
-                        .border(1.dp, PhotoAmber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        .border(1.dp, PhotoAmber.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
                         .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        if (result.usedGemini) "Gemini Archive Answer" else "Archive Matches",
-                        color = PhotoAmber,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(if (result.usedGemini) "Gemini Answer" else "Instant Matches", color = PhotoAmber, fontWeight = FontWeight.Bold)
+                        if (!result.usedGemini && hasGeminiKey && !busy) {
+                            TextButton(onClick = onAskAi) { Text("Ask AI") }
+                        }
+                    }
                     Text(result.answer, color = PhotoIvory, style = MaterialTheme.typography.bodyMedium)
                 }
             }
 
-            val albums = result.matchedAlbumIds.mapNotNull { id -> index.albums.firstOrNull { it.id == id } }
-            if (albums.isNotEmpty()) {
-                item { Text("Matching Albums", color = PhotoIvory, fontWeight = FontWeight.SemiBold) }
-                items(albums, key = { "al_${it.id}" }) { album ->
+            val matchedAlbums = result.matchedAlbumIds.mapNotNull { id -> index.albums.firstOrNull { it.id == id } }
+            if (matchedAlbums.isNotEmpty()) {
+                item { Text("Matching Albums", fontWeight = FontWeight.SemiBold, color = PhotoIvory) }
+                items(matchedAlbums, key = { it.id }) { album ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .background(PhotoSurface)
-                            .border(1.dp, PhotoBorder, RoundedCornerShape(10.dp))
+                            .border(1.dp, PhotoBorder, RoundedCornerShape(12.dp))
                             .clickable { onOpenAlbum(album.id) }
                             .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(album.title, color = PhotoIvory, fontWeight = FontWeight.Bold)
-                            Text("${album.startDateIso}${if (album.locationSummary.isNotBlank()) " · ${album.locationSummary}" else ""}", color = PhotoMuted, style = MaterialTheme.typography.bodySmall)
+                            Text(album.title, color = PhotoIvory, fontWeight = FontWeight.SemiBold)
+                            Text(PhotoArchiveCodec.formatAlbumDateLabel(album), color = PhotoMuted, style = MaterialTheme.typography.labelSmall)
                         }
-                        Text("Open", color = PhotoAmber, style = MaterialTheme.typography.labelMedium)
+                        Icon(Icons.Default.ChevronRight, contentDescription = null, tint = PhotoMuted)
                     }
                 }
             }
 
-            val photos = result.matchedPhotoIds.mapNotNull { id -> index.photos.firstOrNull { it.id == id } }
-            if (photos.isNotEmpty()) {
-                item { Text("Matching Photos", color = PhotoIvory, fontWeight = FontWeight.SemiBold) }
-                items(photos.take(40), key = { "ph_${it.id}" }) { photo ->
+            val matchedPhotos = result.matchedPhotoIds.mapNotNull { id -> index.photos.firstOrNull { it.id == id } }
+            if (matchedPhotos.isNotEmpty()) {
+                item { Text("Matching Photos (${matchedPhotos.size})", fontWeight = FontWeight.SemiBold, color = PhotoIvory) }
+                items(matchedPhotos, key = { it.id }) { photo ->
+                    val idx = matchedPhotos.indexOf(photo)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .background(PhotoSurface)
-                            .border(1.dp, PhotoBorder, RoundedCornerShape(10.dp))
-                            .clickable { onInspectPhoto(photo) }
+                            .border(1.dp, PhotoBorder, RoundedCornerShape(12.dp))
+                            .clickable { onOpenLightbox(matchedPhotos, idx.coerceAtLeast(0)) }
                             .padding(10.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        PhotoThumbBox(photo.cachedThumbPath, photo.mediaType, Modifier.size(56.dp))
+                        PhotoThumbBox(
+                            thumbPath = photo.cachedThumbPath,
+                            mediaType = photo.mediaType,
+                            fileRef = photo.archiveFileRef,
+                            sha256 = photo.sha256,
+                            modifier = Modifier.size(56.dp),
+                        )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(photo.caption.ifBlank { photo.originalFileName }, color = PhotoIvory, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text("${photo.takenDateIso.ifBlank { "Undated" }} · ${photo.albumTitle}", color = PhotoMuted, style = MaterialTheme.typography.labelSmall)
@@ -1550,19 +2081,17 @@ private fun SearchTabContent(
     }
 }
 
-// ── Tab 4: Setup ──────────────────────────────────────────────────────────────
+// ── Simplified Photos Settings Screen (Top-right gear, matching Today/Genealogy)
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-private fun SetupTabContent(
+private fun PhotosSettingsScreen(
     config: PhotoArchiveConfig,
     index: PhotoArchiveIndex,
     hasDriveCreds: Boolean,
     hasGeminiKey: Boolean,
     busy: Boolean,
-    onImportDriveJsonFile: () -> Unit,
-    onPasteDriveJson: () -> Unit,
-    onConfigureGemini: () -> Unit,
+    onOpenSharedAppSettings: () -> Unit,
     onConfigureArchiveTarget: () -> Unit,
     onSyncIndex: () -> Unit,
     onAddSource: () -> Unit,
@@ -1572,177 +2101,200 @@ private fun SetupTabContent(
     onTrashProcessedZips: (PhotoIntakeSource) -> Unit,
     onOpenTakeoutGuide: () -> Unit,
 ) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        item {
-            SetupCard(title = "1. Google Drive & Gemini AI") {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(
-                        Icons.Default.CloudDone,
-                        contentDescription = null,
-                        tint = if (hasDriveCreds) PhotoSage else PhotoMuted,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        if (hasDriveCreds) "Google Drive OAuth connected (shared with Genealogy)" else "Google Drive OAuth not configured yet",
-                        color = PhotoIvory,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+        // 1. Family Archive Folder
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            PhotoSettingEyebrow("FAMILY ARCHIVE")
+            Text(
+                if (config.archiveTarget.isConfigured) {
+                    config.archiveTarget.folderName.ifBlank { config.archiveTarget.folderRef }
+                } else {
+                    "Not linked yet"
+                },
+                style = MaterialTheme.typography.titleMedium,
+                color = PhotoIvory,
+            )
+            Text(
+                if (config.archiveTarget.isConfigured) {
+                    val synced = if (config.lastIndexSyncedAtMillis > 0L) " · Synced ${formatShortTime(config.lastIndexSyncedAtMillis)}" else ""
+                    "${config.archiveTarget.locationKind.label} · %,d archived ${if (index.photos.size == 1) "item" else "items"}$synced"
+                        .format(Locale.US, index.photos.size)
+                } else {
+                    "Choose the Google Drive or device folder where your organized family photos live."
+                },
+                color = PhotoMuted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onConfigureArchiveTarget,
+                    colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (config.archiveTarget.isConfigured) "Change Folder" else "Link Archive Folder")
                 }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onImportDriveJsonFile, enabled = !busy) { Text("Import Drive JSON") }
-                    OutlinedButton(onClick = onPasteDriveJson, enabled = !busy) { Text("Paste Drive JSON") }
-                    OutlinedButton(onClick = onConfigureGemini, enabled = !busy) {
-                        Text(if (hasGeminiKey) "Gemini Key Saved" else "Add Gemini Key")
+                if (config.archiveTarget.isConfigured) {
+                    OutlinedButton(enabled = !busy, onClick = onSyncIndex) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Sync Now")
                     }
                 }
             }
         }
 
-        item {
-            SetupCard(title = "2. Canonical Master Archive Folder") {
-                val target = config.archiveTarget
-                Text(
-                    if (target.isConfigured) {
-                        "${target.folderName} (${target.locationKind.label})"
-                    } else {
-                        "Not configured — choose your Family Photos Archive folder in Google Drive or on your device."
-                    },
-                    color = if (target.isConfigured) PhotoSage else PhotoMuted,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Text(
-                    "Stores untouched original files under YYYY/Album/ alongside album.md, album.json, and index.json.",
-                    color = PhotoMuted,
-                    style = MaterialTheme.typography.labelSmall,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onConfigureArchiveTarget,
-                        enabled = !busy,
-                        colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
-                    ) { Text(if (target.isConfigured) "Change Folder" else "Choose Folder") }
-                    if (target.isConfigured) {
-                        OutlinedButton(onClick = onSyncIndex, enabled = !busy) { Text("Sync index.json") }
-                    }
-                }
-            }
-        }
+        HorizontalDivider(color = PhotoBorder)
 
-        item {
+        // 2. Takeout Sources
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("3. Google Takeout Sources", fontWeight = FontWeight.Bold, color = PhotoIvory)
-                OutlinedButton(onClick = onAddSource, enabled = !busy) {
+                PhotoSettingEyebrow("TAKEOUT SOURCES")
+                TextButton(onClick = onAddSource) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Source")
+                    Text("Add Source")
                 }
             }
-        }
-
-        items(config.sources, key = { it.id }) { src ->
-            SetupCard(title = src.label) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SmallBadge(
-                        src.mode.label,
-                        if (src.mode == PhotoSourceMode.BULK_ARCHIVE) PhotoSage.copy(alpha = 0.2f) else PhotoAmber.copy(alpha = 0.2f),
-                        if (src.mode == PhotoSourceMode.BULK_ARCHIVE) PhotoSage else PhotoAmber,
+            config.sources.forEach { src ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(PhotoSurface)
+                        .border(1.dp, PhotoBorder, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(src.label, color = PhotoIvory, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (src.startDateIso.isNotBlank()) "From ${src.startDateIso}" else "All dates",
+                            color = PhotoAmber,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    Text(
+                        if (src.isConfigured) {
+                            "${src.folderName.ifBlank { src.folderRef }} · ${src.mode.label}"
+                        } else {
+                            "Folder not linked yet · ${src.mode.label}"
+                        },
+                        color = PhotoMuted,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    if (src.startDateIso.isNotBlank()) {
-                        SmallBadge("From ${src.startDateIso}", PhotoSurfaceRaised, PhotoIvory)
-                    } else {
-                        SmallBadge("All dates", PhotoSurfaceRaised, PhotoMuted)
-                    }
-                }
-                Text(
-                    if (src.isConfigured) {
-                        "${src.folderName.ifBlank { src.folderRef.take(28) }} · ${src.processedZipKeys.size} processed ${if (src.processedZipKeys.size == 1) "ZIP" else "ZIPs"}"
-                    } else {
-                        "No folder linked yet — tap Configure to paste a Google Drive folder link or pick a phone folder."
-                    },
-                    color = PhotoMuted,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { onEditSource(src) }, enabled = !busy) { Text("Configure") }
-                    if (src.isConfigured) {
-                        Button(
-                            onClick = { onScanSource(src) },
-                            enabled = !busy,
-                            colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
-                        ) {
-                            Text(if (src.mode == PhotoSourceMode.BULK_ARCHIVE) "Bulk Import Now" else "Scan Now")
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(onClick = { onEditSource(src) }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+                            Text("Edit")
                         }
-                    }
-                    OutlinedButton(onClick = { onImportZipForSource(src) }, enabled = !busy) { Text("Pick Local ZIP") }
-                    if (src.pendingTrashZipIds.isNotEmpty()) {
-                        OutlinedButton(onClick = { onTrashProcessedZips(src) }, enabled = !busy) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Trash ${src.pendingTrashZipIds.size} ${if (src.pendingTrashZipIds.size == 1) "ZIP" else "ZIPs"}")
+                        if (src.isConfigured) {
+                            Button(
+                                enabled = !busy,
+                                onClick = { onScanSource(src) },
+                                colors = ButtonDefaults.buttonColors(containerColor = PhotoSage, contentColor = PhotoBg),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) { Text("Scan") }
+                        }
+                        TextButton(enabled = !busy, onClick = { onImportZipForSource(src) }) {
+                            Text("Import ZIP")
+                        }
+                        if (src.pendingTrashZipIds.isNotEmpty()) {
+                            TextButton(enabled = !busy, onClick = { onTrashProcessedZips(src) }) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp), tint = PhotoRose)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Trash ${src.pendingTrashZipIds.size} ZIPs", color = PhotoRose)
+                            }
                         }
                     }
                 }
             }
         }
 
-        item {
-            SetupCard(title = "Google Takeout Walkthrough & Phase 3 Readiness") {
-                Text(
-                    "Need a refresher on running the Shared Family seed export or renewing annual Incremental Takeout? Open the step-by-step guide below.",
-                    color = PhotoMuted,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                val publishedCount = index.photos.count { it.publishedTo.isNotEmpty() }
-                Text(
-                    "Archive status: ${index.photos.size} curated ${if (index.photos.size == 1) "item" else "items"} ready for future viewer sync ($publishedCount published).",
-                    color = PhotoSage,
-                    style = MaterialTheme.typography.labelSmall,
-                )
-                OutlinedButton(onClick = onOpenTakeoutGuide) {
-                    Text("Open Takeout Walkthrough")
+        HorizontalDivider(color = PhotoBorder)
+
+        // 3. Shared Connections (links directly to left-drawer App Settings popup)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            PhotoSettingEyebrow("SHARED CONNECTIONS")
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenSharedAppSettings)
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Gemini AI & Google Drive", color = PhotoIvory, fontWeight = FontWeight.Medium)
+                    Text(
+                        sharedSettingsSummary(hasGeminiKey, hasDriveCreds),
+                        color = if (hasGeminiKey && hasDriveCreds) PhotoSage else PhotoAmber,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
+                TextButton(onClick = onOpenSharedAppSettings) { Text("Manage") }
             }
+        }
+
+        HorizontalDivider(color = PhotoBorder)
+
+        // 4. Takeout Guide
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onOpenTakeoutGuide)
+                .padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                PhotoSettingEyebrow("GUIDE")
+                Spacer(Modifier.height(4.dp))
+                Text("Google Takeout Setup Walkthrough", color = PhotoIvory, fontWeight = FontWeight.Medium)
+                Text("Step-by-step instructions for Incremental Takeout", color = PhotoMuted, style = MaterialTheme.typography.bodySmall)
+            }
+            Icon(Icons.Default.ChevronRight, contentDescription = null, tint = PhotoMuted)
         }
     }
 }
 
 @Composable
-private fun SetupCard(
-    title: String,
-    content: @Composable () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(PhotoSurface)
-            .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(title, fontWeight = FontWeight.Bold, color = PhotoIvory)
-        content()
-    }
+private fun PhotoSettingEyebrow(label: String) {
+    Text(
+        text = label,
+        color = PhotoAmber,
+        style = MaterialTheme.typography.labelMedium,
+        letterSpacing = 1.2.sp,
+    )
 }
 
 @Composable
 private fun SmallBadge(text: String, bg: Color, fg: Color) {
-    Box(
+    Text(
+        text = text,
+        color = fg,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium,
         modifier = Modifier
             .clip(RoundedCornerShape(6.dp))
             .background(bg)
-            .padding(horizontal = 7.dp, vertical = 3.dp),
-    ) {
-        Text(text, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-    }
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    )
 }
 
 // ── Dialogs ───────────────────────────────────────────────────────────────────
@@ -1767,10 +2319,11 @@ private fun IntakeItemEditorDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                Text(item.originalFileName, style = MaterialTheme.typography.labelMedium, color = PhotoMuted)
                 OutlinedTextField(
                     value = albumTitle,
                     onValueChange = { albumTitle = it },
-                    label = { Text("Album name (leave blank for monthly)") },
+                    label = { Text("Album title (blank = automatic month)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1785,27 +2338,9 @@ private fun IntakeItemEditorDialog(
                         }
                     }
                 }
-                OutlinedTextField(
-                    value = caption,
-                    onValueChange = { caption = it },
-                    label = { Text("Caption / memory note") },
-                    minLines = 2,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = location,
-                    onValueChange = { location = it },
-                    label = { Text("Location label") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = tagsText,
-                    onValueChange = { tagsText = it },
-                    label = { Text("Tags (comma separated)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                OutlinedTextField(value = caption, onValueChange = { caption = it }, label = { Text("Caption / note") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = location, onValueChange = { location = it }, label = { Text("Location") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = tagsText, onValueChange = { tagsText = it }, label = { Text("Tags (comma separated)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
@@ -1905,25 +2440,24 @@ private fun SourceEditorDialog(
     var folderRef by remember(source.id) { mutableStateOf(source.folderRef) }
     var folderName by remember(source.id) { mutableStateOf(source.folderName) }
     var startDateIso by remember(source.id) { mutableStateOf(source.startDateIso) }
-
     val startDateValid = startDateIso.isBlank() || PhotoArchiveCodec.parseStartDate(startDateIso) != null
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Configure Takeout Source") },
+        title = { Text("Takeout Source") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("Source label") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("Source name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Text("Import behavior", style = MaterialTheme.typography.labelSmall, color = PhotoMuted)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PhotoSourceMode.entries.forEach { m ->
                         FilterChip(selected = mode == m, onClick = { mode = m }, label = { Text(m.label) })
                     }
                 }
-                Text("Folder type", style = MaterialTheme.typography.labelSmall, color = PhotoMuted)
+                Text("Folder location", style = MaterialTheme.typography.labelSmall, color = PhotoMuted)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PhotoLocationKind.entries.forEach { k ->
                         FilterChip(selected = locationKind == k, onClick = { locationKind = k }, label = { Text(k.label) })
@@ -1952,14 +2486,11 @@ private fun SourceEditorDialog(
                 OutlinedTextField(
                     value = startDateIso,
                     onValueChange = { startDateIso = it },
-                    label = { Text("Only include photos from date (YYYY-MM-DD, optional)") },
+                    label = { Text("Only include photos from date (YYYY-MM-DD)") },
                     supportingText = {
                         Text(
-                            if (startDateValid) {
-                                "Leave blank for Shared Family seed; set a cutoff date for Mine & Wife so already-backed-up older photos are skipped automatically."
-                            } else {
-                                "Use YYYY-MM-DD format, such as 2026-06-01."
-                            },
+                            if (startDateValid) "Leave blank for all dates, or enter a cutoff like 2027-01-01."
+                            else "Use YYYY-MM-DD format.",
                         )
                     },
                     isError = !startDateValid,
@@ -2007,13 +2538,13 @@ private fun NewAlbumDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Create Archive Album") },
+        title = { Text("Create Album") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Album title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = yearText, onValueChange = { yearText = it }, label = { Text("Year") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = location, onValueChange = { location = it }, label = { Text("Location (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Initial album.md notes (optional)") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notes (optional)") }, minLines = 3, modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
@@ -2038,10 +2569,10 @@ private fun ArchiveTargetDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Master Archive Destination") },
+        title = { Text("Family Archive Folder") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Paste a Google Drive folder URL/ID for cloud storage, or choose a local folder on your phone.", style = MaterialTheme.typography.bodySmall)
+                Text("Paste a Google Drive folder URL/ID for cloud storage, or choose a folder on your phone.", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(value = folderRef, onValueChange = { folderRef = it }, label = { Text("Google Drive folder URL or ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = folderName, onValueChange = { folderName = it }, label = { Text("Archive folder name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 HorizontalDivider()
@@ -2058,64 +2589,6 @@ private fun ArchiveTargetDialog(
 }
 
 @Composable
-private fun PasteDriveConfigDialog(
-    onDismiss: () -> Unit,
-    onImport: (String) -> Unit,
-) {
-    var raw by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Paste Drive OAuth JSON") },
-        text = {
-            OutlinedTextField(
-                value = raw,
-                onValueChange = { raw = it },
-                label = { Text("dr5-drive-config.json contents") },
-                minLines = 5,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        },
-        confirmButton = { Button(enabled = raw.isNotBlank(), onClick = { onImport(raw) }) { Text("Import") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
-
-@Composable
-private fun GeminiKeyDialog(
-    hasExisting: Boolean,
-    onDismiss: () -> Unit,
-    onSave: (String) -> Unit,
-    onClear: () -> Unit,
-) {
-    var key by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Gemini API Key") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "Shared securely with the Genealogy workspace via Android Keystore. Used for AI photo tagging, album organization, album.md story drafting, and archive search.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                OutlinedTextField(
-                    value = key,
-                    onValueChange = { key = it },
-                    label = { Text("Gemini API key") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (hasExisting) {
-                    TextButton(onClick = onClear) { Text("Clear saved key", color = PhotoRose) }
-                }
-            }
-        },
-        confirmButton = { Button(enabled = key.isNotBlank(), onClick = { onSave(key) }) { Text("Save") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
-}
-
-@Composable
 private fun TakeoutWalkthroughDialog(onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2123,52 +2596,65 @@ private fun TakeoutWalkthroughDialog(onDismiss: () -> Unit) {
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Step 1 — Seed from Shared Family Account", fontWeight = FontWeight.Bold, color = PhotoAmber)
+                Text("1. Verify Original Quality", fontWeight = FontWeight.Bold, color = PhotoAmber)
+                Text("On both phones: Google Photos → Profile → Photos settings → Backup → Backup quality → Original quality.", style = MaterialTheme.typography.bodySmall)
+                Text("2. Seed the Shared Family Account", fontWeight = FontWeight.Bold, color = PhotoAmber)
+                Text("Export the existing shared account into Google Drive, seed your Family Archive folder, then tap Sync in Photos settings.", style = MaterialTheme.typography.bodySmall)
+                Text("3. Schedule Incremental Takeout (Mine & Wife)", fontWeight = FontWeight.Bold, color = PhotoAmber)
                 Text(
-                    "Sign into the Shared Family account at takeout.google.com → Deselect all → select only Google Photos → Next step → Delivery: Add to Drive → Export once (ZIP, 10 GB or 50 GB split). Share that Drive Takeout folder with your main account, paste its link into 'Shared Family (Seed)' in Setup (Bulk import all), and tap Bulk Import Now.",
+                    "Sign into takeout.google.com on each account → Deselect all → select ONLY Google Photos → Add to Drive → Export every 2 months for 1 year (.zip, 2 GB or 10 GB split). Share each Takeout folder with your main Google account.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                Text("Step 2 — Ongoing Incremental Takeout (Mine & Wife)", fontWeight = FontWeight.Bold, color = PhotoAmber)
+                Text("4. Set Start-Date Cutoffs", fontWeight = FontWeight.Bold, color = PhotoAmber)
                 Text(
-                    "Sign into your account (and then your wife's) at takeout.google.com → Deselect all → select ONLY Google Photos → Next step → Delivery: Add to Drive → Frequency: Export every 2 months for 1 year (Incremental Takeout). Share each Takeout folder with your Drive account.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Text("Step 3 — Set Start Date Cutoffs", fontWeight = FontWeight.Bold, color = PhotoAmber)
-                Text(
-                    "In Setup, enter the cutoff date (YYYY-MM-DD) for 'My Photos' and 'Wife's Photos' matching when you last backed up to the Shared Family account. Older photos are skipped automatically, and only newer ones enter your Triage queue.",
+                    "In Photos settings, add each shared Takeout folder URL and set the Start Date (YYYY-MM-DD) to skip older photos already in your Family Archive.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
         },
-        confirmButton = { Button(onClick = onDismiss) { Text("Got it") } },
+        confirmButton = { Button(onClick = onDismiss) { Text("Got It") } },
     )
 }
 
-private fun resolveDisplayName(context: android.content.Context, uri: Uri): String? = runCatching {
-    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+// ── Formatting helpers ────────────────────────────────────────────────────────
+
+private fun formatScanReport(r: TakeoutScanSummary): String {
+    if (r.error != null) return "${r.sourceLabel}: ${r.error}"
+    if (r.zipsScanned == 0) return "${r.sourceLabel}: No new Takeout ZIPs found."
+    val parts = mutableListOf<String>()
+    if (r.itemsQueued > 0) parts.add("${r.itemsQueued} ready to review")
+    if (r.itemsBulkArchived > 0) parts.add("${r.itemsBulkArchived} archived")
+    if (r.skippedBeforeCutoff > 0) parts.add("${r.skippedBeforeCutoff} before cutoff")
+    if (r.skippedDuplicates > 0) parts.add("${r.skippedDuplicates} duplicates")
+    val detail = if (parts.isEmpty()) "nothing new" else parts.joinToString(", ")
+    return "${r.sourceLabel}: $detail."
+}
+
+private fun formatCommitReport(r: ArchiveCommitSummary): String {
+    if (r.error != null && r.archivedCount == 0 && r.skippedCount == 0) return r.error
+    val parts = mutableListOf<String>()
+    if (r.archivedCount > 0) parts.add("archived ${r.archivedCount} ${if (r.archivedCount == 1) "item" else "items"}")
+    if (r.skippedCount > 0) parts.add("skipped ${r.skippedCount}")
+    if (r.failedCount > 0) parts.add("${r.failedCount} failed")
+    val base = if (parts.isEmpty()) "No changes to commit." else parts.joinToString(", ").replaceFirstChar { it.uppercase(Locale.US) } + "."
+    return if (r.error != null) "$base (${r.error})" else base
+}
+
+private fun formatShortTime(millis: Long): String = runCatching {
+    DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.US)
+        .withZone(ZoneId.systemDefault())
+        .format(Instant.ofEpochMilli(millis))
+}.getOrDefault("")
+
+private fun resolveSafDisplayName(context: android.content.Context, uri: android.net.Uri): String? = runCatching {
+    context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
         if (c.moveToFirst()) c.getString(0) else null
     }
 }.getOrNull()
 
-private fun formatScanReport(report: TakeoutScanSummary): String {
-    if (report.error != null) return "${report.sourceLabel}: ${report.error}"
-    if (report.zipsScanned == 0) return "${report.sourceLabel}: No new Takeout ZIP files found."
-    val parts = mutableListOf<String>()
-    if (report.itemsBulkArchived > 0) parts.add("archived ${report.itemsBulkArchived}")
-    if (report.itemsQueued > 0) parts.add("queued ${report.itemsQueued} for review")
-    if (report.skippedBeforeCutoff > 0) parts.add("skipped ${report.skippedBeforeCutoff} older")
-    if (report.skippedDuplicates > 0) parts.add("skipped ${report.skippedDuplicates} already known")
-    val detail = if (parts.isEmpty()) "nothing new" else parts.joinToString(", ")
-    return "${report.sourceLabel}: $detail."
-}
-
-private fun formatCommitSummary(summary: ArchiveCommitSummary): String {
-    val parts = mutableListOf<String>()
-    if (summary.archivedCount > 0) parts.add("Archived ${summary.archivedCount} ${if (summary.archivedCount == 1) "keeper" else "keepers"}")
-    if (summary.skippedCount > 0) parts.add("cleared ${summary.skippedCount} skipped")
-    if (summary.failedCount > 0) parts.add("${summary.failedCount} failed")
-    val base = if (parts.isEmpty()) "Nothing to commit." else parts.joinToString(", ") + "."
-    return if (summary.error != null) "$base (${summary.error})" else base
-}
+private fun resolveTreeDisplayName(uri: android.net.Uri): String = runCatching {
+    val docId = DocumentsContract.getTreeDocumentId(uri)
+    docId.substringAfterLast('/').substringAfterLast(':').ifBlank { "Selected Folder" }
+}.getOrDefault("Selected Folder")

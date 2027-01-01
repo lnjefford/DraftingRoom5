@@ -1,7 +1,9 @@
 package dev.draftingroom5.photos
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,14 +26,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.draftingroom5.AppShapes
 import dev.draftingroom5.AppTypography
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 internal val PhotoBg = Color(0xFF0E141B)
 internal val PhotoSurface = Color(0xFF161F2A)
@@ -66,19 +72,97 @@ internal fun PhotoArchiveTheme(content: @Composable () -> Unit) {
     )
 }
 
+/**
+ * In-memory + disk-backed thumbnail loader with bounded Google Drive concurrency so scrolling
+ * thousands of cloud-seeded photos stays smooth and caches thumbnails permanently on device.
+ */
+internal object PhotoThumbnailLoader {
+    private val memoryCache = object : LruCache<String, Bitmap>(24 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+    private val driveFetchPermits = Semaphore(4)
+    private val failedDriveIds = ConcurrentHashMap.newKeySet<String>()
+
+    fun clearFailedCache() {
+        failedDriveIds.clear()
+    }
+
+    suspend fun loadThumbnail(
+        context: Context,
+        thumbPath: String,
+        fileRef: String,
+        sha256: String,
+    ): Bitmap? {
+        val cacheKey = sha256.ifBlank { fileRef.ifBlank { thumbPath } }
+        if (cacheKey.isBlank()) return null
+        memoryCache.get(cacheKey)?.let { return it }
+
+        return withContext(Dispatchers.IO) {
+            // 1. Direct local thumbnail path (e.g., extracted during Takeout scan)
+            if (thumbPath.isNotBlank()) {
+                val local = File(thumbPath)
+                if (local.exists() && local.length() > 0L) {
+                    decodeSmall(local)?.let { bmp ->
+                        memoryCache.put(cacheKey, bmp)
+                        return@withContext bmp
+                    }
+                }
+            }
+
+            // 2. Cached disk thumbnail by SHA-256 / Drive file ID
+            val store = PhotoArchiveStore.get(context)
+            val diskKey = sha256.ifBlank { fileRef }
+            val diskThumb = store.thumbFileFor(diskKey)
+            if (diskThumb.exists() && diskThumb.length() > 0L) {
+                decodeSmall(diskThumb)?.let { bmp ->
+                    memoryCache.put(cacheKey, bmp)
+                    return@withContext bmp
+                }
+            }
+
+            // 3. On-demand Google Drive thumbnail fetch (for Colab-seeded or cross-device synced items)
+            if (fileRef.isNotBlank() && fileRef !in failedDriveIds && store.hasDriveCredentials()) {
+                val ok = driveFetchPermits.withPermit {
+                    if (diskThumb.exists() && diskThumb.length() > 0L) {
+                        true
+                    } else {
+                        PhotoDriveClient(store).downloadThumbnail(fileRef, diskThumb)
+                    }
+                }
+                if (ok && diskThumb.exists() && diskThumb.length() > 0L) {
+                    decodeSmall(diskThumb)?.let { bmp ->
+                        memoryCache.put(cacheKey, bmp)
+                        return@withContext bmp
+                    }
+                } else {
+                    failedDriveIds.add(fileRef)
+                }
+            }
+            null
+        }
+    }
+
+    private fun decodeSmall(file: File): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+        var sample = 1
+        while (maxDim / sample > 480) sample *= 2
+        BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+    }.getOrNull()
+}
+
 @Composable
 internal fun PhotoThumbBox(
     thumbPath: String,
     mediaType: PhotoMediaType,
     modifier: Modifier = Modifier,
+    fileRef: String = "",
+    sha256: String = "",
 ) {
-    val bitmap by produceState<Bitmap?>(initialValue = null, thumbPath) {
-        value = withContext(Dispatchers.IO) {
-            if (thumbPath.isBlank()) return@withContext null
-            val f = File(thumbPath)
-            if (!f.exists() || f.length() == 0L) return@withContext null
-            runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull()
-        }
+    val context = LocalContext.current
+    val bitmap by produceState<Bitmap?>(initialValue = null, thumbPath, fileRef, sha256) {
+        value = PhotoThumbnailLoader.loadThumbnail(context, thumbPath, fileRef, sha256)
     }
     Box(
         modifier = modifier
@@ -102,16 +186,18 @@ internal fun PhotoThumbBox(
             )
         }
         if (mediaType == PhotoMediaType.VIDEO) {
-            Box(
+            Text(
+                text = "VIDEO",
+                color = PhotoIvory,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(4.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.72f))
-                    .padding(horizontal = 5.dp, vertical = 2.dp),
-            ) {
-                Text("VIDEO", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
-            }
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(PhotoBg.copy(alpha = 0.78f))
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+            )
         }
     }
 }

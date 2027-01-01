@@ -210,6 +210,11 @@ internal fun GenealogyWorkspaceScreen(
     var statsLoaded by remember { mutableStateOf(false) }
     var hasGeminiKey by remember { mutableStateOf(keyStore.hasKey()) }
     var hasDriveConfig by remember { mutableStateOf(driveCredStore.hasConfig()) }
+    val sharedSettingsRev = dev.draftingroom5.SharedAppSettingsBus.revision
+    LaunchedEffect(sharedSettingsRev) {
+        hasGeminiKey = keyStore.hasKey()
+        hasDriveConfig = driveCredStore.hasConfig()
+    }
     var mailboxBusy by remember { mutableStateOf(false) }
     var mailboxAutoPolled by remember { mutableStateOf(false) }
     var searchResults by remember { mutableStateOf<List<GenealogyPerson>>(emptyList()) }

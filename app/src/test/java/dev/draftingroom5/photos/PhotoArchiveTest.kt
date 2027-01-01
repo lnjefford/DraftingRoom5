@@ -297,6 +297,68 @@ class PhotoArchiveTest {
         assertTrue(suggestions.any { it.suggestedTitle == PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER && it.itemIds == listOf("u1") })
     }
 
+    @Test
+    fun buildsOnThisDayMemoriesYearSummariesGpsClustersAndPeopleDirectory() {
+        val jan1Old = LocalDate.of(2019, 1, 1).atTime(12, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val july4 = LocalDate.of(2022, 7, 4).atTime(18, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val july5 = LocalDate.of(2022, 7, 5).atTime(9, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+
+        val p1 = ArchivedPhotoRecord(
+            id = "p1", sha256 = "s1", archiveRelPath = "2019/2019-01/p1.jpg",
+            originalFileName = "p1.jpg", mimeType = "image/jpeg", mediaType = PhotoMediaType.PHOTO,
+            sizeBytes = 100L, takenAtMillis = jan1Old, takenDateIso = "2019-01-01",
+            sourceLabel = "Shared", albumId = "a1", albumTitle = "New Years 2019",
+            latitude = 44.6468, longitude = -110.8615, locationLabel = "Yellowstone",
+            peopleTags = listOf("Logan", "Ashley"),
+        )
+        val p2 = ArchivedPhotoRecord(
+            id = "p2", sha256 = "s2", archiveRelPath = "2022/2022-07/p2.mp4",
+            originalFileName = "p2.mp4", mimeType = "video/mp4", mediaType = PhotoMediaType.VIDEO,
+            sizeBytes = 500L, takenAtMillis = july4, takenDateIso = "2022-07-04",
+            sourceLabel = "Shared", albumId = "a2", albumTitle = "Summer 2022",
+            latitude = 44.6500, longitude = -110.8500, locationLabel = "Yellowstone",
+            peopleTags = listOf("logan"),
+        )
+        val p3 = ArchivedPhotoRecord(
+            id = "p3", sha256 = "s3", archiveRelPath = "2022/2022-07/p3.jpg",
+            originalFileName = "p3.jpg", mimeType = "image/jpeg", mediaType = PhotoMediaType.PHOTO,
+            sizeBytes = 200L, takenAtMillis = july5, takenDateIso = "2022-07-05",
+            sourceLabel = "Shared", albumId = "a2", albumTitle = "Summer 2022",
+            latitude = 34.0522, longitude = -118.2437, locationLabel = "Los Angeles",
+            peopleTags = listOf("Josie"),
+        )
+
+        val (title, onThisDay) = PhotoArchiveCodec.findOnThisDayMemories(listOf(p1, p2, p3), LocalDate.of(2027, 1, 1))
+        assertTrue(title.startsWith("On This Day"))
+        assertEquals(listOf("p1"), onThisDay.map { it.id })
+
+        val clusters = PhotoArchiveCodec.clusterGpsPhotos(listOf(p1, p2, p3), radiusKm = 25.0)
+        assertEquals(2, clusters.size)
+        assertEquals(2, clusters.first().photos.size)
+        assertEquals("Yellowstone", clusters.first().label)
+
+        val people = PhotoArchiveCodec.buildPeopleDirectory(listOf(p1, p2, p3))
+        assertEquals("Logan", people.first().name)
+        assertEquals(2, people.first().photoCount)
+        assertEquals(2019, people.first().minYear)
+        assertEquals(2022, people.first().maxYear)
+
+        val index = PhotoArchiveIndex(
+            albums = listOf(
+                PhotoAlbumRecord(id = "a1", title = "New Years 2019", folderName = "2019-01", year = 2019),
+                PhotoAlbumRecord(id = "a2", title = "Summer 2022", folderName = "2022-07", year = 2022),
+            ),
+            photos = listOf(p1, p2, p3),
+        )
+        val years = PhotoArchiveCodec.buildYearSummaries(index)
+        assertEquals(listOf(2022, 2019), years.map { it.year })
+        assertEquals(1, years.first().photoCount)
+        assertEquals(1, years.first().videoCount)
+
+        assertEquals("Gemini AI & Google Drive connected", dev.draftingroom5.sharedSettingsSummary(true, true))
+        assertEquals("Set up Gemini AI & Google Drive", dev.draftingroom5.sharedSettingsSummary(false, false))
+    }
+
     private fun sampleIntake(
         id: String,
         takenAtMillis: Long,
