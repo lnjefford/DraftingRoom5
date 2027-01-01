@@ -3,6 +3,7 @@ package dev.draftingroom5.photos
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -255,6 +256,42 @@ internal class PhotoDriveClient(private val store: PhotoArchiveStore) {
             conn.disconnect()
         }
     }.getOrDefault(false)
+
+    fun moveAndRenameFile(
+        fileId: String,
+        oldParentId: String,
+        newParentId: String,
+        newName: String,
+    ) {
+        val token = validAccessToken()
+        val query = buildString {
+            append("supportsAllDrives=true&fields=id")
+            if (newParentId.isNotBlank() && newParentId != oldParentId) {
+                append("&addParents=${enc(newParentId)}")
+                if (oldParentId.isNotBlank()) {
+                    append("&removeParents=${enc(oldParentId)}")
+                }
+            }
+        }
+        val conn = (URL("https://www.googleapis.com/drive/v3/files/${enc(fileId)}?$query").openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 30_000
+            requestMethod = "PATCH"
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        }
+        try {
+            val payload = JSONObject().put("name", newName).toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            if (conn.responseCode !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.readText().orEmpty()
+                error("Drive move/rename failed for '$newName' (HTTP ${conn.responseCode}): ${err.take(180)}")
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
 
     private fun uploadMultipart(
         token: String,
@@ -611,7 +648,7 @@ internal class PhotoArchiveEngine(
 
                             val canonicalName = PhotoArchiveCodec.buildCanonicalArchiveFileName(item.takenAtMillis, item.originalFileName)
                             val fileRef = uploadOriginalFromZip(target, albumFolderRef, canonicalName, item.mimeType, entry, zf)
-                            val relPath = "${updatedAlbum.year}/${updatedAlbum.folderName}/$canonicalName"
+                            val relPath = "${PhotoArchiveCodec.archiveYearFolderName(updatedAlbum.year)}/${updatedAlbum.folderName}/$canonicalName"
                             val archived = ArchivedPhotoRecord(
                                 sha256 = item.sha256,
                                 archiveRelPath = relPath,
@@ -629,7 +666,7 @@ internal class PhotoArchiveEngine(
                                 longitude = item.longitude,
                                 locationLabel = item.locationLabel,
                                 caption = item.effectiveCaption,
-                                tags = item.effectiveTags,
+                                tags = if (item.takenDateIso.isBlank()) (item.effectiveTags + "needs-date-review").distinct() else item.effectiveTags,
                                 peopleTags = item.peopleTags,
                                 aiSummary = item.aiCaption,
                                 cachedThumbPath = item.cachedThumbPath,
@@ -654,12 +691,15 @@ internal class PhotoArchiveEngine(
         // Recompute album date ranges & cover photos for touched albums
         for (albumId in touchedAlbumIds) {
             val album = albumsById[albumId] ?: continue
-            val members = archivedPhotos.filter { it.albumId == albumId }.sortedBy { it.takenAtMillis }
+            val members = archivedPhotos.filter { it.albumId == albumId }.sortedWith(
+                compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName },
+            )
             if (members.isNotEmpty()) {
+                val dated = members.filter { it.takenDateIso.isNotBlank() }
                 val allTags = (album.tags + members.flatMap { it.tags }).distinct().take(12)
                 albumsById[albumId] = album.copy(
-                    startDateIso = members.first().takenDateIso,
-                    endDateIso = members.last().takenDateIso,
+                    startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+                    endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
                     coverPhotoId = album.coverPhotoId.ifBlank { members.first().id },
                     tags = allTags,
                     updatedAtMillis = System.currentTimeMillis(),
@@ -698,6 +738,145 @@ internal class PhotoArchiveEngine(
             albumsUpdated = touchedAlbumIds.size,
             error = lastError,
         )
+    }
+
+    /**
+     * Updates an archived photo's metadata and optional capture date. When an undated item in
+     * "Needs Date Review" is assigned a real date (YYYY-MM-DD), moves and renames the file in
+     * Google Drive to its proper YYYY/YYYY-MM album folder and syncs index.json + album.md.
+     */
+    suspend fun updateArchivedPhotoMetadataAndDate(
+        photo: ArchivedPhotoRecord,
+        newTakenDateIso: String,
+        caption: String,
+        location: String,
+        tags: List<String>,
+        people: List<String>,
+        requestedAlbumId: String,
+    ): Result<PhotoArchiveIndex> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cfg = store.loadConfig()
+            val target = cfg.archiveTarget
+            val currentIndex = store.loadIndex()
+            val albumsById = currentIndex.albums.associateByTo(LinkedHashMap()) { it.id }
+
+            val cleanDateIso = newTakenDateIso.trim()
+            val parsedMillis = if (cleanDateIso.isNotBlank()) {
+                PhotoArchiveCodec.isoDateToEpochMillis(cleanDateIso)
+                    ?: error("Use YYYY-MM-DD format for the capture date.")
+            } else {
+                0L
+            }
+            val finalDateIso = if (parsedMillis > 0L) cleanDateIso else ""
+            val finalMillis = if (cleanDateIso == photo.takenDateIso && photo.takenAtMillis > 0L) photo.takenAtMillis else parsedMillis
+
+            val oldAlbum = albumsById[photo.albumId]
+            val userPickedDifferentAlbum = requestedAlbumId.isNotBlank() && requestedAlbumId != photo.albumId
+
+            var destAlbum: PhotoAlbumRecord = when {
+                userPickedDifferentAlbum && albumsById[requestedAlbumId] != null -> albumsById.getValue(requestedAlbumId)
+                (oldAlbum == null || oldAlbum.year <= 0) && finalDateIso.isNotBlank() -> {
+                    val (year, title) = PhotoArchiveCodec.defaultMonthlyAlbumTitle(finalDateIso)
+                    albumsById.values.firstOrNull { it.year == year && it.title.equals(title, ignoreCase = true) }
+                        ?: PhotoAlbumRecord(
+                            title = title,
+                            folderName = PhotoArchiveCodec.buildAlbumFolderName(year, title, finalDateIso),
+                            year = year,
+                            startDateIso = finalDateIso,
+                            endDateIso = finalDateIso,
+                        ).also { albumsById[it.id] = it }
+                }
+                oldAlbum != null -> oldAlbum
+                else -> {
+                    val (year, title) = PhotoArchiveCodec.defaultMonthlyAlbumTitle(finalDateIso)
+                    albumsById.values.firstOrNull { it.year == year && it.title.equals(title, ignoreCase = true) }
+                        ?: PhotoAlbumRecord(
+                            title = title,
+                            folderName = PhotoArchiveCodec.buildAlbumFolderName(year, title, finalDateIso),
+                            year = year,
+                            startDateIso = finalDateIso,
+                            endDateIso = finalDateIso,
+                        ).also { albumsById[it.id] = it }
+                }
+            }
+
+            val canonicalName = PhotoArchiveCodec.buildCanonicalArchiveFileName(finalMillis, photo.originalFileName)
+            var nextRelPath = photo.archiveRelPath
+
+            val folderOrNameChanged = destAlbum.id != photo.albumId ||
+                photo.archiveRelPath.substringAfterLast('/') != canonicalName
+
+            if (target.isConfigured && target.locationKind == PhotoLocationKind.GOOGLE_DRIVE_FOLDER &&
+                photo.archiveFileRef.isNotBlank() && folderOrNameChanged
+            ) {
+                val destFolderRef = ensureAlbumFolder(target, destAlbum)
+                destAlbum = destAlbum.copy(archiveFolderRef = destFolderRef)
+                albumsById[destAlbum.id] = destAlbum
+                val oldFolderRef = oldAlbum?.archiveFolderRef.orEmpty()
+                drive.moveAndRenameFile(
+                    fileId = photo.archiveFileRef,
+                    oldParentId = oldFolderRef,
+                    newParentId = destFolderRef,
+                    newName = canonicalName,
+                )
+                nextRelPath = "${PhotoArchiveCodec.archiveYearFolderName(destAlbum.year)}/${destAlbum.folderName}/$canonicalName"
+            } else if (destAlbum.id != photo.albumId) {
+                nextRelPath = "${PhotoArchiveCodec.archiveYearFolderName(destAlbum.year)}/${destAlbum.folderName}/$canonicalName"
+            }
+
+            val cleanedTags = if (finalDateIso.isNotBlank()) {
+                tags.filterNot { it.equals("needs-date-review", ignoreCase = true) }
+            } else {
+                tags
+            }
+
+            val updatedPhoto = photo.copy(
+                takenAtMillis = finalMillis,
+                takenDateIso = finalDateIso,
+                caption = caption,
+                locationLabel = location,
+                tags = cleanedTags,
+                peopleTags = people,
+                albumId = destAlbum.id,
+                albumTitle = destAlbum.title,
+                archiveRelPath = nextRelPath,
+            )
+
+            val updatedPhotos = currentIndex.photos.map { if (it.id == photo.id) updatedPhoto else it }
+            val touched = linkedSetOf<String>()
+            if (photo.albumId.isNotBlank()) touched.add(photo.albumId)
+            touched.add(destAlbum.id)
+
+            for (albumId in touched.toList()) {
+                val alb = albumsById[albumId] ?: continue
+                val members = updatedPhotos.filter { it.albumId == albumId }.sortedWith(
+                    compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName },
+                )
+                if (members.isEmpty() && alb.year <= 0) {
+                    albumsById.remove(albumId)
+                    touched.remove(albumId)
+                } else if (members.isNotEmpty()) {
+                    val dated = members.filter { it.takenDateIso.isNotBlank() }
+                    albumsById[albumId] = alb.copy(
+                        startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+                        endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
+                        coverPhotoId = if (members.any { it.id == alb.coverPhotoId }) alb.coverPhotoId else members.first().id,
+                        updatedAtMillis = System.currentTimeMillis(),
+                    )
+                }
+            }
+
+            val savedIndex = store.saveIndex(
+                currentIndex.copy(
+                    albums = albumsById.values.toList(),
+                    photos = updatedPhotos,
+                ),
+            )
+            if (target.isConfigured) {
+                pushIndexAndAlbumDocs(savedIndex, touched).getOrThrow()
+            }
+            savedIndex
+        }
     }
 
     suspend fun trashProcessedDriveZips(sourceId: String): Result<Int> = withContext(Dispatchers.IO) {
@@ -893,11 +1072,16 @@ internal class PhotoArchiveEngine(
                             .getOrNull()?.let { PhotoArchiveCodec.parseTakeoutMetadataJson(it) }
                     }
                 }
-                val takenAtMillis = PhotoArchiveCodec.resolveTakenAtMillis(
+                val embeddedTakenAtMillis = if (sidecar?.takenAtMillis == null) {
+                    extractEmbeddedTakenAtMillis(zf, entry, mediaType)
+                } else {
+                    null
+                }
+                val takenAtMillis = PhotoArchiveCodec.resolveTakenAtMillisOrNull(
                     sidecar = sidecar,
                     fileName = fileName,
-                    zipModifiedMillis = entry.time.takeIf { it > 0L },
-                )
+                    embeddedTakenAtMillis = embeddedTakenAtMillis,
+                ) ?: 0L
                 if (!PhotoArchiveCodec.isOnOrAfterStartDate(takenAtMillis, source.startDateIso)) {
                     skippedBeforeCutoff++
                     continue
@@ -942,7 +1126,7 @@ internal class PhotoArchiveEngine(
                     albumsById[updatedAlbum.id] = updatedAlbum
                     val canonicalName = PhotoArchiveCodec.buildCanonicalArchiveFileName(takenAtMillis, fileName)
                     val fileRef = uploadOriginalFromZip(archiveTarget, albumFolderRef, canonicalName, mimeType, entry, zf)
-                    val relPath = "${updatedAlbum.year}/${updatedAlbum.folderName}/$canonicalName"
+                    val relPath = "${PhotoArchiveCodec.archiveYearFolderName(updatedAlbum.year)}/${updatedAlbum.folderName}/$canonicalName"
                     archivedPhotos.add(
                         ArchivedPhotoRecord(
                             sha256 = sha256,
@@ -960,6 +1144,7 @@ internal class PhotoArchiveEngine(
                             latitude = sidecar?.latitude,
                             longitude = sidecar?.longitude,
                             caption = sidecar?.description.orEmpty(),
+                            tags = if (takenDateIso.isBlank()) listOf("needs-date-review") else emptyList(),
                             peopleTags = sidecar?.people.orEmpty(),
                             cachedThumbPath = thumbPath,
                         ),
@@ -976,17 +1161,20 @@ internal class PhotoArchiveEngine(
         }
 
         if (itemsQueued > 0) {
-            store.saveIntakeQueue(queue.sortedBy { it.takenAtMillis })
+            store.saveIntakeQueue(queue.sortedWith(compareBy<PhotoIntakeItem> { it.takenAtMillis }.thenBy { it.originalFileName }))
         }
 
         if (itemsBulkArchived > 0) {
             for (albumId in touchedAlbumIds) {
                 val album = albumsById[albumId] ?: continue
-                val members = archivedPhotos.filter { it.albumId == albumId }.sortedBy { it.takenAtMillis }
+                val members = archivedPhotos.filter { it.albumId == albumId }.sortedWith(
+                    compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName },
+                )
                 if (members.isNotEmpty()) {
+                    val dated = members.filter { it.takenDateIso.isNotBlank() }
                     albumsById[albumId] = album.copy(
-                        startDateIso = members.first().takenDateIso,
-                        endDateIso = members.last().takenDateIso,
+                        startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+                        endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
                         coverPhotoId = album.coverPhotoId.ifBlank { members.first().id },
                         updatedAtMillis = System.currentTimeMillis(),
                     )
@@ -1020,6 +1208,122 @@ internal class PhotoArchiveEngine(
             skippedBeforeCutoff = skippedBeforeCutoff,
             skippedDuplicates = skippedDuplicates,
         )
+    }
+
+    private fun extractEmbeddedTakenAtMillis(
+        zipFile: ZipFile,
+        entry: ZipEntry,
+        mediaType: PhotoMediaType,
+    ): Long? {
+        if (mediaType == PhotoMediaType.PHOTO) {
+            return runCatching {
+                zipFile.getInputStream(entry).use { input ->
+                    val exif = ExifInterface(input)
+                    listOf(
+                        ExifInterface.TAG_DATETIME_ORIGINAL,
+                        ExifInterface.TAG_DATETIME_DIGITIZED,
+                        ExifInterface.TAG_DATETIME,
+                    ).firstNotNullOfOrNull { tag ->
+                        PhotoArchiveCodec.parseExifDateString(exif.getAttribute(tag))
+                    }
+                }
+            }.getOrNull()
+        }
+        return runCatching {
+            zipFile.getInputStream(entry).use { input ->
+                extractMp4CreationMillisFromStream(input)
+            }
+        }.getOrNull()
+    }
+
+    private fun extractMp4CreationMillisFromStream(input: InputStream): Long? {
+        val data = java.io.DataInputStream(input)
+        val macEpochOffsetSec = 2_082_844_800L
+        fun readExact(n: Int): ByteArray? {
+            val buf = ByteArray(n)
+            var off = 0
+            while (off < n) {
+                val r = data.read(buf, off, n - off)
+                if (r <= 0) return null
+                off += r
+            }
+            return buf
+        }
+
+        fun skipExact(count: Long): Boolean {
+            var remaining = count
+            while (remaining > 0L) {
+                val skipped = data.skip(remaining)
+                if (skipped > 0L) {
+                    remaining -= skipped
+                } else {
+                    if (data.read() < 0) return false
+                    remaining--
+                }
+            }
+            return true
+        }
+
+        fun scanContainer(limitBytes: Long): Long? {
+            var consumed = 0L
+            while (limitBytes < 0L || consumed + 8L <= limitBytes) {
+                val hdr = readExact(8) ?: return null
+                consumed += 8L
+                var size = ((hdr[0].toLong() and 0xFF) shl 24) or
+                    ((hdr[1].toLong() and 0xFF) shl 16) or
+                    ((hdr[2].toLong() and 0xFF) shl 8) or
+                    (hdr[3].toLong() and 0xFF)
+                val type = String(hdr, 4, 4, Charsets.ISO_8859_1)
+                var headerBytes = 8L
+                if (size == 1L) {
+                    val ext = readExact(8) ?: return null
+                    consumed += 8L
+                    headerBytes = 16L
+                    size = java.nio.ByteBuffer.wrap(ext).long
+                } else if (size == 0L) {
+                    size = if (limitBytes >= 0L) limitBytes - consumed + headerBytes else -1L
+                }
+                if (size in 1L until headerBytes) return null
+                val bodySize = if (size > 0L) size - headerBytes else -1L
+                when (type) {
+                    "moov" -> {
+                        val found = scanContainer(bodySize)
+                        if (found != null) return found
+                        if (bodySize < 0L) return null
+                        consumed += bodySize
+                    }
+                    "mvhd" -> {
+                        if (bodySize < 12L) return null
+                        val head = readExact(12) ?: return null
+                        val version = head[0].toInt() and 0xFF
+                        val macSec = when (version) {
+                            0 -> ((head[4].toLong() and 0xFF) shl 24) or
+                                ((head[5].toLong() and 0xFF) shl 16) or
+                                ((head[6].toLong() and 0xFF) shl 8) or
+                                (head[7].toLong() and 0xFF)
+                            1 -> java.nio.ByteBuffer.wrap(head, 4, 8).long
+                            else -> return null
+                        }
+                        val unixSec = macSec - macEpochOffsetSec
+                        if (unixSec > 0L) {
+                            val year = Instant.ofEpochSecond(unixSec).atZone(ZoneOffset.UTC).year
+                            if (year in 1980..Instant.now().atZone(ZoneOffset.UTC).year) {
+                                return unixSec * 1000L
+                            }
+                        }
+                        return null
+                    }
+                    else -> {
+                        if (bodySize < 0L) return null
+                        if (!skipExact(bodySize)) return null
+                        consumed += bodySize
+                    }
+                }
+            }
+            return null
+        }
+
+        return scanContainer(-1L)
     }
 
     private fun ensureZipAvailableLocally(
@@ -1058,26 +1362,36 @@ internal class PhotoArchiveEngine(
         if (item.assignedAlbumId.isNotBlank()) {
             albumsById[item.assignedAlbumId]?.let { return it }
         }
-        val chosenTitle = item.assignedAlbumTitle.ifBlank {
-            item.suggestedAlbumTitle.ifBlank {
-                item.takeoutAlbumName.ifBlank {
-                    PhotoArchiveCodec.defaultMonthlyAlbumTitle(item.takenDateIso).second
-                }
-            }
-        }
         val year = item.takenDateIso.take(4).toIntOrNull()
-            ?: Instant.ofEpochMilli(item.takenAtMillis).atZone(ZoneOffset.UTC).year
+            ?: if (item.takenAtMillis > 0L) Instant.ofEpochMilli(item.takenAtMillis).atZone(ZoneOffset.UTC).year else 0
+        val explicitTitle = item.assignedAlbumTitle.ifBlank {
+            item.suggestedAlbumTitle.ifBlank { item.takeoutAlbumName }
+        }
+        val chosenTitle = when {
+            year <= 0 && explicitTitle.isNotBlank() && !explicitTitle.equals(PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER, ignoreCase = true) ->
+                "$explicitTitle (Needs Date)"
+            year <= 0 -> PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER
+            explicitTitle.isNotBlank() -> explicitTitle
+            else -> PhotoArchiveCodec.defaultMonthlyAlbumTitle(item.takenDateIso).second
+        }
         albumsById.values.firstOrNull {
             it.year == year && it.title.equals(chosenTitle, ignoreCase = true)
         }?.let { return it }
 
+        val folderLabel = if (year <= 0) {
+            explicitTitle.takeIf { it.isNotBlank() && !it.equals(PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER, ignoreCase = true) } ?: "Undated"
+        } else {
+            chosenTitle
+        }
         val created = PhotoAlbumRecord(
             title = chosenTitle,
-            folderName = PhotoArchiveCodec.buildAlbumFolderName(year, chosenTitle, item.takenDateIso),
+            folderName = PhotoArchiveCodec.buildAlbumFolderName(year, folderLabel, item.takenDateIso),
             year = year,
             startDateIso = item.takenDateIso,
             endDateIso = item.takenDateIso,
             locationSummary = item.locationLabel,
+            notesMarkdown = if (year <= 0) "Photos and videos without a verified capture date. Open any item to assign its real date." else "",
+            tags = if (year <= 0) listOf("needs-date-review") else emptyList(),
         )
         albumsById[created.id] = created
         return created
@@ -1085,15 +1399,16 @@ internal class PhotoArchiveEngine(
 
     private fun ensureAlbumFolder(target: ArchiveStorageTarget, album: PhotoAlbumRecord): String {
         if (album.archiveFolderRef.isNotBlank()) return album.archiveFolderRef
+        val rootFolderName = PhotoArchiveCodec.archiveYearFolderName(album.year)
         return when (target.locationKind) {
             PhotoLocationKind.GOOGLE_DRIVE_FOLDER -> {
-                val yearId = drive.findOrCreateFolder(album.year.toString(), target.folderRef)
+                val yearId = drive.findOrCreateFolder(rootFolderName, target.folderRef)
                 drive.findOrCreateFolder(album.folderName, yearId)
             }
             PhotoLocationKind.DEVICE_FOLDER -> {
                 val treeUri = Uri.parse(target.folderRef)
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                val yearDocId = findOrCreateSafFolder(treeUri, rootDocId, album.year.toString())
+                val yearDocId = findOrCreateSafFolder(treeUri, rootDocId, rootFolderName)
                 findOrCreateSafFolder(treeUri, yearDocId, album.folderName)
             }
         }

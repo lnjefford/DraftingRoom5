@@ -372,12 +372,12 @@ internal object PhotoAiAssistant {
             appendLine()
         }
         val itemWord = if (photos.size == 1) "memory" else "memories"
-        val dateText = if (album.startDateIso.isNotBlank() && album.endDateIso.isNotBlank() && album.startDateIso != album.endDateIso) {
-            "from ${album.startDateIso} through ${album.endDateIso}"
-        } else if (album.startDateIso.isNotBlank()) {
-            "from ${album.startDateIso}"
-        } else {
-            "from ${album.year}"
+        val dateText = when {
+            album.startDateIso.isNotBlank() && album.endDateIso.isNotBlank() && album.startDateIso != album.endDateIso ->
+                "from ${album.startDateIso} through ${album.endDateIso}"
+            album.startDateIso.isNotBlank() -> "from ${album.startDateIso}"
+            album.year > 0 -> "from ${album.year}"
+            else -> "waiting for date review"
         }
         append("Curated collection of ${photos.size} family $itemWord $dateText")
         if (album.locationSummary.isNotBlank()) append(" in ${album.locationSummary}")

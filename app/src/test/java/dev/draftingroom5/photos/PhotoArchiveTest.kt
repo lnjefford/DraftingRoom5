@@ -230,6 +230,73 @@ class PhotoArchiveTest {
         assertEquals(AppRoute.Photos, nav.current)
     }
 
+    @Test
+    fun parsesFlexibleFilenameAndExifDatesWithoutFalsePositives() {
+        val cases = listOf(
+            "1990-2-4 (Dustin_s 4th Birthday).mp4" to "1990-02-04",
+            "1988-4-22 (Waters_ Easter with Grammie and Grandpa).mp4" to "1988-04-22",
+            "1996 (Logan Wrestling).mp4" to "1996-01-01",
+            "1990-7 (Playing in the back yard).mp4" to "1990-07-01",
+            "Clip (October 15 2022 at 549 PM)~2.mp4" to "2022-10-15",
+            "PXL_20230714_152210.jpg" to "2023-07-14",
+            "DSC_0368.JPG" to null,
+            "DSC_1998.JPG" to null,
+            "IMG_2018.jpg" to null,
+            "received_349611999349515.mp4" to null,
+        )
+        for ((name, expectedIso) in cases) {
+            val ms = PhotoArchiveCodec.parseDateFromFileName(name)
+            val got = ms?.let { PhotoArchiveCodec.toIsoDate(it) }
+            assertEquals("Filename: $name", expectedIso, got)
+        }
+
+        val exifMs = PhotoArchiveCodec.parseExifDateString("2015:08:21 14:30:05")
+        assertNotNull(exifMs)
+        assertEquals("2015-08-21", PhotoArchiveCodec.toIsoDate(exifMs!!))
+        assertNull(PhotoArchiveCodec.parseExifDateString("0000:00:00 00:00:00"))
+    }
+
+    @Test
+    fun routesTrulyUndatedItemsToNeedsDateReviewWithoutFakingDates() {
+        // No sidecar, no EXIF, no filename date -> must return null (never today/ZIP date)
+        assertNull(PhotoArchiveCodec.resolveTakenAtMillisOrNull(null, "DSC_0368.JPG", null))
+
+        // Embedded EXIF beats sidecar creationTime (upload date)
+        val exifMs = PhotoArchiveCodec.parseExifDateString("2014:07:04 19:00:00")!!
+        val uploadOnlySidecar = TakeoutSidecarMetadata(
+            takenAtMillis = null,
+            creationAtMillis = LocalDate.of(2026, 12, 31).atTime(17, 0).toInstant(ZoneOffset.UTC).toEpochMilli(),
+        )
+        assertEquals(exifMs, PhotoArchiveCodec.resolveTakenAtMillisOrNull(uploadOnlySidecar, "DSC_0368.JPG", exifMs))
+
+        // Canonical helpers for undated items
+        assertEquals("", PhotoArchiveCodec.toIsoDate(0L))
+        assertEquals("DSC_0368.JPG", PhotoArchiveCodec.buildCanonicalArchiveFileName(0L, "DSC_0368.JPG"))
+        assertEquals(PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER, PhotoArchiveCodec.archiveYearFolderName(0))
+        assertTrue(PhotoArchiveCodec.isOnOrAfterStartDate(0L, "2026-06-01"))
+
+        val undatedAlbum = PhotoAlbumRecord(
+            id = "u1",
+            title = PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER,
+            folderName = "Undated",
+            year = 0,
+        )
+        val md = PhotoArchiveCodec.renderAlbumMarkdown(undatedAlbum, emptyList())
+        assertTrue(md.contains("Undated (Needs Date Review)"))
+        assertEquals("Undated · Needs Date Review", PhotoArchiveCodec.formatAlbumDateLabel(undatedAlbum))
+
+        // Clustering keeps undated items in Needs Date Review instead of mixing with dated items
+        val day1 = LocalDate.of(2026, 7, 14).atTime(10, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val suggestions = PhotoArchiveCodec.clusterItemsIntoCandidateAlbums(
+            listOf(
+                sampleIntake("d1", day1, "2026-07-14", takeoutAlbum = ""),
+                sampleIntake("u1", 0L, "", takeoutAlbum = ""),
+            ),
+        )
+        assertEquals(2, suggestions.size)
+        assertTrue(suggestions.any { it.suggestedTitle == PhotoArchiveCodec.NEEDS_DATE_REVIEW_FOLDER && it.itemIds == listOf("u1") })
+    }
+
     private fun sampleIntake(
         id: String,
         takenAtMillis: Long,

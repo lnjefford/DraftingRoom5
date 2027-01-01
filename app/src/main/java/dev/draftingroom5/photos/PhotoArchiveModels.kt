@@ -78,6 +78,7 @@ internal data class TakeoutSidecarMetadata(
     val title: String = "",
     val description: String = "",
     val takenAtMillis: Long? = null,
+    val creationAtMillis: Long? = null,
     val latitude: Double? = null,
     val longitude: Double? = null,
     val people: List<String> = emptyList(),
@@ -222,6 +223,7 @@ internal object PhotoArchiveCodec {
     const val INDEX_FILE_NAME = "index.json"
     const val ALBUM_JSON_FILE_NAME = "album.json"
     const val ALBUM_MD_FILE_NAME = "album.md"
+    const val NEEDS_DATE_REVIEW_FOLDER = "Needs Date Review"
 
     private val PHOTO_EXTENSIONS = setOf(
         "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff", "avif", "dng", "raw", "arw", "cr2", "nef",
@@ -230,7 +232,23 @@ internal object PhotoArchiveCodec {
         "mp4", "mov", "m4v", "3gp", "mkv", "webm", "avi", "mts", "m2ts",
     )
     private val AUTO_YEAR_FOLDER_REGEX = Regex("^Photos from (19|20)\\d{2}$", RegexOption.IGNORE_CASE)
-    private val FILENAME_DATE_REGEX = Regex("((?:19|20)\\d{2})[-_]?([01]\\d)[-_]?([0-3]\\d)(?:[-_T]([0-2]\\d)([0-5]\\d)([0-5]\\d))?")
+    private val FILENAME_COMPACT_DATE_REGEX = Regex(
+        "(?:^|[^0-9])((?:19|20)\\d{2})[-_]?([01]\\d)[-_]?([0-3]\\d)(?:[-_T.\\s]([0-2]\\d)[:.-]?([0-5]\\d)[:.-]?([0-5]\\d))?(?![0-9])",
+    )
+    private val FILENAME_FLEX_YMD_REGEX = Regex("(?:^|[^0-9])((?:19|20)\\d{2})-([01]?\\d)-([0-3]?\\d)(?![0-9])")
+    private val FILENAME_FLEX_YM_REGEX = Regex("(?:^|[^0-9])((?:19|20)\\d{2})-([01]?\\d)(?![0-9-])")
+    private val FILENAME_LEADING_YEAR_REGEX = Regex("^((?:19|20)\\d{2})(?:\\s*\\(|\\s+[-–A-Za-z])")
+    private val MONTH_WORD_MAP = mapOf(
+        "jan" to 1, "january" to 1, "feb" to 2, "february" to 2, "mar" to 3, "march" to 3,
+        "apr" to 4, "april" to 4, "may" to 5, "jun" to 6, "june" to 6, "jul" to 7, "july" to 7,
+        "aug" to 8, "august" to 8, "sep" to 9, "sept" to 9, "september" to 9,
+        "oct" to 10, "october" to 10, "nov" to 11, "november" to 11, "dec" to 12, "december" to 12,
+    )
+    private val FILENAME_MONTH_WORD_REGEX = Regex(
+        "\\b(${MONTH_WORD_MAP.keys.joinToString("|")})\\.?\\s+([0-3]?\\d)(?:st|nd|rd|th)?,?\\s+((?:19|20)\\d{2})\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EXIF_DATE_REGEX = Regex("^(\\d{4})[:/-](\\d{2})[:/-](\\d{2})(?:[\\sT](\\d{2}):(\\d{2}):(\\d{2}))?")
     private val UTC_FILE_TIMESTAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss", Locale.US).withZone(ZoneOffset.UTC)
     private val UTC_ISO_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US).withZone(ZoneOffset.UTC)
 
@@ -309,7 +327,7 @@ internal object PhotoArchiveCodec {
     fun parseTakeoutMetadataJson(rawJson: String): TakeoutSidecarMetadata? = runCatching {
         val obj = JSONObject(rawJson)
         val takenSec = obj.optJSONObject("photoTakenTime")?.optString("timestamp")?.toLongOrNull()
-            ?: obj.optJSONObject("creationTime")?.optString("timestamp")?.toLongOrNull()
+        val creationSec = obj.optJSONObject("creationTime")?.optString("timestamp")?.toLongOrNull()
         val geo = obj.optJSONObject("geoDataExif")
             ?.takeIf { hasNonZeroGeo(it) }
             ?: obj.optJSONObject("geoData")?.takeIf { hasNonZeroGeo(it) }
@@ -327,6 +345,7 @@ internal object PhotoArchiveCodec {
             title = obj.optString("title").trim(),
             description = obj.optString("description").trim(),
             takenAtMillis = takenSec?.takeIf { it > 0L }?.times(1000L),
+            creationAtMillis = creationSec?.takeIf { it > 0L }?.times(1000L),
             latitude = lat,
             longitude = lon,
             people = people.distinct(),
@@ -418,39 +437,101 @@ internal object PhotoArchiveCodec {
     }
 
     /**
-     * Resolves capture timestamp in priority order:
+     * Resolves capture timestamp in strict accuracy order. Returns null if no trustworthy date exists
+     * (never falls back to Takeout ZIP creation time or today's date, so undated media can be
+     * routed cleanly to "Needs Date Review").
+     *
+     * Priority:
      * 1) Takeout sidecar photoTakenTime
-     * 2) Filename timestamp (PXL_20260714_152210, IMG_20260714_152210, 2026-07-14)
-     * 3) ZIP entry modification time
-     * 4) Fallback now
+     * 2) Embedded EXIF DateTimeOriginal / DateTimeDigitized or MP4/MOV creation time
+     * 3) Flexible filename date (YYYYMMDD, YYYY-M-D, YYYY-M, "October 15 2022", leading "1996 (...)")
+     * 4) Takeout sidecar creationTime (only if photoTakenTime was absent)
      */
-    fun resolveTakenAtMillis(
+    fun resolveTakenAtMillisOrNull(
         sidecar: TakeoutSidecarMetadata?,
         fileName: String,
-        zipModifiedMillis: Long?,
-        fallbackNowMillis: Long = System.currentTimeMillis(),
-    ): Long {
+        embeddedTakenAtMillis: Long? = null,
+    ): Long? {
         sidecar?.takenAtMillis?.takeIf { it > 0L }?.let { return it }
+        embeddedTakenAtMillis?.takeIf { it > 0L }?.let { return it }
         parseDateFromFileName(fileName)?.let { return it }
-        zipModifiedMillis?.takeIf { it > 946_684_800_000L }?.let { return it } // after 2000-01-01
-        return fallbackNowMillis
+        sidecar?.creationAtMillis?.takeIf { it > 0L }?.let { return it }
+        return null
     }
 
-    fun parseDateFromFileName(fileName: String): Long? {
-        val m = FILENAME_DATE_REGEX.find(fileName) ?: return null
+    fun parseExifDateString(raw: String?): Long? {
+        val clean = raw?.trim()?.replace("\u0000", "").orEmpty()
+        if (clean.isBlank()) return null
+        val m = EXIF_DATE_REGEX.find(clean) ?: return null
         val y = m.groupValues[1].toIntOrNull() ?: return null
         val mo = m.groupValues[2].toIntOrNull() ?: return null
         val d = m.groupValues[3].toIntOrNull() ?: return null
         val h = m.groupValues[4].toIntOrNull() ?: 12
         val mi = m.groupValues[5].toIntOrNull() ?: 0
         val s = m.groupValues[6].toIntOrNull() ?: 0
+        return saneEpochMillis(y, mo, d, h, mi, s)
+    }
+
+    fun parseDateFromFileName(fileName: String): Long? {
+        FILENAME_COMPACT_DATE_REGEX.find(fileName)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            val mo = m.groupValues[2].toIntOrNull()
+            val d = m.groupValues[3].toIntOrNull()
+            val h = m.groupValues[4].toIntOrNull() ?: 12
+            val mi = m.groupValues[5].toIntOrNull() ?: 0
+            val s = m.groupValues[6].toIntOrNull() ?: 0
+            if (y != null && mo != null && d != null) {
+                saneEpochMillis(y, mo, d, h, mi, s)?.let { return it }
+            }
+        }
+        FILENAME_FLEX_YMD_REGEX.find(fileName)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            val mo = m.groupValues[2].toIntOrNull()
+            val d = m.groupValues[3].toIntOrNull()
+            if (y != null && mo != null && d != null) {
+                saneEpochMillis(y, mo, d)?.let { return it }
+            }
+        }
+        FILENAME_MONTH_WORD_REGEX.find(fileName)?.let { m ->
+            val mo = MONTH_WORD_MAP[m.groupValues[1].lowercase(Locale.US)]
+            val d = m.groupValues[2].toIntOrNull()
+            val y = m.groupValues[3].toIntOrNull()
+            if (y != null && mo != null && d != null) {
+                saneEpochMillis(y, mo, d)?.let { return it }
+            }
+        }
+        FILENAME_FLEX_YM_REGEX.find(fileName)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            val mo = m.groupValues[2].toIntOrNull()
+            if (y != null && mo != null) {
+                saneEpochMillis(y, mo, 1)?.let { return it }
+            }
+        }
+        FILENAME_LEADING_YEAR_REGEX.find(fileName.trim())?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            if (y != null) {
+                saneEpochMillis(y, 1, 1)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun saneEpochMillis(y: Int, mo: Int, d: Int, h: Int = 12, mi: Int = 0, s: Int = 0): Long? {
+        val maxYear = LocalDate.now(ZoneOffset.UTC).year + 1
+        if (y !in 1950..maxYear || mo !in 1..12 || d !in 1..31) return null
         return runCatching {
             LocalDate.of(y, mo, d).atTime(h.coerceIn(0, 23), mi.coerceIn(0, 59), s.coerceIn(0, 59))
                 .toInstant(ZoneOffset.UTC).toEpochMilli()
         }.getOrNull()
     }
 
-    fun toIsoDate(epochMillis: Long): String = UTC_ISO_DATE.format(Instant.ofEpochMilli(epochMillis))
+    fun toIsoDate(epochMillis: Long): String =
+        if (epochMillis <= 0L) "" else UTC_ISO_DATE.format(Instant.ofEpochMilli(epochMillis))
+
+    fun isoDateToEpochMillis(isoDate: String): Long? {
+        val date = parseStartDate(isoDate) ?: return null
+        return date.atTime(12, 0, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+    }
 
     fun parseStartDate(startDateIso: String?): LocalDate? {
         val clean = startDateIso?.trim().orEmpty()
@@ -460,8 +541,21 @@ internal object PhotoArchiveCodec {
 
     fun isOnOrAfterStartDate(takenAtMillis: Long, startDateIso: String?): Boolean {
         val cutoff = parseStartDate(startDateIso) ?: return true
+        // Undated items are kept so the user can review and assign their real date rather than silently dropping them.
+        if (takenAtMillis <= 0L) return true
         val itemDate = Instant.ofEpochMilli(takenAtMillis).atZone(ZoneOffset.UTC).toLocalDate()
         return !itemDate.isBefore(cutoff)
+    }
+
+    fun archiveYearFolderName(year: Int): String =
+        if (year > 0) year.toString() else NEEDS_DATE_REVIEW_FOLDER
+
+    fun formatAlbumDateLabel(album: PhotoAlbumRecord): String = when {
+        album.startDateIso.isNotBlank() && album.endDateIso.isNotBlank() && album.startDateIso != album.endDateIso ->
+            "${album.startDateIso} – ${album.endDateIso}"
+        album.startDateIso.isNotBlank() -> album.startDateIso
+        album.year > 0 -> album.year.toString()
+        else -> "Undated · Needs Date Review"
     }
 
     fun sanitizeFolderSegment(raw: String, fallback: String = "Archive"): String {
@@ -474,6 +568,7 @@ internal object PhotoArchiveCodec {
     }
 
     fun buildAlbumFolderName(year: Int, title: String, startDateIso: String = ""): String {
+        if (year <= 0) return sanitizeFolderSegment(title, fallback = "Undated")
         val safeTitle = sanitizeFolderSegment(title, fallback = "$year Highlights")
         if (safeTitle.startsWith("$year")) return safeTitle
         val ymPrefix = if (startDateIso.length >= 7 && startDateIso.startsWith("$year-")) {
@@ -487,18 +582,19 @@ internal object PhotoArchiveCodec {
     fun buildCanonicalArchiveFileName(takenAtMillis: Long, originalFileName: String): String {
         val cleanOrig = sanitizeFolderSegment(originalFileName, fallback = "photo.jpg")
             .replace(' ', '_')
+        if (takenAtMillis <= 0L) return cleanOrig
         val prefix = UTC_FILE_TIMESTAMP.format(Instant.ofEpochMilli(takenAtMillis))
         return if (cleanOrig.startsWith(prefix.take(10))) cleanOrig else "${prefix}_$cleanOrig"
     }
 
     fun defaultMonthlyAlbumTitle(takenDateIso: String): Pair<Int, String> {
-        val date = runCatching { LocalDate.parse(takenDateIso) }.getOrElse { LocalDate.now(ZoneOffset.UTC) }
+        val date = parseStartDate(takenDateIso) ?: return 0 to NEEDS_DATE_REVIEW_FOLDER
         val monthName = date.month.name.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) }
         return date.year to "$monthName ${date.year}"
     }
 
     fun renderAlbumMarkdown(album: PhotoAlbumRecord, photos: List<ArchivedPhotoRecord>): String {
-        val sorted = photos.sortedBy { it.takenAtMillis }
+        val sorted = photos.sortedWith(compareBy<ArchivedPhotoRecord> { it.takenAtMillis }.thenBy { it.originalFileName })
         return buildString {
             appendLine("# ${album.title}")
             appendLine()
@@ -506,7 +602,8 @@ internal object PhotoArchiveCodec {
                 album.startDateIso.isNotBlank() && album.endDateIso.isNotBlank() && album.startDateIso != album.endDateIso ->
                     "${album.startDateIso} to ${album.endDateIso}"
                 album.startDateIso.isNotBlank() -> album.startDateIso
-                else -> album.year.toString()
+                album.year > 0 -> album.year.toString()
+                else -> "Undated (Needs Date Review)"
             }
             appendLine("- **Dates:** $dateLine")
             if (album.locationSummary.isNotBlank()) appendLine("- **Location:** ${album.locationSummary}")
@@ -526,7 +623,7 @@ internal object PhotoArchiveCodec {
                 for (p in sorted) {
                     val fileName = p.archiveRelPath.substringAfterLast('/')
                     val parts = mutableListOf<String>()
-                    if (p.takenDateIso.isNotBlank()) parts.add(p.takenDateIso)
+                    parts.add(p.takenDateIso.ifBlank { "Undated" })
                     if (p.locationLabel.isNotBlank()) parts.add(p.locationLabel)
                     if (p.caption.isNotBlank()) parts.add(p.caption)
                     if (p.peopleTags.isNotEmpty()) parts.add("People: ${p.peopleTags.joinToString(", ")}")
@@ -762,9 +859,12 @@ internal object PhotoArchiveCodec {
         val byTakeoutAlbum = items.filter { it.takeoutAlbumName.isNotBlank() }.groupBy { it.takeoutAlbumName }
         for ((albumName, group) in byTakeoutAlbum) {
             val sorted = group.sortedBy { it.takenAtMillis }
-            val start = sorted.first().takenDateIso
-            val end = sorted.last().takenDateIso
-            val range = if (start == end) start else "$start to $end"
+            val dated = sorted.filter { it.takenDateIso.isNotBlank() }
+            val range = when {
+                dated.isEmpty() -> "Undated"
+                dated.first().takenDateIso == dated.last().takenDateIso -> dated.first().takenDateIso
+                else -> "${dated.first().takenDateIso} to ${dated.last().takenDateIso}"
+            }
             val loc = sorted.firstNotNullOfOrNull { it.locationLabel.takeIf(String::isNotBlank) }.orEmpty()
             val tags = sorted.flatMap { it.effectiveTags }.distinct().take(6)
             suggestions.add(
@@ -780,8 +880,25 @@ internal object PhotoArchiveCodec {
             )
         }
 
-        // 2. Cluster remaining items by date continuity (<= 3 days) and GPS proximity
-        val remaining = items.filter { it.takeoutAlbumName.isBlank() }.sortedBy { it.takenAtMillis }
+        // 2. Keep undated loose items in a dedicated Needs Date Review group
+        val looseItems = items.filter { it.takeoutAlbumName.isBlank() }
+        val (undatedLoose, datedLoose) = looseItems.partition { it.takenDateIso.isBlank() || it.takenAtMillis <= 0L }
+        if (undatedLoose.isNotEmpty()) {
+            suggestions.add(
+                AiAlbumSuggestion(
+                    suggestedTitle = NEEDS_DATE_REVIEW_FOLDER,
+                    dateRangeLabel = "Undated",
+                    locationHint = "",
+                    summary = "${undatedLoose.size} ${if (undatedLoose.size == 1) "item" else "items"} without a verified capture date.",
+                    tags = listOf("needs-date-review"),
+                    itemIds = undatedLoose.map { it.id },
+                    usedGemini = false,
+                ),
+            )
+        }
+
+        // 3. Cluster remaining dated items by date continuity (<= 3 days) and GPS proximity
+        val remaining = datedLoose.sortedBy { it.takenAtMillis }
         if (remaining.isEmpty()) return suggestions
 
         val clusters = mutableListOf<MutableList<PhotoIntakeItem>>()
