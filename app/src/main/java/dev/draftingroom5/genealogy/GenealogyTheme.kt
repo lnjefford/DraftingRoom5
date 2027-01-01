@@ -35,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+internal val GenBackgroundDeep = Color(0xFF060B1A)
 internal val GenBackground = Color(0xFF0B132B)
 internal val GenSurface = Color(0xFF141E38)
 internal val GenSurfaceRaised = Color(0xFF1B2848)

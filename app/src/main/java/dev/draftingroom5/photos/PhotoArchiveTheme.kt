@@ -39,6 +39,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
+internal val PhotoBgDeep = Color(0xFF080C11)
 internal val PhotoBg = Color(0xFF0E141B)
 internal val PhotoSurface = Color(0xFF161F2A)
 internal val PhotoSurfaceRaised = Color(0xFF1E2A38)

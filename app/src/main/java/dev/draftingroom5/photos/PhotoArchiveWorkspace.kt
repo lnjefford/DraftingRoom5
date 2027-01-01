@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -60,6 +62,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -81,6 +86,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -108,10 +114,10 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private enum class PhotoTab(val label: String) {
-    LIBRARY("Library"),
-    MEMORIES("Memories"),
-    REVIEW("Review"),
+private enum class PhotoTab(val label: String, val icon: ImageVector) {
+    LIBRARY("Library", Icons.Default.PhotoLibrary),
+    MEMORIES("Memories", Icons.Default.AutoAwesome),
+    REVIEW("Review", Icons.Default.Checklist),
 }
 
 private enum class ReviewSubMode(val label: String) {
@@ -324,6 +330,60 @@ internal fun PhotoArchiveWorkspaceScreen(
                         }
                     },
                 )
+            },
+            bottomBar = {
+                if (!settingsOpen && openAlbum == null && searchQuery.isBlank()) {
+                    NavigationBar(containerColor = PhotoBgDeep) {
+                        PhotoTab.entries.forEach { tab ->
+                            val selected = activeTab == tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { activeTab = tab },
+                                icon = {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Box(
+                                            Modifier.size(46.dp).background(
+                                                if (selected) PhotoAmber else Color.Transparent,
+                                                CircleShape,
+                                            ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp))
+                                        }
+                                        if (tab == PhotoTab.REVIEW && reviewBadgeCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .height(17.dp)
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(if (selected) PhotoIvory else PhotoAmber)
+                                                    .border(1.5.dp, PhotoBgDeep, RoundedCornerShape(999.dp))
+                                                    .padding(horizontal = 5.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = if (reviewBadgeCount > 99) "99+" else reviewBadgeCount.toString(),
+                                                    color = PhotoBgDeep,
+                                                    fontSize = 10.sp,
+                                                    lineHeight = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                                label = { Text(tab.label) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = PhotoBgDeep,
+                                    selectedTextColor = PhotoAmber,
+                                    indicatorColor = Color.Transparent,
+                                    unselectedIconColor = PhotoMuted,
+                                    unselectedTextColor = PhotoMuted,
+                                ),
+                            )
+                        }
+                    }
+                }
             },
         ) { innerPadding ->
             Column(
@@ -596,67 +656,6 @@ internal fun PhotoArchiveWorkspaceScreen(
                                 onOpenLightbox = { list, idx -> lightboxRequest = LightboxRequest(list, idx) },
                             )
                         } else {
-                            // 3-Tab Underline Bar (matching Genealogy: Library | Memories | Review)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 8.dp, end = 8.dp, top = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.Bottom,
-                            ) {
-                                PhotoTab.entries.forEach { tab ->
-                                    val active = tab == activeTab
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clickable { activeTab = tab }
-                                            .padding(top = 8.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(7.dp),
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.height(22.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Text(
-                                                text = tab.label,
-                                                color = if (active) PhotoAmber else PhotoMuted,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            if (tab == PhotoTab.REVIEW && reviewBadgeCount > 0) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .height(17.dp)
-                                                        .clip(RoundedCornerShape(999.dp))
-                                                        .background(PhotoAmber)
-                                                        .padding(horizontal = 5.dp),
-                                                    contentAlignment = Alignment.Center,
-                                                ) {
-                                                    Text(
-                                                        text = if (reviewBadgeCount > 99) "99+" else reviewBadgeCount.toString(),
-                                                        color = PhotoBg,
-                                                        fontSize = 10.sp,
-                                                        lineHeight = 11.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        Box(
-                                            Modifier
-                                                .fillMaxWidth(0.75f)
-                                                .height(2.dp)
-                                                .background(if (active) PhotoAmber else Color.Transparent),
-                                        )
-                                    }
-                                }
-                            }
-                            HorizontalDivider(color = PhotoBorder)
-
                             when (activeTab) {
                                 PhotoTab.LIBRARY -> LibraryTabContent(
                                     index = archiveIndex,

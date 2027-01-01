@@ -12,8 +12,8 @@ android {
         minSdk = 37
         targetSdk = 37
         testInstrumentationRunner = "dev.draftingroom5.WidgetAuditInstrumentation"
-        versionCode = providers.gradleProperty("phoneVersionCode").orElse("290660").get().toInt()
-        versionName = providers.gradleProperty("appVersionName").orElse("0.29.64").get()
+        versionCode = providers.gradleProperty("phoneVersionCode").orElse("290670").get().toInt()
+        versionName = providers.gradleProperty("appVersionName").orElse("0.29.65").get()
         buildConfigField("String", "UPDATE_DATE", "\"January 1, 2027\"")
         buildConfigField("boolean", "PLAY_DISTRIBUTION", "false")
     }

@@ -43,7 +43,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudQueue
@@ -66,6 +68,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -99,6 +104,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -128,10 +134,10 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-internal enum class GenealogyTab(val label: String) {
-    TREE("Tree"),
-    STORIES("Stories"),
-    REVIEW("Review"),
+internal enum class GenealogyTab(val label: String, val icon: ImageVector) {
+    TREE("Tree", Icons.Default.AccountTree),
+    STORIES("Stories", Icons.Default.AutoStories),
+    REVIEW("Review", Icons.Default.Checklist),
 }
 
 internal object GenealogyWorkspaceSession {
@@ -661,6 +667,60 @@ internal fun GenealogyWorkspaceScreen(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = GenBackground),
                 )
             },
+            bottomBar = {
+                if (!settingsOpen && searchQuery.isBlank()) {
+                    NavigationBar(containerColor = GenBackgroundDeep) {
+                        GenealogyTab.entries.forEach { tab ->
+                            val selected = selectedTab == tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { selectedTab = tab },
+                                icon = {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Box(
+                                            Modifier.size(46.dp).background(
+                                                if (selected) GenGold else Color.Transparent,
+                                                CircleShape,
+                                            ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp))
+                                        }
+                                        if (tab == GenealogyTab.REVIEW && stats.pendingProposalCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .height(17.dp)
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(if (selected) GenIvory else GenGold)
+                                                    .border(1.5.dp, GenBackgroundDeep, RoundedCornerShape(999.dp))
+                                                    .padding(horizontal = 5.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = if (stats.pendingProposalCount > 99) "99+" else stats.pendingProposalCount.toString(),
+                                                    color = GenBackgroundDeep,
+                                                    fontSize = 10.sp,
+                                                    lineHeight = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                                label = { Text(tab.label) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = GenBackgroundDeep,
+                                    selectedTextColor = GenGold,
+                                    indicatorColor = Color.Transparent,
+                                    unselectedIconColor = GenMuted,
+                                    unselectedTextColor = GenMuted,
+                                ),
+                            )
+                        }
+                    }
+                }
+            },
         ) { padding ->
             if (settingsOpen) {
                 GenealogySettingsContent(
@@ -837,67 +897,6 @@ internal fun GenealogyWorkspaceScreen(
                                 .padding(horizontal = 16.dp, vertical = 4.dp)
                                 .border(1.dp, GenBorder, RoundedCornerShape(999.dp)),
                         )
-                    }
-
-                    // 4-Tab Bar
-                    if (searchQuery.isBlank()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 8.dp, end = 8.dp, top = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Bottom,
-                        ) {
-                            GenealogyTab.entries.forEach { tab ->
-                                val active = tab == selectedTab
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable { selectedTab = tab }
-                                        .padding(top = 8.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.height(22.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Text(
-                                            text = tab.label,
-                                            color = if (active) GenGold else GenMuted,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        if (tab == GenealogyTab.REVIEW && stats.pendingProposalCount > 0) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .height(17.dp)
-                                                    .clip(RoundedCornerShape(999.dp))
-                                                    .background(GenGold)
-                                                    .padding(horizontal = 5.dp),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Text(
-                                                    text = stats.pendingProposalCount.coerceAtMost(99).toString(),
-                                                    color = GenBackground,
-                                                    fontSize = 10.sp,
-                                                    lineHeight = 11.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Box(
-                                        Modifier.fillMaxWidth(0.75f).height(2.dp)
-                                            .background(if (active) GenGold else Color.Transparent),
-                                    )
-                                }
-                            }
-                        }
-                        HorizontalDivider(color = GenBorder.copy(alpha = 0.7f))
                     }
 
                     // Live Import / Research Status Banner (on Review tab, AI status lives inside the single AI Agent card)
