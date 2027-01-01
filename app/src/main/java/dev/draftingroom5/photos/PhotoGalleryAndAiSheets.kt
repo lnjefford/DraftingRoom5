@@ -1,10 +1,15 @@
 package dev.draftingroom5.photos
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,10 +20,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,8 +33,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -40,6 +49,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -54,30 +65,75 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // ── Tab 1: Photos (Chronological 4-Column Timeline Grid grouped by Month) ────
 
 private sealed class TimelineGridRow {
-    data class MonthHeader(val key: String, val label: String, val count: Int) : TimelineGridRow()
-    data class PhotoTile(val photo: ArchivedPhotoRecord, val monthPhotos: List<ArchivedPhotoRecord>, val indexInMonth: Int) : TimelineGridRow()
+    data class MonthHeader(
+        val key: String,
+        val ym: String,
+        val label: String,
+        val count: Int,
+    ) : TimelineGridRow()
+
+    data class PhotoTile(
+        val photo: ArchivedPhotoRecord,
+        val monthPhotos: List<ArchivedPhotoRecord>,
+        val indexInMonth: Int,
+    ) : TimelineGridRow()
+}
+
+private data class TimelineMonthAnchor(
+    val ym: String,
+    val year: Int,
+    val monthNumber: Int,
+    val shortMonth: String,
+    val label: String,
+    val gridIndex: Int,
+    val count: Int,
+)
+
+private val SHORT_MONTH_NAMES = arrayOf(
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+private fun shortMonthLabel(ym: String): String {
+    val parts = ym.split("-")
+    val y = parts.getOrNull(0)?.toIntOrNull() ?: return ym
+    val m = parts.getOrNull(1)?.toIntOrNull() ?: return ym
+    val mName = SHORT_MONTH_NAMES.getOrNull(m - 1) ?: return ym
+    return "$mName $y"
 }
 
 @Composable
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 internal fun PhotosTimelineTabContent(
     index: PhotoArchiveIndex,
     selectedYear: Int?,
@@ -106,18 +162,36 @@ internal fun PhotosTimelineTabContent(
             datedPhotos.filter { it.takenDateIso.startsWith(prefix) }
         }
     }
-    val gridItems = remember(filteredPhotos) {
+    val (gridItems, monthAnchors) = remember(filteredPhotos) {
         val grouped = LinkedHashMap<String, MutableList<ArchivedPhotoRecord>>()
         for (p in filteredPhotos) {
             val ym = p.takenDateIso.take(7)
             grouped.getOrPut(ym) { mutableListOf() }.add(p)
         }
         val flat = ArrayList<TimelineGridRow>(filteredPhotos.size + grouped.size)
+        val anchors = ArrayList<TimelineMonthAnchor>(grouped.size)
         for ((ym, monthList) in grouped) {
+            val label = PhotoArchiveCodec.formatMonthYearHeader(ym)
+            val gridIdx = flat.size
+            val parts = ym.split("-")
+            val y = parts.getOrNull(0)?.toIntOrNull() ?: 0
+            val m = parts.getOrNull(1)?.toIntOrNull() ?: 1
+            anchors.add(
+                TimelineMonthAnchor(
+                    ym = ym,
+                    year = y,
+                    monthNumber = m,
+                    shortMonth = SHORT_MONTH_NAMES.getOrNull(m - 1) ?: ym,
+                    label = label,
+                    gridIndex = gridIdx,
+                    count = monthList.size,
+                ),
+            )
             flat.add(
                 TimelineGridRow.MonthHeader(
                     key = "hdr_$ym",
-                    label = PhotoArchiveCodec.formatMonthYearHeader(ym),
+                    ym = ym,
+                    label = label,
                     count = monthList.size,
                 ),
             )
@@ -125,15 +199,24 @@ internal fun PhotosTimelineTabContent(
                 flat.add(TimelineGridRow.PhotoTile(photo, monthList, idx))
             }
         }
-        flat
+        flat to anchors
     }
 
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    var showJumpDialog by remember { mutableStateOf(false) }
     var selectedIds by remember(selectedYear, index.photos.size) { mutableStateOf<Set<String>>(emptySet()) }
     val selecting = selectedIds.isNotEmpty()
 
+    LaunchedEffect(selectedYear) {
+        if (gridItems.isNotEmpty()) {
+            gridState.scrollToItem(0)
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Year jump pills + Needs Date shortcut
+            // Year jump pills + Jump-to-Month shortcut + Needs Date shortcut
             if (availableYears.isNotEmpty() || undatedCount > 0) {
                 Row(
                     modifier = Modifier
@@ -148,6 +231,26 @@ internal fun PhotosTimelineTabContent(
                         selected = selectedYear == null,
                         onClick = { onSelectYear(null) },
                     )
+                    if (monthAnchors.size > 1) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(PhotoSurfaceRaised)
+                                .border(1.dp, PhotoBorder, RoundedCornerShape(999.dp))
+                                .clickable { showJumpDialog = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Default.CalendarMonth, contentDescription = null, tint = PhotoIvory, modifier = Modifier.size(13.dp))
+                            Text(
+                                "Jump",
+                                color = PhotoIvory,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
                     if (undatedCount > 0) {
                         Row(
                             modifier = Modifier
@@ -230,105 +333,144 @@ internal fun PhotosTimelineTabContent(
                     }
                 }
             } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(4),
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = if (selecting) 84.dp else 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
                 ) {
-                    items(
-                        items = gridItems,
-                        key = { item ->
-                            when (item) {
-                                is TimelineGridRow.MonthHeader -> item.key
-                                is TimelineGridRow.PhotoTile -> item.photo.id
-                            }
-                        },
-                        span = { item ->
-                            when (item) {
-                                is TimelineGridRow.MonthHeader -> GridItemSpan(maxLineSpan)
-                                is TimelineGridRow.PhotoTile -> GridItemSpan(1)
-                            }
-                        },
-                    ) { item ->
-                        when (item) {
-                            is TimelineGridRow.MonthHeader -> {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 14.dp, end = 14.dp, top = 16.dp, bottom = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = item.label,
-                                        color = PhotoIvory,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = "%,d".format(Locale.US, item.count),
-                                        color = PhotoMuted,
-                                        style = MaterialTheme.typography.labelSmall,
-                                    )
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(4),
+                        state = gridState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = if (selecting) 84.dp else 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        items(
+                            items = gridItems,
+                            key = { item ->
+                                when (item) {
+                                    is TimelineGridRow.MonthHeader -> item.key
+                                    is TimelineGridRow.PhotoTile -> item.photo.id
                                 }
-                            }
-
-                            is TimelineGridRow.PhotoTile -> {
-                                val photo = item.photo
-                                val isSelected = photo.id in selectedIds
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .aspectRatio(1f)
-                                        .combinedClickable(
-                                            onClick = {
-                                                if (selecting) {
-                                                    selectedIds = if (isSelected) selectedIds - photo.id else selectedIds + photo.id
-                                                } else {
-                                                    onOpenLightbox(item.monthPhotos, item.indexInMonth)
-                                                }
-                                            },
-                                            onLongClick = {
-                                                selectedIds = if (isSelected) selectedIds - photo.id else selectedIds + photo.id
-                                            },
-                                        ),
-                                ) {
-                                    PhotoThumbBox(
-                                        thumbPath = photo.cachedThumbPath,
-                                        mediaType = photo.mediaType,
-                                        fileRef = photo.archiveFileRef,
-                                        sha256 = photo.sha256,
-                                        cornerRadius = 0.dp,
-                                        showBorder = false,
+                            },
+                            span = { item ->
+                                when (item) {
+                                    is TimelineGridRow.MonthHeader -> GridItemSpan(maxLineSpan)
+                                    is TimelineGridRow.PhotoTile -> GridItemSpan(1)
+                                }
+                            },
+                        ) { item ->
+                            when (item) {
+                                is TimelineGridRow.MonthHeader -> {
+                                    Row(
                                         modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(if (isSelected) 4.dp else 0.dp)
-                                            .then(
-                                                if (isSelected) Modifier.clip(RoundedCornerShape(8.dp)).border(2.dp, PhotoAmber, RoundedCornerShape(8.dp))
-                                                else Modifier,
-                                            ),
-                                    )
-                                    if (selecting) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.TopStart)
-                                                .padding(6.dp)
-                                                .size(22.dp)
-                                                .clip(CircleShape)
-                                                .background(if (isSelected) PhotoAmber else PhotoBg.copy(alpha = 0.65f))
-                                                .border(1.5.dp, if (isSelected) PhotoAmber else PhotoIvory, CircleShape),
-                                            contentAlignment = Alignment.Center,
+                                            .fillMaxWidth()
+                                            .clickable(enabled = monthAnchors.size > 1) { showJumpDialog = true }
+                                            .padding(start = 14.dp, end = 22.dp, top = 16.dp, bottom = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
-                                            if (isSelected) {
-                                                Icon(Icons.Default.Check, contentDescription = null, tint = PhotoBg, modifier = Modifier.size(14.dp))
+                                            Text(
+                                                text = item.label,
+                                                color = PhotoIvory,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            if (monthAnchors.size > 1) {
+                                                Icon(
+                                                    Icons.Default.KeyboardArrowDown,
+                                                    contentDescription = "Jump to month",
+                                                    tint = PhotoMuted,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "%,d".format(Locale.US, item.count),
+                                            color = PhotoMuted,
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                    }
+                                }
+
+                                is TimelineGridRow.PhotoTile -> {
+                                    val photo = item.photo
+                                    val isSelected = photo.id in selectedIds
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(1f)
+                                            .combinedClickable(
+                                                onClick = {
+                                                    if (selecting) {
+                                                        selectedIds = if (isSelected) selectedIds - photo.id else selectedIds + photo.id
+                                                    } else {
+                                                        onOpenLightbox(item.monthPhotos, item.indexInMonth)
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    selectedIds = if (isSelected) selectedIds - photo.id else selectedIds + photo.id
+                                                },
+                                            ),
+                                    ) {
+                                        PhotoThumbBox(
+                                            thumbPath = photo.cachedThumbPath,
+                                            mediaType = photo.mediaType,
+                                            fileRef = photo.archiveFileRef,
+                                            sha256 = photo.sha256,
+                                            cornerRadius = 0.dp,
+                                            showBorder = false,
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(if (isSelected) 4.dp else 0.dp)
+                                                .then(
+                                                    if (isSelected) Modifier.clip(RoundedCornerShape(8.dp)).border(2.dp, PhotoAmber, RoundedCornerShape(8.dp))
+                                                    else Modifier,
+                                                ),
+                                        )
+                                        if (selecting) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopStart)
+                                                    .padding(6.dp)
+                                                    .size(22.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isSelected) PhotoAmber else PhotoBg.copy(alpha = 0.65f))
+                                                    .border(1.5.dp, if (isSelected) PhotoAmber else PhotoIvory, CircleShape),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (isSelected) {
+                                                    Icon(Icons.Default.Check, contentDescription = null, tint = PhotoBg, modifier = Modifier.size(14.dp))
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+
+                    if (gridItems.size > 20) {
+                        TimelineFastScrubber(
+                            gridState = gridState,
+                            totalItems = gridItems.size,
+                            labelForIndex = { idx ->
+                                when (val row = gridItems.getOrNull(idx.coerceIn(0, gridItems.lastIndex))) {
+                                    is TimelineGridRow.MonthHeader -> shortMonthLabel(row.ym)
+                                    is TimelineGridRow.PhotoTile -> shortMonthLabel(row.photo.takenDateIso.take(7))
+                                    null -> ""
+                                }
+                            },
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .fillMaxHeight()
+                                .padding(top = 10.dp, bottom = if (selecting) 88.dp else 14.dp),
+                        )
                     }
                 }
             }
@@ -388,6 +530,272 @@ internal fun PhotosTimelineTabContent(
             }
         }
     }
+
+    if (showJumpDialog && monthAnchors.isNotEmpty()) {
+        JumpToMonthDialog(
+            anchors = monthAnchors,
+            onDismiss = { showJumpDialog = false },
+            onSelectAnchor = { anchor ->
+                showJumpDialog = false
+                scope.launch {
+                    gridState.scrollToItem(anchor.gridIndex)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun TimelineFastScrubber(
+    gridState: LazyGridState,
+    totalItems: Int,
+    labelForIndex: (Int) -> String,
+    modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val thumbHeightDp = 46.dp
+    val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
+
+    var trackHeightPx by remember { mutableIntStateOf(0) }
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    var showDateBubble by remember { mutableStateOf(false) }
+
+    val scrollFraction by remember(gridState, totalItems) {
+        derivedStateOf {
+            if (totalItems <= 1) return@derivedStateOf 0f
+            val visibleCount = gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
+            val maxStart = (totalItems - visibleCount).coerceAtLeast(1)
+            (gridState.firstVisibleItemIndex.toFloat() / maxStart.toFloat()).coerceIn(0f, 1f)
+        }
+    }
+
+    val activeFraction = if (isDragging) dragFraction else scrollFraction
+    val activeIndex by remember(gridState, totalItems, isDragging, dragFraction) {
+        derivedStateOf {
+            if (isDragging) {
+                (dragFraction * (totalItems - 1).coerceAtLeast(0)).roundToInt().coerceIn(0, (totalItems - 1).coerceAtLeast(0))
+            } else {
+                gridState.firstVisibleItemIndex.coerceIn(0, (totalItems - 1).coerceAtLeast(0))
+            }
+        }
+    }
+    val bubbleLabel = labelForIndex(activeIndex)
+
+    LaunchedEffect(isDragging, gridState.isScrollInProgress) {
+        if (isDragging || gridState.isScrollInProgress) {
+            showDateBubble = true
+        } else {
+            delay(850)
+            showDateBubble = false
+        }
+    }
+
+    val usableTravelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+    val thumbTopPx = (activeFraction * usableTravelPx).roundToInt()
+
+    fun jumpToY(yPx: Float) {
+        val frac = ((yPx - thumbHeightPx / 2f) / usableTravelPx).coerceIn(0f, 1f)
+        dragFraction = frac
+        val visibleCount = gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
+        val maxStart = (totalItems - visibleCount).coerceAtLeast(1)
+        val target = (frac * maxStart).roundToInt().coerceIn(0, (totalItems - 1).coerceAtLeast(0))
+        scope.launch {
+            gridState.scrollToItem(target)
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .width(160.dp)
+            .onSizeChanged { trackHeightPx = it.height },
+        contentAlignment = Alignment.TopEnd,
+    ) {
+        // Floating date bubble to the left of the scrubber thumb
+        AnimatedVisibility(
+            visible = showDateBubble && bubbleLabel.isNotBlank(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .offset { IntOffset(x = with(density) { (-48).dp.roundToPx() }, y = thumbTopPx + with(density) { 4.dp.roundToPx() }) },
+        ) {
+            Surface(
+                color = PhotoSurfaceRaised.copy(alpha = 0.96f),
+                shape = RoundedCornerShape(999.dp),
+                shadowElevation = 6.dp,
+                modifier = Modifier.border(1.dp, PhotoAmber.copy(alpha = 0.85f), RoundedCornerShape(999.dp)),
+            ) {
+                Text(
+                    text = bubbleLabel,
+                    color = PhotoIvory,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                )
+            }
+        }
+
+        // Right-edge 44dp touch strip for effortless thumb grabbing
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(44.dp)
+                .align(Alignment.TopEnd)
+                .pointerInput(totalItems, trackHeightPx) {
+                    detectTapGestures { offset ->
+                        isDragging = true
+                        jumpToY(offset.y)
+                        isDragging = false
+                    }
+                }
+                .pointerInput(totalItems, trackHeightPx) {
+                    detectVerticalDragGestures(
+                        onDragStart = { startOffset ->
+                            isDragging = true
+                            jumpToY(startOffset.y)
+                        },
+                        onVerticalDrag = { change, _ ->
+                            change.consume()
+                            jumpToY(change.position.y)
+                        },
+                        onDragEnd = { isDragging = false },
+                        onDragCancel = { isDragging = false },
+                    )
+                },
+            contentAlignment = Alignment.TopEnd,
+        ) {
+            // Subtle vertical rail shown while dragging
+            if (isDragging) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 6.dp)
+                        .width(3.dp)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(PhotoAmber.copy(alpha = 0.25f)),
+                )
+            }
+
+            // Docked Google Photos-style fast-scroll handle
+            Surface(
+                color = if (isDragging) PhotoAmber else PhotoSurfaceRaised.copy(alpha = if (showDateBubble) 0.96f else 0.78f),
+                shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp, topEnd = 4.dp, bottomEnd = 4.dp),
+                shadowElevation = if (isDragging) 8.dp else 3.dp,
+                modifier = Modifier
+                    .offset { IntOffset(x = 0, y = thumbTopPx) }
+                    .width(if (isDragging) 42.dp else 34.dp)
+                    .height(thumbHeightDp)
+                    .border(
+                        width = 1.dp,
+                        color = if (isDragging) PhotoAmber else PhotoBorder.copy(alpha = 0.9f),
+                        shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp, topEnd = 4.dp, bottomEnd = 4.dp),
+                    ),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.UnfoldMore,
+                        contentDescription = "Fast scroll timeline",
+                        tint = if (isDragging) PhotoBg else PhotoIvory,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun JumpToMonthDialog(
+    anchors: List<TimelineMonthAnchor>,
+    onDismiss: () -> Unit,
+    onSelectAnchor: (TimelineMonthAnchor) -> Unit,
+) {
+    val groupedByYear = remember(anchors) {
+        anchors.groupBy { it.year }.entries.sortedByDescending { it.key }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PhotoSurface,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.CalendarMonth, contentDescription = null, tint = PhotoAmber, modifier = Modifier.size(20.dp))
+                Text("Jump to Date", color = PhotoIvory, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                items(groupedByYear, key = { it.key }) { (year, months) ->
+                    val yearTotal = months.sumOf { it.count }
+                    val itemWord = if (yearTotal == 1) "item" else "items"
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (year > 0) year.toString() else "Other",
+                                color = PhotoAmber,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "%,d $itemWord".format(Locale.US, yearTotal),
+                                color = PhotoMuted,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            months.forEach { anchor ->
+                                Surface(
+                                    color = PhotoSurfaceRaised,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .border(1.dp, PhotoBorder, RoundedCornerShape(10.dp))
+                                        .clickable { onSelectAnchor(anchor) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Text(
+                                            text = anchor.shortMonth,
+                                            color = PhotoIvory,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = anchor.count.toString(),
+                                            color = PhotoMuted,
+                                            fontSize = 10.sp,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = PhotoMuted)
+            }
+        },
+    )
 }
 
 @Composable

@@ -446,6 +446,55 @@ class PhotoArchiveTest {
         assertEquals("Set up Gemini AI & Google Drive", dev.draftingroom5.sharedSettingsSummary(false, false))
     }
 
+    @Test
+    fun buildsMemoryStoriesYearReelsMonthThrowbacksAndSurpriseStory() {
+        val jan2021 = LocalDate.of(2021, 1, 1).atTime(10, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val jan2023a = LocalDate.of(2023, 1, 12).atTime(9, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val jan2023b = LocalDate.of(2023, 1, 12).atTime(11, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+        val jan2023c = LocalDate.of(2023, 1, 12).atTime(13, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+
+        val photos = listOf(
+            ArchivedPhotoRecord(
+                id = "m1", sha256 = "sm1", archiveRelPath = "Photos/2021/2021-01/m1.jpg",
+                originalFileName = "m1.jpg", mimeType = "image/jpeg", mediaType = PhotoMediaType.PHOTO,
+                sizeBytes = 100L, takenAtMillis = jan2021, takenDateIso = "2021-01-01", sourceLabel = "Shared",
+            ),
+            ArchivedPhotoRecord(
+                id = "m2", sha256 = "sm2", archiveRelPath = "Photos/2023/2023-01/m2.jpg",
+                originalFileName = "m2.jpg", mimeType = "image/jpeg", mediaType = PhotoMediaType.PHOTO,
+                sizeBytes = 100L, takenAtMillis = jan2023a, takenDateIso = "2023-01-12", sourceLabel = "Shared",
+            ),
+            ArchivedPhotoRecord(
+                id = "m3", sha256 = "sm3", archiveRelPath = "Photos/2023/2023-01/m3.jpg",
+                originalFileName = "m3.jpg", mimeType = "image/jpeg", mediaType = PhotoMediaType.PHOTO,
+                sizeBytes = 100L, takenAtMillis = jan2023b, takenDateIso = "2023-01-12", sourceLabel = "Shared",
+            ),
+            ArchivedPhotoRecord(
+                id = "m4", sha256 = "sm4", archiveRelPath = "Photos/2023/2023-01/m4.jpg",
+                originalFileName = "m4.jpg", mimeType = "image/jpeg", mediaType = PhotoMediaType.PHOTO,
+                sizeBytes = 100L, takenAtMillis = jan2023c, takenDateIso = "2023-01-12", sourceLabel = "Shared",
+            ),
+        )
+        val idx = PhotoArchiveIndex(photos = photos)
+        val today = LocalDate.of(2027, 1, 1)
+
+        val stories = PhotoArchiveCodec.buildMemoryStories(idx, today)
+        assertTrue(stories.any { it.badge == "Flashback" && it.photos.any { p -> p.id == "m1" } })
+
+        val reels = PhotoArchiveCodec.buildYearHighlightReels(idx, maxSlidesPerYear = 18)
+        assertEquals(listOf("Best of 2023", "Best of 2021"), reels.map { it.title })
+        assertEquals(3, reels.first().photos.size)
+
+        val throwbacks = PhotoArchiveCodec.buildMonthThrowbacks(photos, today)
+        assertEquals(listOf("January 2023", "January 2021"), throwbacks.map { it.title })
+        assertTrue(throwbacks.first().subtitle.contains("4 years ago"))
+
+        val surprise = PhotoArchiveCodec.pickRandomMemoryStory(photos, seed = 42L)
+        assertNotNull(surprise)
+        assertEquals("Time Machine", surprise!!.badge)
+        assertEquals(3, surprise.photos.size)
+    }
+
     private fun sampleIntake(
         id: String,
         takenAtMillis: Long,

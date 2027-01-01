@@ -1548,6 +1548,149 @@ internal object PhotoArchiveCodec {
         }.sortedWith(compareByDescending<PhotoPersonSummary> { it.photoCount }.thenBy { it.name })
     }
 
+    fun buildMemoryStories(
+        index: PhotoArchiveIndex,
+        today: LocalDate = LocalDate.now(ZoneOffset.UTC),
+    ): List<PhotoMemoryStory> {
+        val stories = mutableListOf<PhotoMemoryStory>()
+        val datedPhotos = index.photos.filter { it.takenDateIso.isNotBlank() && it.takenAtMillis > 0L }
+        if (datedPhotos.isEmpty()) return emptyList()
+
+        // 1. On This Day / This Week Across the Years
+        val (otdTitle, otdPhotos) = findOnThisDayMemories(datedPhotos, today)
+        if (otdPhotos.isNotEmpty()) {
+            val yearsSpan = otdPhotos.mapNotNull { it.takenDateIso.take(4).toIntOrNull() }.distinct().sorted()
+            val spanLabel = when {
+                yearsSpan.size >= 2 -> "${yearsSpan.first()}–${yearsSpan.last()} · ${otdPhotos.size} ${if (otdPhotos.size == 1) "moment" else "moments"}"
+                yearsSpan.size == 1 -> "${yearsSpan.first()} · ${otdPhotos.size} ${if (otdPhotos.size == 1) "moment" else "moments"}"
+                else -> "${otdPhotos.size} ${if (otdPhotos.size == 1) "moment" else "moments"}"
+            }
+            stories.add(
+                PhotoMemoryStory(
+                    id = "otd_${today.monthValue}_${today.dayOfMonth}",
+                    title = otdTitle,
+                    subtitle = spanLabel,
+                    badge = "Flashback",
+                    photos = sampleEvenly(otdPhotos, maxCount = 24),
+                    canSaveAsAlbum = true,
+                ),
+            )
+        }
+
+        // 2. Standout Trip, Holiday & Event Flashbacks (from un-albumed clusters)
+        val byId = datedPhotos.associateBy { it.id }
+        val candidates = discoverCandidateArchiveAlbums(index, maxCandidates = 6)
+        for (c in candidates) {
+            val members = c.itemIds.mapNotNull { byId[it] }
+                .sortedBy { it.takenAtMillis }
+            if (members.size < 3) continue
+            stories.add(
+                PhotoMemoryStory(
+                    id = "event_${c.id}",
+                    title = c.suggestedTitle,
+                    subtitle = "${members.size} ${if (members.size == 1) "item" else "items"} · ${c.dateRangeLabel}",
+                    badge = "Highlight",
+                    photos = sampleEvenly(members, maxCount = 20),
+                    canSaveAsAlbum = true,
+                ),
+            )
+        }
+        return stories
+    }
+
+    fun buildYearHighlightReels(
+        index: PhotoArchiveIndex,
+        maxSlidesPerYear: Int = 18,
+    ): List<PhotoMemoryStory> {
+        val byYear = index.photos
+            .filter { it.takenDateIso.isNotBlank() && it.takenAtMillis > 0L }
+            .groupBy { it.takenDateIso.take(4).toIntOrNull() ?: 0 }
+            .filterKeys { it > 0 }
+        return byYear.entries
+            .sortedByDescending { it.key }
+            .map { (year, list) ->
+                val photosOnly = list.filter { it.mediaType == PhotoMediaType.PHOTO }
+                val source = if (photosOnly.size >= 4) photosOnly else list
+                val ordered = source.sortedBy { it.takenAtMillis }
+                val sampled = sampleEvenly(ordered, maxCount = maxSlidesPerYear)
+                val monthsCount = list.map { it.takenDateIso.take(7) }.distinct().size
+                val itemWord = if (list.size == 1) "item" else "items"
+                val monthWord = if (monthsCount == 1) "month" else "months"
+                PhotoMemoryStory(
+                    id = "year_reel_$year",
+                    title = "Best of $year",
+                    subtitle = "%,d $itemWord across $monthsCount $monthWord".format(Locale.US, list.size),
+                    badge = "Year Reel",
+                    photos = sampled,
+                    canSaveAsAlbum = true,
+                )
+            }
+    }
+
+    fun buildMonthThrowbacks(
+        photos: List<ArchivedPhotoRecord>,
+        today: LocalDate = LocalDate.now(ZoneOffset.UTC),
+    ): List<PhotoMemoryStory> {
+        val targetMonth = today.monthValue
+        val monthName = today.month.name.lowercase(Locale.US).replaceFirstChar { it.uppercase(Locale.US) }
+        val byYear = photos.mapNotNull { p ->
+            val d = parseStartDate(p.takenDateIso) ?: return@mapNotNull null
+            if (d.monthValue == targetMonth) d.year to p else null
+        }.groupBy({ it.first }, { it.second })
+
+        return byYear.entries
+            .sortedByDescending { it.key }
+            .map { (year, list) ->
+                val yearsAgo = (today.year - year).coerceAtLeast(0)
+                val agoLabel = when (yearsAgo) {
+                    0 -> "This year"
+                    1 -> "1 year ago"
+                    else -> "$yearsAgo years ago"
+                }
+                PhotoMemoryStory(
+                    id = "month_throwback_${year}_$targetMonth",
+                    title = "$monthName $year",
+                    subtitle = "$agoLabel · ${list.size} ${if (list.size == 1) "item" else "items"}",
+                    badge = "Throwback",
+                    photos = sampleEvenly(list.sortedBy { it.takenAtMillis }, maxCount = 20),
+                    canSaveAsAlbum = true,
+                )
+            }
+    }
+
+    fun pickRandomMemoryStory(
+        photos: List<ArchivedPhotoRecord>,
+        seed: Long = System.currentTimeMillis(),
+    ): PhotoMemoryStory? {
+        val dated = photos.filter { it.takenDateIso.isNotBlank() && it.takenAtMillis > 0L }
+        if (dated.isEmpty()) return null
+        val byDay = dated.groupBy { it.takenDateIso }.entries
+            .filter { it.value.size >= 3 }
+            .ifEmpty { dated.groupBy { it.takenDateIso.take(7) }.entries.toList() }
+        if (byDay.isEmpty()) return null
+        val picked = byDay[(kotlin.math.abs(seed) % byDay.size).toInt()]
+        val ordered = picked.value.sortedBy { it.takenAtMillis }
+        val key = picked.key
+        val title = if (key.length == 10) "Rediscover $key" else "Rediscover ${formatMonthYearHeader(key)}"
+        val countWord = if (ordered.size == 1) "item" else "items"
+        return PhotoMemoryStory(
+            id = "surprise_${key}_$seed",
+            title = title,
+            subtitle = "${ordered.size} $countWord from the archive",
+            badge = "Time Machine",
+            photos = sampleEvenly(ordered, maxCount = 20),
+            canSaveAsAlbum = true,
+        )
+    }
+
+    private fun sampleEvenly(ordered: List<ArchivedPhotoRecord>, maxCount: Int): List<ArchivedPhotoRecord> {
+        if (ordered.size <= maxCount) return ordered
+        val step = (ordered.size - 1).toDouble() / (maxCount - 1).toDouble()
+        return (0 until maxCount).map { idx ->
+            ordered[(idx * step).toInt().coerceIn(0, ordered.lastIndex)]
+        }.distinctBy { it.id }
+    }
+
     private fun readStringList(arr: JSONArray?): List<String> {
         if (arr == null) return emptyList()
         val out = mutableListOf<String>()
@@ -1557,6 +1700,15 @@ internal object PhotoArchiveCodec {
         return out.distinct()
     }
 }
+
+internal data class PhotoMemoryStory(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val badge: String,
+    val photos: List<ArchivedPhotoRecord>,
+    val canSaveAsAlbum: Boolean = true,
+)
 
 internal data class PhotoYearSummary(
     val year: Int,

@@ -760,13 +760,38 @@ internal fun PhotoArchiveWorkspaceScreen(
                                     },
                                 )
 
-                                PhotoTab.MEMORIES -> MemoriesTabContent(
+                                PhotoTab.MEMORIES -> RedesignedMemoriesTabContent(
                                     index = archiveIndex,
+                                    engine = engine,
                                     onOpenLightbox = { list, idx -> lightboxRequest = LightboxRequest(list, idx) },
                                     onOpenGenealogyPerson = onOpenGenealogyPerson,
-                                    onJumpToYear = { year ->
-                                        libraryYearFilter = year
-                                        activeTab = PhotoTab.PHOTOS
+                                    onSaveStoryAsAlbum = { story ->
+                                        scope.launch {
+                                            val members = story.photos.sortedBy { it.takenAtMillis }
+                                            val dated = members.filter { it.takenDateIso.isNotBlank() }
+                                            val year = dated.firstOrNull()?.takenDateIso?.take(4)?.toIntOrNull() ?: LocalDate.now().year
+                                            val created = PhotoAlbumRecord(
+                                                title = story.title,
+                                                folderName = PhotoArchiveCodec.buildAlbumFolderName(
+                                                    year = year,
+                                                    title = story.title,
+                                                    startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+                                                ),
+                                                year = year,
+                                                startDateIso = dated.firstOrNull()?.takenDateIso.orEmpty(),
+                                                endDateIso = dated.lastOrNull()?.takenDateIso.orEmpty(),
+                                                notesMarkdown = story.subtitle,
+                                                isCurated = true,
+                                            )
+                                            val photoIds = members.map { it.id }
+                                            val withAlbum = archiveIndex.copy(albums = archiveIndex.albums + created)
+                                            val nextIndex = store.saveIndex(withAlbum.addPhotosToAlbum(created.id, photoIds))
+                                            archiveIndex = nextIndex
+                                            if (config.archiveTarget.isConfigured) {
+                                                engine.pushIndexAndAlbumDocs(nextIndex, setOf(created.id))
+                                            }
+                                            bannerMessage = "Saved \"${story.title}\" as a curated album (${photoIds.size} ${if (photoIds.size == 1) "item" else "items"})."
+                                        }
                                     },
                                 )
 
@@ -1631,159 +1656,6 @@ private fun AlbumDetailScreen(
                     repeat(3 - rowPhotos.size) {
                         Spacer(Modifier.weight(1f))
                     }
-                }
-            }
-        }
-    }
-}
-
-// ── Tab 2: Memories (On This Day, Interactive Photo Map, People & Tree, Years) ─
-
-@Composable
-private fun MemoriesTabContent(
-    index: PhotoArchiveIndex,
-    onOpenLightbox: (List<ArchivedPhotoRecord>, Int) -> Unit,
-    onOpenGenealogyPerson: (String) -> Unit,
-    onJumpToYear: (Int) -> Unit,
-) {
-    val (onThisDayTitle, onThisDayPhotos) = remember(index.photos) {
-        PhotoArchiveCodec.findOnThisDayMemories(index.photos)
-    }
-    val mapClusters = remember(index.photos) {
-        PhotoArchiveCodec.clusterGpsPhotos(index.photos)
-    }
-    val people = remember(index.photos) {
-        PhotoArchiveCodec.buildPeopleDirectory(index.photos)
-    }
-    val yearSummaries = remember(index) {
-        PhotoArchiveCodec.buildYearSummaries(index)
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        // 1. On This Day / Highlights
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(PhotoSurface)
-                    .border(1.dp, PhotoAmber.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = PhotoAmber, modifier = Modifier.size(18.dp))
-                    Text(onThisDayTitle, fontWeight = FontWeight.Bold, color = PhotoIvory)
-                }
-                if (onThisDayPhotos.isEmpty()) {
-                    Text(
-                        "Sync your Family Archive to see flashbacks from this day across the years.",
-                        color = PhotoMuted,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                } else {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(onThisDayPhotos.take(20), key = { it.id }) { photo ->
-                            val idx = onThisDayPhotos.indexOf(photo)
-                            Column(
-                                modifier = Modifier
-                                    .width(104.dp)
-                                    .clickable { onOpenLightbox(onThisDayPhotos, idx.coerceAtLeast(0)) },
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                PhotoThumbBox(
-                                    thumbPath = photo.cachedThumbPath,
-                                    mediaType = photo.mediaType,
-                                    fileRef = photo.archiveFileRef,
-                                    sha256 = photo.sha256,
-                                    modifier = Modifier.size(104.dp),
-                                )
-                                Text(
-                                    photo.takenDateIso.take(4).ifBlank { "Memory" },
-                                    color = PhotoAmber,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    photo.caption.ifBlank { photo.albumTitle },
-                                    color = PhotoMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Interactive Family Photo Map (osmdroid)
-        item {
-            PhotoArchiveMapCard(
-                clusters = mapClusters,
-                onOpenLightbox = onOpenLightbox,
-            )
-        }
-
-        // 3. People Browser + Genealogy Tree Cross-Links
-        item {
-            PhotoPeopleSection(
-                people = people,
-                onOpenLightbox = onOpenLightbox,
-                onOpenGenealogyPerson = onOpenGenealogyPerson,
-            )
-        }
-
-        // 4. Year in Review timeline
-        if (yearSummaries.isNotEmpty()) {
-            item {
-                Text("Year in Review", fontWeight = FontWeight.Bold, color = PhotoIvory, modifier = Modifier.padding(top = 4.dp))
-            }
-            items(yearSummaries, key = { it.year }) { summary ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(PhotoSurface)
-                        .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
-                        .clickable { onJumpToYear(summary.year) }
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    PhotoThumbBox(
-                        thumbPath = summary.coverPhoto?.cachedThumbPath.orEmpty(),
-                        mediaType = summary.coverPhoto?.mediaType ?: PhotoMediaType.PHOTO,
-                        fileRef = summary.coverPhoto?.archiveFileRef.orEmpty(),
-                        sha256 = summary.coverPhoto?.sha256.orEmpty(),
-                        modifier = Modifier.size(64.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(summary.year.toString(), fontWeight = FontWeight.Bold, color = PhotoAmber, style = MaterialTheme.typography.titleMedium)
-                        val photoWord = if (summary.photoCount == 1) "photo" else "photos"
-                        val videoWord = if (summary.videoCount == 1) "video" else "videos"
-                        val albumWord = if (summary.albumCount == 1) "album" else "albums"
-                        Text(
-                            "${summary.photoCount} $photoWord · ${summary.videoCount} $videoWord · ${summary.albumCount} $albumWord",
-                            color = PhotoMuted,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        if (summary.topAlbums.isNotEmpty()) {
-                            Text(
-                                summary.topAlbums.joinToString(" · "),
-                                color = PhotoIvory.copy(alpha = 0.8f),
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = PhotoMuted)
                 }
             }
         }

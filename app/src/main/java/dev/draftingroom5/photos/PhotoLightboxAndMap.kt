@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.drawable.BitmapDrawable
+import android.location.Geocoder
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -42,6 +44,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
@@ -52,7 +56,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -67,6 +73,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -86,12 +93,16 @@ import dev.draftingroom5.genealogy.GenealogyDatabase
 import dev.draftingroom5.genealogy.GenealogyPerson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 
 /**
  * Full-screen swipeable photo & video viewer with pinch-to-zoom, on-demand original downloads,
@@ -393,63 +404,321 @@ private fun openLocalMediaFile(context: Context, file: File, mimeType: String) {
     context.startActivity(Intent.createChooser(intent, "Play video").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
+private val RAW_COORD_LABEL_RE = Regex("""^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$""")
+
+private object PlaceNameResolver {
+    private val cache = ConcurrentHashMap<String, String>()
+
+    fun cachedLabel(cluster: PhotoMapCluster): String? {
+        if (cluster.label.isNotBlank() && !RAW_COORD_LABEL_RE.matches(cluster.label.trim())) {
+            return cluster.label
+        }
+        return cache[cacheKey(cluster.latitude, cluster.longitude)]
+    }
+
+    suspend fun resolve(context: Context, cluster: PhotoMapCluster): String {
+        cachedLabel(cluster)?.let { return it }
+        if (!Geocoder.isPresent()) return cluster.label
+        val key = cacheKey(cluster.latitude, cluster.longitude)
+        val geocoded = withContext(Dispatchers.IO) {
+            runCatching {
+                val geocoder = Geocoder(context, Locale.getDefault())
+                suspendCancellableCoroutine<String?> { cont ->
+                    try {
+                        geocoder.getFromLocation(
+                            cluster.latitude,
+                            cluster.longitude,
+                            1,
+                            object : Geocoder.GeocodeListener {
+                                override fun onGeocode(addresses: MutableList<android.location.Address>) {
+                                    if (!cont.isActive) return
+                                    val addr = addresses.firstOrNull()
+                                    val formatted = formatAddress(addr)
+                                    cont.resume(formatted)
+                                }
+
+                                override fun onError(errorMessage: String?) {
+                                    if (cont.isActive) cont.resume(null)
+                                }
+                            },
+                        )
+                    } catch (_: Throwable) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }.getOrNull()
+        }
+        val finalLabel = geocoded?.takeIf { it.isNotBlank() } ?: cluster.label
+        if (geocoded != null && geocoded.isNotBlank()) {
+            cache[key] = geocoded
+        }
+        return finalLabel
+    }
+
+    private fun cacheKey(lat: Double, lon: Double): String =
+        String.format(Locale.US, "%.2f,%.2f", lat, lon)
+
+    private fun formatAddress(addr: android.location.Address?): String? {
+        if (addr == null) return null
+        val city = addr.locality?.trim()?.takeIf { it.isNotBlank() }
+            ?: addr.subAdminArea?.trim()?.takeIf { it.isNotBlank() }
+            ?: addr.featureName?.trim()?.takeIf { it.isNotBlank() && !it.all { ch -> ch.isDigit() || ch == '-' } }
+        val state = addr.adminArea?.trim()?.takeIf { it.isNotBlank() }
+        val country = addr.countryName?.trim()?.takeIf { it.isNotBlank() }
+        val countryCode = addr.countryCode?.trim()?.uppercase(Locale.US)
+        return when {
+            city != null && state != null && countryCode == "US" -> "$city, ${usStateAbbrev(state) ?: state}"
+            city != null && country != null && countryCode != "US" -> "$city, $country"
+            city != null && state != null -> "$city, $state"
+            city != null -> city
+            state != null && country != null -> "$state, $country"
+            state != null -> state
+            country != null -> country
+            else -> null
+        }
+    }
+
+    private fun usStateAbbrev(full: String): String? {
+        if (full.length == 2) return full.uppercase(Locale.US)
+        return US_STATES[full.lowercase(Locale.US)]
+    }
+
+    private val US_STATES = mapOf(
+        "alabama" to "AL", "alaska" to "AK", "arizona" to "AZ", "arkansas" to "AR",
+        "california" to "CA", "colorado" to "CO", "connecticut" to "CT", "delaware" to "DE",
+        "district of columbia" to "DC", "florida" to "FL", "georgia" to "GA", "hawaii" to "HI",
+        "idaho" to "ID", "illinois" to "IL", "indiana" to "IN", "iowa" to "IA",
+        "kansas" to "KS", "kentucky" to "KY", "louisiana" to "LA", "maine" to "ME",
+        "maryland" to "MD", "massachusetts" to "MA", "michigan" to "MI", "minnesota" to "MN",
+        "mississippi" to "MS", "missouri" to "MO", "montana" to "MT", "nebraska" to "NE",
+        "nevada" to "NV", "new hampshire" to "NH", "new jersey" to "NJ", "new mexico" to "NM",
+        "new york" to "NY", "north carolina" to "NC", "north dakota" to "ND", "ohio" to "OH",
+        "oklahoma" to "OK", "oregon" to "OR", "pennsylvania" to "PA", "rhode island" to "RI",
+        "south carolina" to "SC", "south dakota" to "SD", "tennessee" to "TN", "texas" to "TX",
+        "utah" to "UT", "vermont" to "VT", "virginia" to "VA", "washington" to "WA",
+        "west virginia" to "WV", "wisconsin" to "WI", "wyoming" to "WY",
+    )
+}
+
 /**
- * Interactive dark-styled OpenStreetMap card plotting GPS-tagged photo clusters.
- * Tapping any pin selects that location and shows a scrollable strip of its photos.
+ * Visual Places carousel with on-device geocoded city/state names and a Full-Screen Map launcher.
+ * Avoids scroll-gesture fighting by opening the interactive map in its own full-screen dialog.
  */
 @Composable
-internal fun PhotoArchiveMapCard(
+internal fun PhotoPlacesSection(
     clusters: List<PhotoMapCluster>,
-    onOpenLightbox: (List<ArchivedPhotoRecord>, Int) -> Unit,
+    onOpenFullScreenMap: (initialClusterId: String?) -> Unit,
+    onPlayPlaceStory: (PhotoMemoryStory) -> Unit,
 ) {
-    var selectedClusterId by remember(clusters) { mutableStateOf(clusters.firstOrNull()?.id) }
-    val selectedCluster = clusters.firstOrNull { it.id == selectedClusterId } ?: clusters.firstOrNull()
+    if (clusters.isEmpty()) return
+    val context = LocalContext.current
+    var resolvedLabels by remember(clusters) {
+        mutableStateOf(
+            clusters.associate { c -> c.id to (PlaceNameResolver.cachedLabel(c) ?: c.label) },
+        )
+    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(PhotoSurface)
-            .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Default.LocationOn, contentDescription = null, tint = PhotoSage, modifier = Modifier.size(18.dp))
-            Text("Family Photo Map", fontWeight = FontWeight.Bold, color = PhotoIvory)
-            Spacer(Modifier.weight(1f))
-            Text(
-                "${clusters.size} ${if (clusters.size == 1) "place" else "places"}",
-                color = PhotoMuted,
-                style = MaterialTheme.typography.labelSmall,
-            )
+    LaunchedEffect(clusters) {
+        val next = resolvedLabels.toMutableMap()
+        for (cluster in clusters.take(24)) {
+            if (PlaceNameResolver.cachedLabel(cluster) == null) {
+                val name = PlaceNameResolver.resolve(context, cluster)
+                if (name != next[cluster.id]) {
+                    next[cluster.id] = name
+                    resolvedLabels = next.toMap()
+                }
+            }
         }
+    }
 
-        if (clusters.isEmpty()) {
-            Text(
-                "Photos with GPS coordinates appear here automatically once synced from your Family Archive.",
-                color = PhotoMuted,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            return@Column
-        }
-
-        val context = LocalContext.current
-        var mapViewRef by remember { mutableStateOf<MapView?>(null) }
-
-        DisposableEffect(Unit) {
-            onDispose {
-                mapViewRef?.onDetach()
-                mapViewRef = null
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Icon(Icons.Default.LocationOn, contentDescription = null, tint = PhotoSage, modifier = Modifier.size(18.dp))
+                Text("Places", fontWeight = FontWeight.Bold, color = PhotoIvory, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "${clusters.size}",
+                    color = PhotoMuted,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+            OutlinedButton(
+                onClick = { onOpenFullScreenMap(null) },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.Default.Map, contentDescription = null, tint = PhotoSage, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Full-Screen Map", color = PhotoIvory, style = MaterialTheme.typography.labelMedium)
             }
         }
 
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(clusters.take(24), key = { it.id }) { cluster ->
+                val label = resolvedLabels[cluster.id] ?: cluster.label
+                val cover = cluster.photos.firstOrNull { it.mediaType == PhotoMediaType.PHOTO } ?: cluster.photos.firstOrNull()
+                val itemWord = if (cluster.photos.size == 1) "item" else "items"
+                Box(
+                    modifier = Modifier
+                        .width(156.dp)
+                        .height(118.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp))
+                        .clickable { onOpenFullScreenMap(cluster.id) },
+                ) {
+                    PhotoThumbBox(
+                        thumbPath = cover?.cachedThumbPath.orEmpty(),
+                        mediaType = cover?.mediaType ?: PhotoMediaType.PHOTO,
+                        fileRef = cover?.archiveFileRef.orEmpty(),
+                        sha256 = cover?.sha256.orEmpty(),
+                        cornerRadius = 0.dp,
+                        showBorder = false,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.25f), Color.Black.copy(alpha = 0.84f)),
+                                ),
+                            ),
+                    )
+                    // Play reel pill in top-right corner
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(PhotoBg.copy(alpha = 0.72f))
+                            .border(1.dp, PhotoIvory.copy(alpha = 0.35f), CircleShape)
+                            .clickable {
+                                val ordered = cluster.photos.sortedBy { it.takenAtMillis }
+                                onPlayPlaceStory(
+                                    PhotoMemoryStory(
+                                        id = "place_${cluster.id}",
+                                        title = label,
+                                        subtitle = "${ordered.size} $itemWord from $label",
+                                        badge = "Place",
+                                        photos = if (ordered.size <= 24) ordered else {
+                                            val step = (ordered.size - 1).toDouble() / 23.0
+                                            (0 until 24).map { idx -> ordered[(idx * step).toInt().coerceIn(0, ordered.lastIndex)] }.distinctBy { it.id }
+                                        },
+                                        canSaveAsAlbum = true,
+                                    ),
+                                )
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = "Play reel for $label", tint = PhotoIvory, modifier = Modifier.size(16.dp))
+                    }
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            color = PhotoIvory,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "%,d $itemWord".format(Locale.US, cluster.photos.size),
+                            color = PhotoIvory.copy(alpha = 0.78f),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Full-screen interactive OpenStreetMap dialog with unobstructed pan/pinch-zoom gestures,
+ * geocoded place titles, Fit All camera reset, and a bottom photo strip + Play Reel action.
+ */
+@Composable
+internal fun FullScreenPhotoMapDialog(
+    clusters: List<PhotoMapCluster>,
+    initialClusterId: String?,
+    onDismiss: () -> Unit,
+    onOpenLightbox: (List<ArchivedPhotoRecord>, Int) -> Unit,
+    onPlayPlaceStory: (PhotoMemoryStory) -> Unit,
+) {
+    val context = LocalContext.current
+    var selectedClusterId by remember(clusters, initialClusterId) {
+        mutableStateOf(initialClusterId ?: clusters.firstOrNull()?.id)
+    }
+    val selectedCluster = clusters.firstOrNull { it.id == selectedClusterId } ?: clusters.firstOrNull()
+    var mapViewRef by remember { mutableStateOf<MapView?>(null) }
+    var initializedCamera by remember { mutableStateOf(false) }
+
+    var resolvedLabels by remember(clusters) {
+        mutableStateOf(clusters.associate { c -> c.id to (PlaceNameResolver.cachedLabel(c) ?: c.label) })
+    }
+
+    LaunchedEffect(selectedCluster?.id) {
+        val active = selectedCluster ?: return@LaunchedEffect
+        if (PlaceNameResolver.cachedLabel(active) == null) {
+            val name = PlaceNameResolver.resolve(context, active)
+            resolvedLabels = resolvedLabels + (active.id to name)
+        }
+    }
+
+    LaunchedEffect(clusters) {
+        val next = resolvedLabels.toMutableMap()
+        for (c in clusters.take(30)) {
+            if (PlaceNameResolver.cachedLabel(c) == null) {
+                val name = PlaceNameResolver.resolve(context, c)
+                if (name != next[c.id]) {
+                    next[c.id] = name
+                    resolvedLabels = next.toMap()
+                }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            mapViewRef?.onDetach()
+            mapViewRef = null
+        }
+    }
+
+    fun fitAllPins() {
+        val map = mapViewRef ?: return
+        val pts = clusters.map { GeoPoint(it.latitude, it.longitude) }
+        if (pts.size == 1) {
+            map.controller.animateTo(pts.first(), 11.0, 350L)
+        } else if (pts.size > 1) {
+            runCatching {
+                val box = BoundingBox.fromGeoPointsSafe(pts)
+                map.zoomToBoundingBox(box, true, 96)
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        BackHandler(onBack = onDismiss)
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(230.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .border(1.dp, PhotoBorder, RoundedCornerShape(12.dp)),
+                .fillMaxSize()
+                .background(PhotoBg),
         ) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -466,10 +735,11 @@ internal fun PhotoArchiveMapCard(
                     for (cluster in clusters) {
                         val pt = GeoPoint(cluster.latitude, cluster.longitude)
                         points.add(pt)
+                        val placeName = resolvedLabels[cluster.id] ?: cluster.label
                         val marker = Marker(map).apply {
                             position = pt
                             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                            title = "${cluster.label} (${cluster.photos.size})"
+                            title = "$placeName (${cluster.photos.size})"
                             icon = buildClusterPinDrawable(
                                 context = context,
                                 count = cluster.photos.size,
@@ -477,57 +747,152 @@ internal fun PhotoArchiveMapCard(
                             )
                             setOnMarkerClickListener { _, _ ->
                                 selectedClusterId = cluster.id
+                                map.controller.animateTo(pt)
                                 true
                             }
                         }
                         map.overlays.add(marker)
                     }
-                    if (points.size == 1) {
-                        map.controller.setZoom(11.0)
-                        map.controller.setCenter(points.first())
-                    } else if (points.size > 1 && map.zoomLevelDouble < 2.0) {
-                        runCatching {
-                            val box = BoundingBox.fromGeoPointsSafe(points)
-                            map.post { map.zoomToBoundingBox(box, false, 48) }
+                    if (!initializedCamera && points.isNotEmpty()) {
+                        initializedCamera = true
+                        val focus = initialClusterId?.let { id -> clusters.firstOrNull { it.id == id } }
+                        if (focus != null) {
+                            map.controller.setZoom(11.0)
+                            map.controller.setCenter(GeoPoint(focus.latitude, focus.longitude))
+                        } else if (points.size == 1) {
+                            map.controller.setZoom(11.0)
+                            map.controller.setCenter(points.first())
+                        } else {
+                            runCatching {
+                                val box = BoundingBox.fromGeoPointsSafe(points)
+                                map.post { map.zoomToBoundingBox(box, false, 96) }
+                            }
                         }
                     }
                     map.invalidate()
                 },
             )
-        }
 
-        if (selectedCluster != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+            // Floating top bar
+            Surface(
+                color = PhotoBg.copy(alpha = 0.90f),
+                shape = RoundedCornerShape(999.dp),
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .fillMaxWidth()
+                    .border(1.dp, PhotoBorder, RoundedCornerShape(999.dp)),
             ) {
-                Text(
-                    selectedCluster.label,
-                    color = PhotoAmber,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    "${selectedCluster.photos.size} ${if (selectedCluster.photos.size == 1) "item" else "items"}",
-                    color = PhotoMuted,
-                    style = MaterialTheme.typography.labelSmall,
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "Close map", tint = PhotoIvory)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Family Photo Map", color = PhotoIvory, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "${clusters.size} ${if (clusters.size == 1) "place" else "places"} · Pinch to zoom, tap any pin",
+                            color = PhotoMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    TextButton(onClick = { fitAllPins() }) {
+                        Icon(Icons.Default.MyLocation, contentDescription = null, tint = PhotoSage, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Fit All", color = PhotoSage, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
             }
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(selectedCluster.photos.take(20), key = { it.id }) { photo ->
-                    val idx = selectedCluster.photos.indexOf(photo)
-                    PhotoThumbBox(
-                        thumbPath = photo.cachedThumbPath,
-                        mediaType = photo.mediaType,
-                        fileRef = photo.archiveFileRef,
-                        sha256 = photo.sha256,
+
+            // Bottom photo strip for the selected pin
+            if (selectedCluster != null) {
+                val placeName = resolvedLabels[selectedCluster.id] ?: selectedCluster.label
+                val itemWord = if (selectedCluster.photos.size == 1) "item" else "items"
+                Surface(
+                    color = PhotoSurface.copy(alpha = 0.96f),
+                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                    shadowElevation = 12.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .border(1.dp, PhotoBorder, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
+                ) {
+                    Column(
                         modifier = Modifier
-                            .size(72.dp)
-                            .clickable { onOpenLightbox(selectedCluster.photos, idx.coerceAtLeast(0)) },
-                    )
+                            .navigationBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = placeName,
+                                    color = PhotoAmber,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "%,d $itemWord".format(Locale.US, selectedCluster.photos.size),
+                                    color = PhotoMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    val ordered = selectedCluster.photos.sortedBy { it.takenAtMillis }
+                                    val sampled = if (ordered.size <= 24) ordered else {
+                                        val step = (ordered.size - 1).toDouble() / 23.0
+                                        (0 until 24).map { idx -> ordered[(idx * step).toInt().coerceIn(0, ordered.lastIndex)] }.distinctBy { it.id }
+                                    }
+                                    onDismiss()
+                                    onPlayPlaceStory(
+                                        PhotoMemoryStory(
+                                            id = "place_${selectedCluster.id}",
+                                            title = placeName,
+                                            subtitle = "${ordered.size} $itemWord from $placeName",
+                                            badge = "Place",
+                                            photos = sampled,
+                                            canSaveAsAlbum = true,
+                                        ),
+                                    )
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = PhotoAmber, contentColor = PhotoBg),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Play Reel", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(selectedCluster.photos.take(30), key = { it.id }) { photo ->
+                                val idx = selectedCluster.photos.indexOf(photo)
+                                PhotoThumbBox(
+                                    thumbPath = photo.cachedThumbPath,
+                                    mediaType = photo.mediaType,
+                                    fileRef = photo.archiveFileRef,
+                                    sha256 = photo.sha256,
+                                    modifier = Modifier
+                                        .size(76.dp)
+                                        .clickable {
+                                            onDismiss()
+                                            onOpenLightbox(selectedCluster.photos, idx.coerceAtLeast(0))
+                                        },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
