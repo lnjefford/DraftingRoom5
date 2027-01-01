@@ -1509,9 +1509,9 @@ internal object PhotoArchiveCodec {
             }
         }
         return clusters.mapIndexed { idx, c ->
-            val label = c.items.firstNotNullOfOrNull { it.locationLabel.takeIf(String::isNotBlank) }
-                ?: c.items.firstNotNullOfOrNull { it.albumTitle.takeIf(String::isNotBlank) }
-                ?: String.format(Locale.US, "%.2f, %.2f", c.lat, c.lon)
+            val label = c.items.firstNotNullOfOrNull {
+                it.locationLabel.takeIf { lbl -> lbl.isNotBlank() && !isAutoMonthlyBucketTitle(lbl) }
+            } ?: String.format(Locale.US, "%.2f, %.2f", c.lat, c.lon)
             PhotoMapCluster(
                 id = "cluster-$idx",
                 label = label,

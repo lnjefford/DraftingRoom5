@@ -424,6 +424,11 @@ class PhotoArchiveTest {
         assertEquals(2, clusters.first().photos.size)
         assertEquals("Yellowstone", clusters.first().label)
 
+        val unlabelledGps = p1.copy(id = "p_no_loc", locationLabel = "", albumTitle = "May 2023")
+        val rawClusters = PhotoArchiveCodec.clusterGpsPhotos(listOf(unlabelledGps), radiusKm = 25.0)
+        assertEquals(1, rawClusters.size)
+        assertEquals("44.65, -110.86", rawClusters.first().label)
+
         val people = PhotoArchiveCodec.buildPeopleDirectory(listOf(p1, p2, p3))
         assertEquals("Logan", people.first().name)
         assertEquals(2, people.first().photoCount)

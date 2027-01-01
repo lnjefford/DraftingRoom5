@@ -40,6 +40,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -97,12 +99,16 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
+import kotlin.math.ceil
+import kotlin.math.log2
+import kotlin.math.max
 
 /**
  * Full-screen swipeable photo & video viewer with pinch-to-zoom, on-demand original downloads,
@@ -410,8 +416,13 @@ private object PlaceNameResolver {
     private val cache = ConcurrentHashMap<String, String>()
 
     fun cachedLabel(cluster: PhotoMapCluster): String? {
-        if (cluster.label.isNotBlank() && !RAW_COORD_LABEL_RE.matches(cluster.label.trim())) {
-            return cluster.label
+        val trimmed = cluster.label.trim()
+        if (
+            trimmed.isNotBlank() &&
+            !RAW_COORD_LABEL_RE.matches(trimmed) &&
+            !PhotoArchiveCodec.isAutoMonthlyBucketTitle(trimmed)
+        ) {
+            return trimmed
         }
         return cache[cacheKey(cluster.latitude, cluster.longitude)]
     }
@@ -706,6 +717,9 @@ internal fun FullScreenPhotoMapDialog(
             runCatching {
                 val box = BoundingBox.fromGeoPointsSafe(pts)
                 map.zoomToBoundingBox(box, true, 96)
+                if (map.zoomLevelDouble < map.minZoomLevel) {
+                    map.controller.setZoom(map.minZoomLevel)
+                }
             }
         }
     }
@@ -723,19 +737,45 @@ internal fun FullScreenPhotoMapDialog(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
+                    val dm = ctx.resources.displayMetrics
+                    val tilePx = 256.0 * dm.density.coerceAtLeast(1f)
+                    val screenMinZoom = max(
+                        log2(dm.heightPixels.toDouble() / tilePx),
+                        log2(dm.widthPixels.toDouble() / tilePx),
+                    )
+                    val safeMinZoom = max(2.2, ceil((screenMinZoom + 0.15) * 4.0) / 4.0)
                     MapView(ctx).apply {
                         configureRunTiles(ctx, this)
+                        isTilesScaledToDpi = true
+                        isVerticalMapRepetitionEnabled = false
+                        isHorizontalMapRepetitionEnabled = false
+                        setScrollableAreaLimitLatitude(
+                            MapView.getTileSystem().maxLatitude,
+                            MapView.getTileSystem().minLatitude,
+                            0,
+                        )
+                        setScrollableAreaLimitLongitude(-180.0, 180.0, 0)
+                        minZoomLevel = safeMinZoom
+                        maxZoomLevel = 19.0
+                        zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+                        overlayManager.tilesOverlay.loadingBackgroundColor = android.graphics.Color.rgb(22, 43, 62)
+                        overlayManager.tilesOverlay.loadingLineColor = android.graphics.Color.rgb(34, 58, 82)
                         setMultiTouchControls(true)
                         mapViewRef = this
                     }
                 },
                 update = { map ->
                     map.overlays.clear()
-                    val points = mutableListOf<GeoPoint>()
-                    for (cluster in clusters) {
+                    val points = clusters.map { GeoPoint(it.latitude, it.longitude) }
+                    // osmdroid renders and hit-tests overlays back-to-front: draw smaller unselected
+                    // clusters first, larger ones above them, and the selected gold pin very last.
+                    val orderedForRender = clusters
+                        .filter { it.id != selectedCluster?.id }
+                        .asReversed() + listOfNotNull(selectedCluster)
+                    for (cluster in orderedForRender) {
                         val pt = GeoPoint(cluster.latitude, cluster.longitude)
-                        points.add(pt)
                         val placeName = resolvedLabels[cluster.id] ?: cluster.label
+                        val isSelected = cluster.id == selectedCluster?.id
                         val marker = Marker(map).apply {
                             position = pt
                             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -743,11 +783,17 @@ internal fun FullScreenPhotoMapDialog(
                             icon = buildClusterPinDrawable(
                                 context = context,
                                 count = cluster.photos.size,
-                                selected = cluster.id == selectedCluster?.id,
+                                selected = isSelected,
                             )
                             setOnMarkerClickListener { _, _ ->
+                                val alreadySelected = cluster.id == selectedClusterId
                                 selectedClusterId = cluster.id
-                                map.controller.animateTo(pt)
+                                val targetZoom = when {
+                                    alreadySelected -> (map.zoomLevelDouble + 2.5).coerceAtMost(15.0)
+                                    map.zoomLevelDouble < 5.5 -> 6.5
+                                    else -> map.zoomLevelDouble
+                                }
+                                map.controller.animateTo(pt, targetZoom, 350L)
                                 true
                             }
                         }
@@ -765,13 +811,55 @@ internal fun FullScreenPhotoMapDialog(
                         } else {
                             runCatching {
                                 val box = BoundingBox.fromGeoPointsSafe(points)
-                                map.post { map.zoomToBoundingBox(box, false, 96) }
+                                map.post {
+                                    map.zoomToBoundingBox(box, false, 96)
+                                    if (map.zoomLevelDouble < map.minZoomLevel) {
+                                        map.controller.setZoom(map.minZoomLevel)
+                                    }
+                                }
                             }
                         }
                     }
                     map.invalidate()
                 },
             )
+
+            // Floating + / - zoom controls on the right edge
+            Surface(
+                color = PhotoBg.copy(alpha = 0.88f),
+                shape = RoundedCornerShape(14.dp),
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 12.dp, bottom = 72.dp)
+                    .border(1.dp, PhotoBorder, RoundedCornerShape(14.dp)),
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(
+                        onClick = { mapViewRef?.controller?.zoomIn() },
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Zoom in", tint = PhotoIvory, modifier = Modifier.size(20.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .width(24.dp)
+                            .height(1.dp)
+                            .background(PhotoBorder),
+                    )
+                    IconButton(
+                        onClick = {
+                            val m = mapViewRef ?: return@IconButton
+                            if (m.zoomLevelDouble > m.minZoomLevel) {
+                                m.controller.zoomOut()
+                            }
+                        },
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(Icons.Default.Remove, contentDescription = "Zoom out", tint = PhotoIvory, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
 
             // Floating top bar
             Surface(
@@ -796,7 +884,7 @@ internal fun FullScreenPhotoMapDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Family Photo Map", color = PhotoIvory, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
                         Text(
-                            "${clusters.size} ${if (clusters.size == 1) "place" else "places"} · Pinch to zoom, tap any pin",
+                            "${clusters.size} ${if (clusters.size == 1) "place" else "places"} · Pinch or tap pins to zoom",
                             color = PhotoMuted,
                             style = MaterialTheme.typography.labelSmall,
                         )
