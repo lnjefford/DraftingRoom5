@@ -128,7 +128,7 @@ internal fun WorkspaceDrawerContent(
     val settingsRevision = SharedAppSettingsBus.revision
     val sharedSummary = remember(settingsRevision) {
         val hasGemini = runCatching { GenealogyAiKeyStore(context).hasKey() }.getOrDefault(false)
-        val hasDrive = runCatching { GenealogyDriveCredentialStore(context).hasConfig() }.getOrDefault(false)
+        val hasDrive = runCatching { GenealogyDriveCredentialStore(context).load()?.hasAuth == true }.getOrDefault(false)
         sharedSettingsSummary(hasGemini, hasDrive)
     }
     var backupExpanded by remember { mutableStateOf(initialBackupExpanded) }

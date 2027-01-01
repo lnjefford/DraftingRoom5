@@ -67,6 +67,11 @@ internal class PhotoArchiveStore(context: Context) {
         items
     }
 
+    val context: Context
+        get() = appContext
+
+    fun driveCredentialStore(): GenealogyDriveCredentialStore = driveCreds
+
     fun hasDriveCredentials(): Boolean = driveCreds.load()?.hasAuth == true
 
     fun loadDriveCredentials(): DriveMailboxConfig? = driveCreds.load()

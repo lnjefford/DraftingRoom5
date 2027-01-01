@@ -52,13 +52,20 @@ internal class PhotoDriveClient(private val store: PhotoArchiveStore) {
     }
 
     private fun validAccessToken(): String {
-        val cfg = store.loadDriveCredentials() ?: error("Google Drive is not connected. Import your dr5-drive-config.json in Photos settings.")
+        val cfg = store.loadDriveCredentials()
+            ?: error("Google Drive is not connected. Open App Settings from the menu and tap Sign in with Google.")
+        if (cfg.isNativeSignIn) {
+            return dev.draftingroom5.GoogleDriveNativeAuth.getFreshAccessTokenBlocking(
+                context = store.context,
+                store = store.driveCredentialStore(),
+            )
+        }
         val now = System.currentTimeMillis()
         if (cfg.accessToken.isNotBlank() && (cfg.accessTokenExpiresAtMillis == 0L || cfg.accessTokenExpiresAtMillis > now + 60_000L)) {
             return cfg.accessToken
         }
         require(cfg.refreshToken.isNotBlank() && cfg.clientId.isNotBlank()) {
-            "Google Drive token expired. Re-import dr5-drive-config.json in Photos settings."
+            "Google Drive sign-in expired. Open App Settings from the menu and tap Sign in with Google."
         }
         val body = buildString {
             append("grant_type=refresh_token")

@@ -25,6 +25,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 internal data class DriveMailboxConfig(
+    val authMode: String = "",
+    val accountEmail: String = "",
     val clientId: String = "",
     val clientSecret: String = "",
     val refreshToken: String = "",
@@ -33,9 +35,17 @@ internal data class DriveMailboxConfig(
     val folderId: String = "",
     val folderName: String = "",
 ) {
+    val isNativeSignIn: Boolean
+        get() = authMode == AUTH_MODE_NATIVE
+
     val hasAuth: Boolean
-        get() = (refreshToken.isNotBlank() && clientId.isNotBlank()) ||
+        get() = isNativeSignIn ||
+            (refreshToken.isNotBlank() && clientId.isNotBlank()) ||
             (accessToken.isNotBlank() && (accessTokenExpiresAtMillis == 0L || accessTokenExpiresAtMillis > System.currentTimeMillis()))
+
+    companion object {
+        const val AUTH_MODE_NATIVE = "native"
+    }
 }
 
 /**
@@ -57,6 +67,8 @@ internal class GenealogyDriveCredentialStore(context: Context) {
         val json = String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
         val obj = JSONObject(json)
         DriveMailboxConfig(
+            authMode = obj.optString("authMode"),
+            accountEmail = obj.optString("accountEmail"),
             clientId = obj.optString("clientId"),
             clientSecret = obj.optString("clientSecret"),
             refreshToken = obj.optString("refreshToken"),
@@ -71,6 +83,8 @@ internal class GenealogyDriveCredentialStore(context: Context) {
 
     fun save(config: DriveMailboxConfig): Boolean = try {
         val obj = JSONObject().apply {
+            put("authMode", config.authMode.trim())
+            put("accountEmail", config.accountEmail.trim())
             put("clientId", config.clientId.trim())
             put("clientSecret", config.clientSecret.trim())
             put("refreshToken", config.refreshToken.trim())
@@ -100,6 +114,8 @@ internal class GenealogyDriveCredentialStore(context: Context) {
         val obj = JSONObject(rawJson)
         val existing = load()
         val cfg = DriveMailboxConfig(
+            authMode = "",
+            accountEmail = obj.optString("accountEmail", existing?.accountEmail.orEmpty()).trim(),
             clientId = obj.optString("clientId", obj.optString("client_id", existing?.clientId.orEmpty())).trim(),
             clientSecret = obj.optString("clientSecret", obj.optString("client_secret", existing?.clientSecret.orEmpty())).trim(),
             refreshToken = obj.optString("refreshToken", obj.optString("refresh_token", existing?.refreshToken.orEmpty())).trim(),
@@ -197,13 +213,20 @@ internal class GoogleDriveApiTransport(
     private var failedFolderId: String? = null
 
     private fun validAccessToken(): String {
-        val cfg = store.load() ?: error("Google Drive is not connected.")
+        val cfg = store.load()
+            ?: error("Google Drive is not connected. Open App Settings from the menu and tap Sign in with Google.")
+        if (cfg.isNativeSignIn) {
+            return dev.draftingroom5.GoogleDriveNativeAuth.getFreshAccessTokenBlocking(
+                context = context,
+                store = store,
+            )
+        }
         val now = System.currentTimeMillis()
         if (cfg.accessToken.isNotBlank() && (cfg.accessTokenExpiresAtMillis == 0L || cfg.accessTokenExpiresAtMillis > now + 60_000)) {
             return cfg.accessToken
         }
         require(cfg.refreshToken.isNotBlank() && cfg.clientId.isNotBlank()) {
-            "Google Drive token expired. Re-import your dr5-drive-config.json in Settings."
+            "Google Drive sign-in expired. Open App Settings from the menu and tap Sign in with Google."
         }
         val body = buildString {
             append("grant_type=refresh_token")
@@ -607,7 +630,7 @@ internal object GenealogyMailboxEngine {
         val transport = resolveTransport(context, db)
             ?: return@withContext MailboxSyncReport(
                 transportLabel = "Not configured",
-                error = "Link your shared folder or import dr5-drive-config.json in Genealogy → Settings first.",
+                error = "Link your shared folder or sign in to Google Drive in App Settings first.",
             )
 
         return@withContext runCatching {
