@@ -1,12 +1,12 @@
 [versions]
-agp = "9.4.1"
-kotlin = "2.4.21"
-coreKtx = "1.19.1"
+agp = "9.5.3"
+kotlin = "2.5.0"
+coreKtx = "1.20.0"
 lifecycle = "2.11.0"
-fragment = "1.9.1"
-guava = "33.7.2-android"
+fragment = "1.9.2"
+guava = "33.8.0-android"
 activityCompose = "1.13.0"
-composeBom = "2026.09.00"
+composeBom = "2026.12.00"
 healthConnect = "1.1.0"
 workManager = "2.12.0"
 playServicesAuth = "21.3.0"
@@ -28,7 +28,7 @@ androidx-health-connect = { group = "androidx.health.connect", name = "connect-c
 androidx-work-runtime = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workManager" }
 play-services-auth = { group = "com.google.android.gms", name = "play-services-auth", version.ref = "playServicesAuth" }
 junit = { group = "junit", name = "junit", version = "4.13.2" }
-json = { group = "org.json", name = "json", version = "20260814" }
+json = { group = "org.json", name = "json", version = "20261213" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
