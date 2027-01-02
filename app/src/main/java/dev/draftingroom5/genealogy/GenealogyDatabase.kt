@@ -1617,25 +1617,33 @@ internal class GenealogyDatabase private constructor(context: Context) {
     // --- Proposals (Review Queue) ---
 
     fun insertProposalIfNew(proposal: GenealogyProposal): Boolean {
-        val exists = db.rawQuery("SELECT 1 FROM proposals WHERE id = ?", arrayOf(proposal.id)).use { it.moveToFirst() }
-        if (exists) return false
-        db.insert("proposals", null, ContentValues().apply {
-            put("id", proposal.id)
-            put("kind", proposal.kind.name)
-            put("status", proposal.status.name)
-            put("person_id", proposal.personId)
-            put("person_name", proposal.personName)
-            put("secondary_person_id", proposal.secondaryPersonId)
-            put("secondary_person_name", proposal.secondaryPersonName)
-            put("confidence", proposal.confidence)
-            put("source_name", proposal.sourceName)
-            put("source_url", proposal.sourceUrl)
-            put("headline", proposal.headline)
-            put("reasoning", proposal.reasoning)
-            put("proposed_changes_json", proposal.proposedChangesJson)
-            put("captured_image_path", proposal.capturedImagePath)
-            put("created_at", proposal.createdAtMillis)
-        })
+        val blocked = db.rawQuery(
+            "SELECT 1 FROM proposals WHERE id = ? AND status IN ('PENDING', 'REJECTED')",
+            arrayOf(proposal.id),
+        ).use { it.moveToFirst() }
+        if (blocked) return false
+        db.insertWithOnConflict(
+            "proposals",
+            null,
+            ContentValues().apply {
+                put("id", proposal.id)
+                put("kind", proposal.kind.name)
+                put("status", proposal.status.name)
+                put("person_id", proposal.personId)
+                put("person_name", proposal.personName)
+                put("secondary_person_id", proposal.secondaryPersonId)
+                put("secondary_person_name", proposal.secondaryPersonName)
+                put("confidence", proposal.confidence)
+                put("source_name", proposal.sourceName)
+                put("source_url", proposal.sourceUrl)
+                put("headline", proposal.headline)
+                put("reasoning", proposal.reasoning)
+                put("proposed_changes_json", proposal.proposedChangesJson)
+                put("captured_image_path", proposal.capturedImagePath)
+                put("created_at", proposal.createdAtMillis)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
         return true
     }
 
@@ -2192,7 +2200,12 @@ internal class GenealogyDatabase private constructor(context: Context) {
             LockablePersonField.PRIMARY_PHOTO in person.lockedFields ||
             hasUserUploadPrimaryPhoto(person.id)
 
-        fun persistDownloadedImage(localPath: String, title: String, imgSourceUrl: String) {
+        fun persistDownloadedImage(
+            localPath: String,
+            title: String,
+            imgSourceUrl: String,
+            allowAutoPrimary: Boolean = true,
+        ) {
             if (localPath.isBlank()) return
             val f = File(localPath)
             if (!f.isFile) return
@@ -2203,7 +2216,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
             if (imgSourceUrl.isNotBlank()) existingMediaUrls.add(imgSourceUrl.lowercase(Locale.ROOT))
 
             val fileName = extractFileName(localPath)
-            val setPrimary = !primaryPhotoAssigned && updated.primaryPhotoLocalPath.isBlank()
+            val looksNonPortrait = imgSourceUrl.isNotBlank() &&
+                GenealogyExternalArchives.isLikelyNonPortraitImageUrl(imgSourceUrl)
+            val setPrimary = allowAutoPrimary && !primaryPhotoAssigned && updated.primaryPhotoLocalPath.isBlank() && !looksNonPortrait
             addMedia(
                 GenealogyMedia(
                     ownerId = person.id,
@@ -2226,10 +2241,14 @@ internal class GenealogyDatabase private constructor(context: Context) {
         }
 
         if (proposal.capturedImagePath.isNotBlank()) {
+            val allowPrimary = if (changes.has("primaryImageAllowAutoAvatar")) {
+                changes.optBoolean("primaryImageAllowAutoAvatar", true)
+            } else true
             persistDownloadedImage(
                 localPath = proposal.capturedImagePath,
                 title = changes.optString("mediaTitle").ifBlank { "${proposal.sourceName}: ${proposal.headline}" },
                 imgSourceUrl = sourceUrl,
+                allowAutoPrimary = allowPrimary,
             )
         }
         changes.optJSONArray("additionalImages")?.let { imgArr ->
@@ -2239,7 +2258,13 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 if (localPath.isBlank()) continue
                 val imgTitle = item.optString("title").trim().ifBlank { "${proposal.sourceName}: Image ${i + 1}" }
                 val imgSrc = item.optString("sourceUrl").trim().ifBlank { item.optString("url").trim() }
-                persistDownloadedImage(localPath = localPath, title = imgTitle, imgSourceUrl = imgSrc)
+                val allowPrimary = item.optBoolean("allowAutoPrimary", false)
+                persistDownloadedImage(
+                    localPath = localPath,
+                    title = imgTitle,
+                    imgSourceUrl = imgSrc,
+                    allowAutoPrimary = allowPrimary,
+                )
             }
         }
         var appliedStructuredFacts = false
@@ -3574,6 +3599,135 @@ internal class GenealogyDatabase private constructor(context: Context) {
         })
         markGenealogyDirty()
         return true
+    }
+
+    /** Sets the chosen media item as the person's primary profile avatar and locks PRIMARY_PHOTO against AI overwrites. */
+    fun setPrimaryMedia(personId: String, mediaId: Long) {
+        val target = db.rawQuery(
+            "SELECT file_name, local_cached_path FROM media WHERE id = ? AND owner_id = ? LIMIT 1",
+            arrayOf(mediaId.toString(), personId),
+        ).use { c ->
+            if (c.moveToFirst()) c.getString(0).orEmpty() to c.getString(1).orEmpty() else null
+        } ?: return
+        db.beginTransaction()
+        try {
+            db.update("media", ContentValues().apply { put("is_primary", 0) }, "owner_id = ?", arrayOf(personId))
+            db.update(
+                "media",
+                ContentValues().apply {
+                    put("is_primary", 1)
+                    put("source_type", MediaSourceType.USER_UPLOAD)
+                },
+                "id = ? AND owner_id = ?",
+                arrayOf(mediaId.toString(), personId),
+            )
+            val person = getPerson(personId)
+            val updatedLocks = (person?.lockedFields.orEmpty()) + LockablePersonField.PRIMARY_PHOTO
+            db.update(
+                "people",
+                ContentValues().apply {
+                    put("primary_photo_file", target.first)
+                    put("primary_photo_local", target.second)
+                    put("locked_fields", encodeLockedFields(updatedLocks))
+                    put("updated_at", System.currentTimeMillis())
+                },
+                "id = ?",
+                arrayOf(personId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        markGenealogyDirty()
+    }
+
+    /** Clears the person's profile avatar (reverting to initials) without deleting the archived photo(s). */
+    fun clearPrimaryPhoto(personId: String) {
+        db.beginTransaction()
+        try {
+            db.update("media", ContentValues().apply { put("is_primary", 0) }, "owner_id = ?", arrayOf(personId))
+            val person = getPerson(personId)
+            val updatedLocks = (person?.lockedFields.orEmpty()) + LockablePersonField.PRIMARY_PHOTO
+            db.update(
+                "people",
+                ContentValues().apply {
+                    put("primary_photo_file", "")
+                    put("primary_photo_local", "")
+                    put("locked_fields", encodeLockedFields(updatedLocks))
+                    put("updated_at", System.currentTimeMillis())
+                },
+                "id = ?",
+                arrayOf(personId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        markGenealogyDirty()
+    }
+
+    /** Deletes a linked photo/media item and promotes the next remaining photo or clears the avatar if it was primary. */
+    fun deleteMedia(personId: String, mediaId: Long) {
+        val target = db.rawQuery(
+            "SELECT is_primary, local_cached_path FROM media WHERE id = ? AND owner_id = ? LIMIT 1",
+            arrayOf(mediaId.toString(), personId),
+        ).use { c ->
+            if (c.moveToFirst()) (c.getInt(0) == 1) to c.getString(1).orEmpty() else null
+        } ?: return
+
+        db.beginTransaction()
+        try {
+            db.delete("media", "id = ? AND owner_id = ?", arrayOf(mediaId.toString(), personId))
+            if (target.first) {
+                val nextPrimary = db.rawQuery(
+                    "SELECT id, file_name, local_cached_path FROM media WHERE owner_id = ? ORDER BY id ASC LIMIT 1",
+                    arrayOf(personId),
+                ).use { c ->
+                    if (c.moveToFirst()) Triple(c.getLong(0), c.getString(1).orEmpty(), c.getString(2).orEmpty()) else null
+                }
+                if (nextPrimary != null) {
+                    db.update("media", ContentValues().apply { put("is_primary", 1) }, "id = ?", arrayOf(nextPrimary.first.toString()))
+                    db.update(
+                        "people",
+                        ContentValues().apply {
+                            put("primary_photo_file", nextPrimary.second)
+                            put("primary_photo_local", nextPrimary.third)
+                            put("updated_at", System.currentTimeMillis())
+                        },
+                        "id = ?",
+                        arrayOf(personId),
+                    )
+                } else {
+                    db.update(
+                        "people",
+                        ContentValues().apply {
+                            put("primary_photo_file", "")
+                            put("primary_photo_local", "")
+                            put("updated_at", System.currentTimeMillis())
+                        },
+                        "id = ?",
+                        arrayOf(personId),
+                    )
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
+        // Delete orphaned local cached file inside capturedMediaDir when no other record references it
+        val localPath = target.second
+        if (localPath.isNotBlank()) {
+            val f = File(localPath)
+            if (f.isFile && f.parentFile?.absolutePath == capturedMediaDir.absolutePath) {
+                val stillUsed = db.rawQuery(
+                    "SELECT 1 FROM media WHERE local_cached_path = ? LIMIT 1",
+                    arrayOf(localPath),
+                ).use { it.moveToFirst() }
+                if (!stillUsed) runCatching { f.delete() }
+            }
+        }
+        markGenealogyDirty()
     }
 
     fun mergePeople(keepId: String, mergeId: String): Boolean {

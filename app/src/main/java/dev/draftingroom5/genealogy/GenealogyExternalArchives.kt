@@ -313,13 +313,14 @@ internal object GenealogyExternalArchives {
         }
 
         if (fetched.httpStatus !in 200..299) {
-            if (context != null && fetched.httpStatus in setOf(403, 406, 429) && !isBareHomepageUrl(fetched.finalUrl)) {
+            if (context != null && fetched.httpStatus in setOf(0, 403, 406, 429) && !isBareHomepageUrl(fetched.finalUrl)) {
                 tryCaptureViaOffscreenWebView(context, resourceUrl, fetched.finalUrl, destDir, safeStem, capturedAtIso)?.let {
                     return@withContext it
                 }
             }
             val friendlyTitle = deriveFriendlySourceTitle("", fetched.finalUrl)
             val reason = when (fetched.httpStatus) {
+                0 -> "Site timed out or closed direct connection"
                 401, 403 -> "Site requires sign-in or blocked direct download (HTTP ${fetched.httpStatus})"
                 404, 410 -> "Page not found (HTTP ${fetched.httpStatus})"
                 429 -> "Rate limited by site (HTTP 429)"
@@ -1790,10 +1791,21 @@ internal object GenealogyExternalArchives {
             .trim()
     }
 
+    internal fun isLikelyNonPortraitImageUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        return listOf(
+            "logo", "icon", "favicon", "sprite", "avatar-default", "placeholder", "pixel",
+            "tracking", "ad-", "doubleclick", ".svg", "building", "exterior", "facility",
+            "funeral-home", "funeralhome", "location", "banner", "header", "og-default",
+            "default-obit", "default_obit", "share-image", "social-share", "storefront",
+        ).any { lower.contains(it) }
+    }
+
     internal fun extractCandidateImages(html: String, baseUrl: String): List<String> {
-        val found = LinkedHashSet<String>()
+        val preferred = LinkedHashSet<String>()
+        val secondary = LinkedHashSet<String>()
         val base = runCatching { URL(baseUrl) }.getOrNull()
-        fun accept(raw: String) {
+        fun accept(raw: String, isOgMeta: Boolean = false) {
             val cleaned = decodeHtmlEntities(raw.trim())
             if (cleaned.isBlank() || cleaned.startsWith("data:")) return
             val resolved = runCatching { if (base != null) URL(base, cleaned).toString() else cleaned }.getOrNull() ?: return
@@ -1802,27 +1814,33 @@ internal object GenealogyExternalArchives {
             if (listOf("logo", "icon", "favicon", "sprite", "avatar-default", "placeholder", "pixel", "tracking", "ad-", "doubleclick", ".svg").any { lower.contains(it) }) {
                 return
             }
-            found.add(resolved)
+            if (isLikelyNonPortraitImageUrl(resolved)) {
+                secondary.add(resolved)
+            } else if (isOgMeta) {
+                secondary.add(resolved)
+            } else {
+                preferred.add(resolved)
+            }
+        }
+        val imgRegex = Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        imgRegex.findAll(html).take(30).forEach { match ->
+            val src = match.groupValues[1]
+            val lower = src.lowercase(Locale.ROOT)
+            if (lower.contains(".jpg") || lower.contains(".jpeg") || lower.contains(".png") || lower.contains(".webp") || lower.contains("photo") || lower.contains("portrait") || lower.contains("obit") || lower.contains("grave") || lower.contains("tribute")) {
+                accept(src, isOgMeta = false)
+            }
         }
         val metaRegex = Regex(
             """<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image|og:image:secure_url)["'][^>]+content=["']([^"']+)["']""",
             RegexOption.IGNORE_CASE,
         )
-        metaRegex.findAll(html).forEach { accept(it.groupValues[1]) }
+        metaRegex.findAll(html).forEach { accept(it.groupValues[1], isOgMeta = true) }
         val metaRevRegex = Regex(
             """<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image|twitter:image)["']""",
             RegexOption.IGNORE_CASE,
         )
-        metaRevRegex.findAll(html).forEach { accept(it.groupValues[1]) }
-        val imgRegex = Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-        imgRegex.findAll(html).take(25).forEach { match ->
-            val src = match.groupValues[1]
-            val lower = src.lowercase(Locale.ROOT)
-            if (lower.contains(".jpg") || lower.contains(".jpeg") || lower.contains(".png") || lower.contains(".webp") || lower.contains("photo") || lower.contains("portrait") || lower.contains("obit") || lower.contains("grave")) {
-                accept(src)
-            }
-        }
-        return found.take(4)
+        metaRevRegex.findAll(html).forEach { accept(it.groupValues[1], isOgMeta = true) }
+        return (preferred + secondary).take(4)
     }
 
     private fun decodeHtmlEntities(text: String): String = text
@@ -1855,13 +1873,14 @@ internal object GenealogyExternalArchives {
 
     private fun httpFetchFollowingRedirects(startUrl: String, maxBytes: Int): FetchedPayload {
         var lastErr: Throwable? = null
+        var lastResolvedUrl = startUrl
         repeat(2) { attempt ->
             try {
-                var currentUrl = startUrl
+                var currentUrl = lastResolvedUrl
                 repeat(8) {
                     val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 10_000
-                        readTimeout = 14_000
+                        connectTimeout = 6_000
+                        readTimeout = 8_000
                         requestMethod = "GET"
                         instanceFollowRedirects = false
                         setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36")
@@ -1876,6 +1895,7 @@ internal object GenealogyExternalArchives {
                             val loc = connection.getHeaderField("Location")?.takeIf { it.isNotBlank() }
                                 ?: error("Redirect without Location")
                             currentUrl = URL(URL(currentUrl), loc).toString()
+                            lastResolvedUrl = currentUrl
                             return@repeat
                         }
                         val ct = connection.contentType.orEmpty()
@@ -1894,8 +1914,11 @@ internal object GenealogyExternalArchives {
                 error("Too many redirects")
             } catch (err: java.io.IOException) {
                 lastErr = err
-                if (attempt == 0) runCatching { Thread.sleep(500L) }
+                if (attempt == 0) runCatching { Thread.sleep(350L) }
             }
+        }
+        if (lastResolvedUrl != startUrl && !isUnresolvedProxyUrl(lastResolvedUrl)) {
+            return FetchedPayload(lastResolvedUrl, "", ByteArray(0), 0)
         }
         throw (lastErr ?: IllegalStateException("Resource fetch failed"))
     }

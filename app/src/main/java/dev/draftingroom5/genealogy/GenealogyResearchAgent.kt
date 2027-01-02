@@ -131,12 +131,14 @@ internal object GenealogyAiResearchEngine {
         val apiKey = GenealogyAiKeyStore(context).load()
         val findings = GenealogyExternalArchives.searchAllOpenArchives(detail.person)
         var groundingUrls = emptyList<Pair<String, String>>()
+        var geminiFailureMessage: String? = null
         val evaluated = if (apiKey != null) {
             runCatching {
                 val (props, citations) = evaluateWithGeminiDetailed(apiKey, buildGeminiPrompt(detail, findings))
                 groundingUrls = citations
                 props
-            }.getOrElse {
+            }.getOrElse { err ->
+                geminiFailureMessage = err.message ?: "Gemini request failed"
                 fallbackEvaluateLocally(detail.person, findings)
             }
         } else {
@@ -176,6 +178,13 @@ internal object GenealogyAiResearchEngine {
                     proposedChanges = changesJson,
                 ),
             )
+        }
+
+        // Catch explicit sex contradictions already documented in this person's own events or notes
+        if ("sex" !in alreadyProposedKeys) {
+            detectSexContradictionFromProfile(detail)?.let { sexFix ->
+                evaluated.add(sexFix)
+            }
         }
 
         // Always catch weird spacing, excessive blank lines, and broken GEDCOM line-wraps in notes
@@ -230,9 +239,62 @@ internal object GenealogyAiResearchEngine {
             emitArchiveOnlyProposalWhenEmpty = true,
         )
 
-        val added = saveEvidenceProposals(db, detail.person, enriched)
+        val added = saveEvidenceProposals(db, detail.person, enriched, apiKey = apiKey)
         db.markResearched(detail.person.id)
-        ResearchRunReport(1, 0, added, usedGemini = apiKey != null)
+        ResearchRunReport(
+            peopleChecked = 1,
+            localAuditAdded = 0,
+            proposalsAdded = added,
+            usedGemini = apiKey != null,
+            error = if (added == 0 && geminiFailureMessage != null) "AI research error: $geminiFailureMessage" else null,
+        )
+    }
+
+    /**
+     * Detects clear sex contradictions already recorded inside a person's own notes or events
+     * (for example, a profile still marked Female whose note explicitly states "Sex updated to Male (M)"
+     * or whose event records "husband of ...").
+     */
+    internal fun detectSexContradictionFromProfile(detail: GenealogyPersonDetail): AiValidationProposal? {
+        val currentSex = detail.person.sex.trim().uppercase(Locale.ROOT)
+        val combinedText = buildString {
+            detail.events.forEach { ev ->
+                appendLine("${ev.label} ${ev.description}")
+            }
+            detail.notes.forEach { n ->
+                appendLine(n.text)
+            }
+        }
+        if (combinedText.isBlank()) return null
+
+        val explicitMale = Regex("""(?i)\b(sex\s+updated\s+to\s+male|listed\s+as\s+(?:the\s+)?husband\s+of|is\s+(?:the\s+)?husband\s+of|specifies\s+\w+\s+as\s+(?:the\s+)?husband)\b""")
+            .containsMatchIn(combinedText)
+        val explicitFemale = Regex("""(?i)\b(sex\s+updated\s+to\s+female|listed\s+as\s+(?:the\s+)?wife\s+of|is\s+(?:the\s+)?wife\s+of|specifies\s+\w+\s+as\s+(?:the\s+)?wife)\b""")
+            .containsMatchIn(combinedText)
+
+        val targetSex = when {
+            explicitMale && !explicitFemale && currentSex != "M" -> "M"
+            explicitFemale && !explicitMale && currentSex != "F" -> "F"
+            else -> return null
+        }
+        val label = if (targetSex == "M") "Male" else "Female"
+        val changes = JSONObject().put("sex", targetSex)
+        val staleSexLogIds = detail.notes
+            .filter { Regex("""(?i)^\s*sex\s+updated\s+to\s+(male|female)\b""").containsMatchIn(it.text) }
+            .map { it.id }
+            .filter { it > 0L }
+        if (staleSexLogIds.isNotEmpty()) {
+            changes.put("deletedNoteIds", JSONArray().apply { staleSexLogIds.forEach { put(it) } })
+        }
+        return AiValidationProposal(
+            headline = "Correct sex to $label",
+            reasoning = "Recorded events/notes explicitly identify ${detail.person.fullName} as $label, while the profile sex field is still set to ${if (currentSex == "F") "Female" else if (currentSex == "M") "Male" else "Unknown"}.",
+            confidence = 95,
+            sourceName = "Record Cleanup",
+            sourceUrl = "",
+            imageUrl = null,
+            proposedChanges = changes,
+        )
     }
 
     private val NON_MUTATION_KEYS = setOf(
@@ -249,6 +311,7 @@ internal object GenealogyAiResearchEngine {
         "sourceCaptureBlockedReason",
         "additionalSources",
         "additionalImages",
+        "primaryImageAllowAutoAvatar",
         "linkedPersonIds",
         "mediaTitle",
     )
@@ -503,7 +566,7 @@ internal object GenealogyAiResearchEngine {
             isUserDirected = cleanDirection.isNotBlank(),
             context = context,
         )
-        val added = saveEvidenceProposals(db, detail.person, enriched)
+        val added = saveEvidenceProposals(db, detail.person, enriched, apiKey = apiKey)
         db.markResearched(detail.person.id)
 
         if (added > 0) {
@@ -1082,10 +1145,131 @@ internal object GenealogyAiResearchEngine {
         )
     }
 
+    internal data class ImageVettingVerdict(
+        val relevant: Boolean,
+        val category: String,
+        val isPrimaryPortrait: Boolean,
+        val caption: String,
+    )
+
+    internal fun parseImageVettingResponse(responseText: String): ImageVettingVerdict? {
+        val root = runCatching { JSONObject(responseText) }.getOrNull() ?: return null
+        val obj = extractCandidateJsonObject(root) ?: return null
+        val category = obj.optString("category").trim().uppercase(Locale.ROOT).ifBlank { "OTHER" }
+        val relevant = obj.optBoolean("relevant", false) && category != "IRRELEVANT"
+        val isPortrait = relevant &&
+            obj.optBoolean("isPrimaryPortrait", false) &&
+            category in setOf("PORTRAIT", "FAMILY_PHOTO")
+        val caption = obj.optString("caption").trim().take(110)
+        return ImageVettingVerdict(
+            relevant = relevant,
+            category = category,
+            isPrimaryPortrait = isPortrait,
+            caption = caption,
+        )
+    }
+
+    /**
+     * Uses Gemini Vision on a lightweight 384px thumbnail (~20 KB) to confirm a downloaded image is
+     * genuinely useful for this person (rejecting funeral-home buildings, logos, ads, and stock art)
+     * and to distinguish real portraits from headstones or document scans.
+     */
+    private fun vetDownloadedImageWithGemini(
+        apiKey: String?,
+        imageFile: File,
+        person: GenealogyPerson,
+        sourceTitle: String,
+        imageUrl: String,
+    ): ImageVettingVerdict {
+        val fallbackAllow = !GenealogyExternalArchives.isLikelyNonPortraitImageUrl(imageUrl)
+        val fallback = ImageVettingVerdict(
+            relevant = fallbackAllow,
+            category = if (fallbackAllow) "OTHER" else "IRRELEVANT",
+            isPrimaryPortrait = fallbackAllow,
+            caption = "",
+        )
+        if (apiKey.isNullOrBlank() || !imageFile.isFile) return fallback
+
+        return runCatching {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(imageFile.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return fallback
+            var sample = 1
+            while ((bounds.outWidth / sample) > 384 || (bounds.outHeight / sample) > 384) sample *= 2
+            val decoded = android.graphics.BitmapFactory.decodeFile(
+                imageFile.absolutePath,
+                android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
+            ) ?: return fallback
+            val jpegBytes = try {
+                java.io.ByteArrayOutputStream().use { out ->
+                    decoded.compress(android.graphics.Bitmap.CompressFormat.JPEG, 76, out)
+                    out.toByteArray()
+                }
+            } finally {
+                decoded.recycle()
+            }
+            val b64 = android.util.Base64.encodeToString(jpegBytes, android.util.Base64.NO_WRAP)
+            val prompt = buildString {
+                appendLine("You are vetting a web image downloaded from a genealogy source (\"$sourceTitle\") for ${person.fullName} (${person.lifespanLabel}, Sex: ${person.sex}).")
+                appendLine("Decide whether this image is genuinely relevant and useful for this person's genealogy archive.")
+                appendLine("KEEP (relevant=true) ONLY: a portrait or family photo of a person, a gravestone/headstone/cemetery marker, a historical document/census/newspaper clipping/yearbook photo/certificate, or a meaningful historical photo directly tied to the person.")
+                appendLine("REJECT (relevant=false): funeral home building exteriors, business storefronts, logos, generic floral/religious/nature stock art, banners, ads, website UI screenshots, blank/silhouette placeholders, or social share graphics.")
+                appendLine("Set isPrimaryPortrait=true ONLY if this is a clear portrait photo of the person (NOT a gravestone, NOT a document scan, NOT a building, NOT a large group crowd).")
+                append("Return ONLY raw JSON: {\"relevant\": true, \"category\": \"PORTRAIT\" | \"HEADSTONE\" | \"DOCUMENT\" | \"FAMILY_PHOTO\" | \"IRRELEVANT\", \"isPrimaryPortrait\": true, \"caption\": \"short 3-8 word caption\"}.")
+            }
+            val modelId = cachedWorkingModel ?: PREFERRED_MODELS.first()
+            val genConfig = JSONObject().apply {
+                put("responseMimeType", "application/json")
+                put("maxOutputTokens", 180)
+                if (modelId !in thinkingConfigUnsupported) {
+                    put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                }
+            }
+            val body = JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray()
+                                .put(JSONObject().put("text", prompt))
+                                .put(
+                                    JSONObject().put(
+                                        "inlineData",
+                                        JSONObject().put("mimeType", "image/jpeg").put("data", b64),
+                                    ),
+                                ),
+                        ),
+                    ),
+                )
+                put("generationConfig", genConfig)
+            }
+            val endpoint = "$GEMINI_MODELS_BASE/$modelId:generateContent"
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8_000
+                readTimeout = 12_000
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("x-goog-api-key", apiKey)
+            }
+            val rawResp = try {
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                if (conn.responseCode !in 200..299) return fallback
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
+            parseImageVettingResponse(rawResp) ?: fallback
+        }.getOrDefault(fallback)
+    }
+
     private suspend fun saveEvidenceProposals(
         db: GenealogyDatabase,
         person: GenealogyPerson,
         evaluated: List<AiValidationProposal>,
+        apiKey: String? = null,
     ): Int {
         var added = 0
         for ((index, proposal) in evaluated.withIndex()) {
@@ -1138,58 +1322,123 @@ internal object GenealogyAiResearchEngine {
             if (proposal.confidence < 65 || !hasActionableMutation(proposal.proposedChanges)) continue
             val seenImageHashes = HashSet<String>()
             val seenImageUrls = HashSet<String>()
-            var localImage = ""
-            if (!proposal.imageUrl.isNullOrBlank()) {
-                seenImageUrls.add(proposal.imageUrl.trim().lowercase(Locale.ROOT))
-                val file = GenealogyExternalArchives.downloadEvidenceImage(
-                    imageUrl = proposal.imageUrl,
-                    destDir = db.capturedMediaDir,
-                    fileStem = "${target.id.trim('@')}_${System.currentTimeMillis()}_$index",
-                )
-                if (file != null && file.isFile) {
-                    runCatching { GenealogyHashUtil.sha256Hex(file.readBytes()) }.getOrNull()?.let { seenImageHashes.add(it) }
-                    localImage = file.absolutePath
-                }
-            }
+            data class VettedImage(
+                val localPath: String,
+                val url: String,
+                val title: String,
+                val sourceUrl: String,
+                val isPrimaryPortrait: Boolean,
+            )
+            val vettedImages = mutableListOf<VettedImage>()
             val finalChanges = JSONObject(proposal.proposedChanges.toString())
+
+            suspend fun downloadAndVet(
+                imgUrl: String,
+                titleHint: String,
+                srcUrlHint: String,
+                stemSuffix: String,
+            ) {
+                val cleanUrl = imgUrl.trim()
+                if (!cleanUrl.startsWith("https://") || !seenImageUrls.add(cleanUrl.lowercase(Locale.ROOT))) return
+                val file = GenealogyExternalArchives.downloadEvidenceImage(
+                    imageUrl = cleanUrl,
+                    destDir = db.capturedMediaDir,
+                    fileStem = "${target.id.trim('@')}_${System.currentTimeMillis()}_${index}_$stemSuffix",
+                ) ?: return
+                val sha = runCatching { GenealogyHashUtil.sha256Hex(file.readBytes()) }.getOrDefault("")
+                if (sha.isNotBlank() && !seenImageHashes.add(sha)) {
+                    runCatching { file.delete() }
+                    return
+                }
+                val verdict = vetDownloadedImageWithGemini(
+                    apiKey = apiKey,
+                    imageFile = file,
+                    person = target,
+                    sourceTitle = titleHint.ifBlank { proposal.sourceName },
+                    imageUrl = cleanUrl,
+                )
+                if (!verdict.relevant) {
+                    runCatching { file.delete() }
+                    return
+                }
+                val finalTitle = verdict.caption.ifBlank { titleHint }.ifBlank { proposal.sourceName }
+                vettedImages.add(
+                    VettedImage(
+                        localPath = file.absolutePath,
+                        url = cleanUrl,
+                        title = finalTitle,
+                        sourceUrl = srcUrlHint.ifBlank { proposal.sourceUrl },
+                        isPrimaryPortrait = verdict.isPrimaryPortrait,
+                    ),
+                )
+            }
+
+            if (!proposal.imageUrl.isNullOrBlank()) {
+                downloadAndVet(
+                    imgUrl = proposal.imageUrl,
+                    titleHint = finalChanges.optString("mediaTitle").ifBlank { proposal.sourceName },
+                    srcUrlHint = proposal.sourceUrl,
+                    stemSuffix = "p",
+                )
+            }
             val rawAddImages = finalChanges.optJSONArray("additionalImages")
             if (rawAddImages != null && rawAddImages.length() > 0) {
-                val downloadedExtras = JSONArray()
                 for (imgIdx in 0 until rawAddImages.length().coerceAtMost(6)) {
                     val item = rawAddImages.optJSONObject(imgIdx) ?: continue
-                    val imgUrl = item.optString("url").trim()
                     val existingLocal = item.optString("localPath").trim()
                     if (existingLocal.isNotBlank() && File(existingLocal).isFile) {
-                        downloadedExtras.put(item)
-                        continue
-                    }
-                    if (!imgUrl.startsWith("https://") || !seenImageUrls.add(imgUrl.lowercase(Locale.ROOT))) continue
-                    val file = GenealogyExternalArchives.downloadEvidenceImage(
-                        imageUrl = imgUrl,
-                        destDir = db.capturedMediaDir,
-                        fileStem = "${target.id.trim('@')}_${System.currentTimeMillis()}_${index}_img$imgIdx",
-                    ) ?: continue
-                    val sha = runCatching { GenealogyHashUtil.sha256Hex(file.readBytes()) }.getOrDefault("")
-                    if (sha.isNotBlank() && !seenImageHashes.add(sha)) {
-                        runCatching { file.delete() }
-                        continue
-                    }
-                    if (localImage.isBlank()) {
-                        localImage = file.absolutePath
-                    } else {
-                        downloadedExtras.put(
-                            JSONObject(item.toString()).put("localPath", file.absolutePath),
+                        vettedImages.add(
+                            VettedImage(
+                                localPath = existingLocal,
+                                url = item.optString("url").trim(),
+                                title = item.optString("title").trim(),
+                                sourceUrl = item.optString("sourceUrl").trim(),
+                                isPrimaryPortrait = item.optBoolean("allowAutoPrimary", false),
+                            ),
                         )
+                        continue
                     }
-                }
-                if (downloadedExtras.length() > 0) {
-                    finalChanges.put("additionalImages", downloadedExtras)
-                } else {
-                    finalChanges.remove("additionalImages")
+                    downloadAndVet(
+                        imgUrl = item.optString("url").trim(),
+                        titleHint = item.optString("title").trim(),
+                        srcUrlHint = item.optString("sourceUrl").trim(),
+                        stemSuffix = "img$imgIdx",
+                    )
                 }
             }
 
-            val id = "ev:${target.id}:${proposal.sourceName.hashCode()}:${proposal.headline.hashCode()}"
+            // Prefer a verified portrait as primary capturedImagePath, keeping headstones/documents/other photos in additionalImages
+            val orderedImages = vettedImages.sortedByDescending { it.isPrimaryPortrait }
+            val primaryImg = orderedImages.firstOrNull()
+            val localImage = primaryImg?.localPath.orEmpty()
+            if (primaryImg != null) {
+                finalChanges.put("primaryImageAllowAutoAvatar", primaryImg.isPrimaryPortrait)
+                if (primaryImg.title.isNotBlank() && !finalChanges.has("mediaTitle")) {
+                    finalChanges.put("mediaTitle", primaryImg.title)
+                }
+            } else {
+                finalChanges.remove("primaryImageAllowAutoAvatar")
+            }
+            if (orderedImages.size > 1) {
+                val extrasArr = JSONArray()
+                orderedImages.drop(1).forEach { img ->
+                    extrasArr.put(
+                        JSONObject().apply {
+                            put("url", img.url)
+                            put("localPath", img.localPath)
+                            if (img.title.isNotBlank()) put("title", img.title)
+                            if (img.sourceUrl.isNotBlank()) put("sourceUrl", img.sourceUrl)
+                            put("allowAutoPrimary", img.isPrimaryPortrait)
+                        },
+                    )
+                }
+                finalChanges.put("additionalImages", extrasArr)
+            } else {
+                finalChanges.remove("additionalImages")
+            }
+
+            val extraSig = "${proposal.sourceUrl.hashCode()}:${finalChanges.optString("sex")}:${finalChanges.optJSONArray("additionalSources")?.length() ?: 0}"
+            val id = "ev:${target.id}:${proposal.sourceName.hashCode()}:${proposal.headline.hashCode()}:${extraSig.hashCode()}"
             val inserted = db.insertProposalIfNew(
                 GenealogyProposal(
                     id = id,
@@ -1243,6 +1492,22 @@ internal object GenealogyAiResearchEngine {
         }
         if (detail.siblings.isNotEmpty()) {
             sb.appendLine("- Siblings: ${detail.siblings.take(6).joinToString("; ") { formatRelativeSummary(it) }}")
+        }
+        if (detail.sources.isNotEmpty()) {
+            sb.appendLine("- Archived linked sources (${detail.sources.size}):")
+            detail.sources.take(10).forEach { src ->
+                val urlPart = if (src.url.isNotBlank()) " (${src.url})" else ""
+                sb.appendLine("  * ${src.title}$urlPart")
+            }
+        } else {
+            sb.appendLine("- Archived linked sources: (NONE — use Google Search to find and cite verified primary source URLs so offline copies can be archived!)")
+        }
+        val unarchivedCitations = buildList {
+            detail.events.forEach { ev -> if (ev.attribution.isNotBlank() && ev.sourceId.isBlank()) add(ev.attribution.trim()) }
+            detail.notes.forEach { n -> if (n.attribution.isNotBlank() && n.sourceId.isBlank()) add(n.attribution.trim()) }
+        }.distinct()
+        if (unarchivedCitations.isNotEmpty()) {
+            sb.appendLine("- Unarchived inline citations needing live web URLs & offline copies: ${unarchivedCitations.joinToString("; ")}")
         }
         if (detail.events.isNotEmpty()) {
             sb.appendLine("- Recorded events:")
@@ -2064,7 +2329,7 @@ internal object GenealogyAiResearchEngine {
             }
             coroutineContext.ensureActive()
             val idx = fetchIdx++
-            val archived = withTimeoutOrNull(18_000L) {
+            val archived = withTimeoutOrNull(24_000L) {
                 GenealogyExternalArchives.downloadAndArchiveResource(
                     resourceUrl = rawUrl,
                     destDir = db.stagedSourcesDir,
@@ -2588,8 +2853,9 @@ internal object GenealogyAiResearchEngine {
         }.toMutableList()
 
         // 5. If research found new verified person-matched documents not yet linked to this person,
-        //    emit a clean source-archiving proposal when no field-mutation proposal was emitted.
-        if (emitArchiveOnlyProposalWhenEmpty && updatedPrimary.isEmpty() && allVerifiedPersonResources.isNotEmpty()) {
+        //    emit a clean source-archiving proposal whenever no proposal already carries a web source URL.
+        val hasProposalWithSourceUrl = updatedPrimary.any { it.sourceUrl.startsWith("http") }
+        if (emitArchiveOnlyProposalWhenEmpty && !hasProposalWithSourceUrl && allVerifiedPersonResources.isNotEmpty()) {
             val existingLinkedUrls = db.getSourcesForPerson(centerPerson.id)
                 .mapNotNull { it.url.trim().lowercase(Locale.ROOT).takeIf { u -> u.isNotBlank() } }
                 .toSet()

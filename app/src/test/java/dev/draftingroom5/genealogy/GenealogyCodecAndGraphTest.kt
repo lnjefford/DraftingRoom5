@@ -1421,4 +1421,104 @@ class GenealogyCodecAndGraphTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun detectSexContradictionCatchesProfileMismatchAndPromptListsUnarchivedCitations() {
+        val julian = GenealogyPerson(
+            id = "@I117652@",
+            fullName = "Julian Jefford",
+            givenName = "Julian",
+            surname = "Jefford",
+            sex = "F",
+        )
+        val detail = GenealogyPersonDetail(
+            person = julian,
+            parents = emptyList(),
+            spouseGroups = emptyList(),
+            siblings = emptyList(),
+            events = listOf(
+                GenealogyEvent(
+                    id = 10L,
+                    personId = julian.id,
+                    tag = "RESI",
+                    label = "Residence",
+                    dateRaw = "2021",
+                    place = "Excelsior Springs, Missouri",
+                    description = "Listed as husband of Teresa Jefford residing in Excelsior Springs in mother-in-law Jo Ellen Crowley's obituary.",
+                    attribution = "Obituary of Jo Ellen Crowley (1944–2021), Hidden Valley Funeral Home of Lawson, Missouri",
+                ),
+            ),
+            notes = listOf(
+                GenealogyNote(
+                    id = 20L,
+                    ownerId = julian.id,
+                    text = "Sex updated to Male (M). Standard obituary notation 'Teresa (Julian) Jefford' specifies Julian as the husband of daughter Teresa.",
+                ),
+            ),
+            media = emptyList(),
+            sources = emptyList(),
+        )
+
+        val sexFix = GenealogyAiResearchEngine.detectSexContradictionFromProfile(detail)
+        assertNotNull(sexFix)
+        assertEquals("M", sexFix!!.proposedChanges.optString("sex"))
+        val deletedIds = sexFix.proposedChanges.optJSONArray("deletedNoteIds")
+        assertNotNull(deletedIds)
+        assertEquals(1, deletedIds!!.length())
+        assertEquals(20L, deletedIds.getLong(0))
+
+        // Once corrected to M, no contradiction is emitted
+        assertNull(
+            GenealogyAiResearchEngine.detectSexContradictionFromProfile(
+                detail.copy(person = julian.copy(sex = "M")),
+            ),
+        )
+
+        // Prompt explicitly lists missing archived sources and unarchived inline citations
+        val prompt = GenealogyAiResearchEngine.buildGeminiPrompt(detail, emptyList())
+        assertTrue(prompt.contains("Archived linked sources: (NONE"))
+        assertTrue(prompt.contains("Unarchived inline citations needing live web URLs & offline copies"))
+        assertTrue(prompt.contains("Obituary of Jo Ellen Crowley"))
+    }
+
+    @Test
+    fun imageVettingRejectsBuildingsAndDistinguishesPortraitsFromHeadstones() {
+        fun wrapGemini(jsonBody: String): String = org.json.JSONObject().put(
+            "candidates",
+            org.json.JSONArray().put(
+                org.json.JSONObject().put(
+                    "content",
+                    org.json.JSONObject().put(
+                        "parts",
+                        org.json.JSONArray().put(org.json.JSONObject().put("text", jsonBody)),
+                    ),
+                ),
+            ),
+        ).toString()
+
+        val buildingVerdict = GenealogyAiResearchEngine.parseImageVettingResponse(
+            wrapGemini("""{"relevant": false, "category": "IRRELEVANT", "isPrimaryPortrait": false, "caption": "Funeral home exterior building"}"""),
+        )
+        assertNotNull(buildingVerdict)
+        assertFalse(buildingVerdict!!.relevant)
+        assertFalse(buildingVerdict.isPrimaryPortrait)
+
+        val headstoneVerdict = GenealogyAiResearchEngine.parseImageVettingResponse(
+            wrapGemini("""{"relevant": true, "category": "HEADSTONE", "isPrimaryPortrait": true, "caption": "Lawson Cemetery gravestone"}"""),
+        )
+        assertNotNull(headstoneVerdict)
+        assertTrue(headstoneVerdict!!.relevant)
+        assertFalse(headstoneVerdict.isPrimaryPortrait) // Headstones must not hijack primary face portrait
+
+        val portraitVerdict = GenealogyAiResearchEngine.parseImageVettingResponse(
+            wrapGemini("""{"relevant": true, "category": "PORTRAIT", "isPrimaryPortrait": true, "caption": "Portrait of Ella Marie Gardner"}"""),
+        )
+        assertNotNull(portraitVerdict)
+        assertTrue(portraitVerdict!!.relevant)
+        assertTrue(portraitVerdict.isPrimaryPortrait)
+        assertEquals("Portrait of Ella Marie Gardner", portraitVerdict.caption)
+
+        assertTrue(GenealogyExternalArchives.isLikelyNonPortraitImageUrl("https://cdn.example.com/funeral-home-building.jpg"))
+        assertFalse(GenealogyExternalArchives.isLikelyNonPortraitImageUrl("https://cdn.example.com/tributes/ella-marie-gardner.jpg"))
+    }
 }

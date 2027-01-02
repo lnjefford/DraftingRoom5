@@ -128,6 +128,7 @@ internal fun GenealogyPersonScreen(
     var editingMarriageEvent by remember { mutableStateOf<GenealogyEvent?>(null) }
     var addRelativeRequest by remember { mutableStateOf<Pair<RelativeAddKind, String?>?>(null) }
     var viewingSource by remember { mutableStateOf<GenealogySourceRecord?>(null) }
+    var deletingMedia by remember { mutableStateOf<GenealogyMedia?>(null) }
     var clipperUrl by remember { mutableStateOf<String?>(null) }
     var pcQueueBusy by remember { mutableStateOf(false) }
 
@@ -453,6 +454,30 @@ internal fun GenealogyPersonScreen(
                     viewingSource = null
                 }
             },
+        )
+    }
+    deletingMedia?.let { mediaItem ->
+        AlertDialog(
+            onDismissRequest = { deletingMedia = null },
+            title = { Text("Remove photo?") },
+            text = {
+                Text(
+                    "Remove \"${mediaItem.title.ifBlank { mediaItem.fileName.ifBlank { "this photo" } }}\" from ${currentDetail?.person?.fullName ?: "this profile"}?",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { db.deleteMedia(personId, mediaItem.id) }
+                            deletingMedia = null
+                            statusMessage = "Photo removed."
+                            reloadKey++
+                        }
+                    },
+                ) { Text("Remove", color = GenCoral) }
+            },
+            dismissButton = { TextButton(onClick = { deletingMedia = null }) { Text("Cancel") } },
         )
     }
 
@@ -789,6 +814,21 @@ internal fun GenealogyPersonScreen(
                     PersonTab.PHOTOS -> PersonPhotosSection(
                         media = currentDetail.media,
                         photosFolderUri = photosFolderUri,
+                        onSetPrimary = { item ->
+                            scope.launch {
+                                withContext(Dispatchers.IO) { db.setPrimaryMedia(personId, item.id) }
+                                statusMessage = "Profile photo updated."
+                                reloadKey++
+                            }
+                        },
+                        onClearPrimary = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { db.clearPrimaryPhoto(personId) }
+                                statusMessage = "Profile avatar cleared."
+                                reloadKey++
+                            }
+                        },
+                        onDeleteMedia = { item -> deletingMedia = item },
                     )
                 }
 
@@ -1608,7 +1648,13 @@ private fun ArchivedSourceReaderDialog(
 }
 
 @Composable
-private fun PersonPhotosSection(media: List<GenealogyMedia>, photosFolderUri: String?) {
+private fun PersonPhotosSection(
+    media: List<GenealogyMedia>,
+    photosFolderUri: String?,
+    onSetPrimary: (GenealogyMedia) -> Unit,
+    onClearPrimary: () -> Unit,
+    onDeleteMedia: (GenealogyMedia) -> Unit,
+) {
     val context = LocalContext.current
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (media.isEmpty()) {
@@ -1623,7 +1669,7 @@ private fun PersonPhotosSection(media: List<GenealogyMedia>, photosFolderUri: St
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
                         .background(GenSurface)
-                        .border(1.dp, GenBorder.copy(alpha = 0.75f), RoundedCornerShape(16.dp))
+                        .border(1.dp, if (item.isPrimary) GenGold.copy(alpha = 0.65f) else GenBorder.copy(alpha = 0.75f), RoundedCornerShape(16.dp))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -1649,6 +1695,35 @@ private fun PersonPhotosSection(media: List<GenealogyMedia>, photosFolderUri: St
                     }
                     if (item.note.isNotBlank()) {
                         Text(item.note, color = GenMuted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (item.isPrimary) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(GenMint.copy(alpha = 0.16f))
+                                        .border(1.dp, GenMint.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                ) {
+                                    Text("Profile photo", color = GenMint, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                TextButton(onClick = onClearPrimary) {
+                                    Text("Clear avatar", color = GenMuted, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        } else {
+                            TextButton(onClick = { onSetPrimary(item) }) {
+                                Text("Set as profile photo", color = GenGold, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        TextButton(onClick = { onDeleteMedia(item) }) {
+                            Text("Remove", color = GenCoral, style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
             }
@@ -1738,6 +1813,7 @@ private fun EditPersonDialog(
     var given by remember { mutableStateOf(person.givenName) }
     var surname by remember { mutableStateOf(person.surname) }
     var aka by remember { mutableStateOf(person.aka) }
+    var sex by remember { mutableStateOf(person.sex.uppercase(Locale.ROOT).takeIf { it in setOf("M", "F", "U") } ?: "U") }
     var birthDate by remember { mutableStateOf(person.birthDate) }
     var birthPlace by remember { mutableStateOf(person.birthPlace) }
     var deathDate by remember { mutableStateOf(person.deathDate) }
@@ -1754,6 +1830,31 @@ private fun EditPersonDialog(
                 OutlinedTextField(value = given, onValueChange = { given = it }, label = { Text("Given name") }, singleLine = true)
                 OutlinedTextField(value = surname, onValueChange = { surname = it }, label = { Text("Surname") }, singleLine = true)
                 OutlinedTextField(value = aka, onValueChange = { aka = it }, label = { Text("Nickname / AKA") }, singleLine = true)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Sex", color = GenMuted, style = MaterialTheme.typography.labelSmall)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("M" to "Male", "F" to "Female", "U" to "Unknown").forEach { (code, label) ->
+                            val selected = sex == code
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) GenGold.copy(alpha = 0.22f) else GenSurface)
+                                    .border(1.dp, if (selected) GenGold else GenBorder, RoundedCornerShape(10.dp))
+                                    .clickable { sex = code }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) GenGold else GenIvory,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                )
+                            }
+                        }
+                    }
+                }
                 GenealogyDateField(label = "Birth date", value = birthDate, onValueChange = { birthDate = it })
                 GenealogyPlaceField(label = "Birth place", value = birthPlace, db = db, onValueChange = { birthPlace = it })
                 GenealogyDateField(label = "Death date", value = deathDate, onValueChange = { deathDate = it })
@@ -1779,6 +1880,7 @@ private fun EditPersonDialog(
                         givenName = given.trim(),
                         surname = surname.trim(),
                         aka = aka.trim(),
+                        sex = sex,
                         birthDate = birthDate.trim(),
                         birthYear = bp.year,
                         birthMonth = bp.month,
