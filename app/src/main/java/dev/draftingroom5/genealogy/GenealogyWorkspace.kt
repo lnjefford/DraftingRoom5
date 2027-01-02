@@ -2158,6 +2158,9 @@ private fun ProposalCard(
                     val parts = buildList {
                         obj.optString("givenName").takeIf { it.isNotBlank() }?.let { add("Given: $it") }
                         obj.optString("surname").takeIf { it.isNotBlank() }?.let { add("Surname: $it") }
+                        GenealogyExternalArchives.normalizeSexCode(obj.optString("sex"))?.let {
+                            add("Sex: ${if (it == "M") "Male" else "Female"}")
+                        }
                         if (obj.optBoolean("clearBirthDate", false)) add("Remove birth date")
                         obj.optString("birthDate").takeIf { it.isNotBlank() }?.let { add("Birth: $it") }
                         obj.optString("birthPlace").takeIf { it.isNotBlank() }?.let { add("Birthplace: $it") }
@@ -2174,7 +2177,12 @@ private fun ProposalCard(
                 buildList {
                     summarizeChanges(proposal.personName.substringBefore(" ("), dupChanges?.optJSONObject("profileAChanges"))?.let(::add)
                     summarizeChanges(proposal.secondaryPersonName.orEmpty().substringBefore(" ("), dupChanges?.optJSONObject("profileBChanges"))?.let(::add)
-                    if (dupChanges?.optString("sourceArchivePath")?.isNotBlank() == true) {
+                    val primaryArchived = dupChanges?.optString("sourceArchivePath")?.isNotBlank() == true
+                    val extraCount = dupChanges?.optJSONArray("additionalSources")?.length() ?: 0
+                    val totalSources = (if (primaryArchived) 1 else 0) + extraCount
+                    if (totalSources > 1) {
+                        add("+ Archives & links $totalSources supporting resources")
+                    } else if (primaryArchived) {
                         add("+ Offline copy of verified source archived & linked")
                     }
                 }
@@ -2279,6 +2287,9 @@ private fun ProposalCard(
                     obj?.optString("givenName")?.takeIf { it.isNotBlank() }?.let { add("+ Given name: $it") }
                     obj?.optString("surname")?.takeIf { it.isNotBlank() }?.let { add("+ Surname: $it") }
                     obj?.optString("aka")?.takeIf { it.isNotBlank() }?.let { add("+ Also known as: $it") }
+                    obj?.optString("sex")?.let { GenealogyExternalArchives.normalizeSexCode(it) }?.let {
+                        add("+ Sex: ${if (it == "M") "Male" else "Female"}")
+                    }
                     if (obj?.optBoolean("clearBirthDate", false) == true) add("+ Remove birth date")
                     obj?.optString("birthDate")?.takeIf { it.isNotBlank() }?.let { add("+ Birth: $it") }
                     obj?.optString("birthPlace")?.takeIf { it.isNotBlank() }?.let { add("+ Birthplace: $it") }
@@ -2338,14 +2349,41 @@ private fun ProposalCard(
                         val noteWord = if (deletedNotesCount == 1) "note" else "notes"
                         add("+ Move $deletedNotesCount $noteWord into discrete events")
                     }
-                    if (obj?.optString("sourceArchivePath")?.isNotBlank() == true) {
+                    val primaryArchived = obj?.optString("sourceArchivePath")?.isNotBlank() == true
+                    val additionalSourcesArr = obj?.optJSONArray("additionalSources")
+                    val extraSourceCount = additionalSourcesArr?.length() ?: 0
+                    val totalArchivedCount = (if (primaryArchived) 1 else 0) + extraSourceCount
+                    if (totalArchivedCount > 1) {
+                        add("+ Archives & links $totalArchivedCount supporting resources:")
+                        val primaryLabel = obj?.optString("sourceTitle")?.ifBlank { proposal.sourceName }.orEmpty()
+                        if (primaryArchived && primaryLabel.isNotBlank()) add("  • $primaryLabel")
+                        if (additionalSourcesArr != null) {
+                            for (i in 0 until extraSourceCount.coerceAtMost(3)) {
+                                val srcObj = additionalSourcesArr.optJSONObject(i) ?: continue
+                                val title = srcObj.optString("title").ifBlank { srcObj.optString("url") }.trim()
+                                if (title.isNotBlank()) add("  • ${title.take(72)}")
+                            }
+                            if (extraSourceCount > 3) {
+                                val rem = extraSourceCount - 3
+                                add("  • and $rem more ${if (rem == 1) "resource" else "resources"}")
+                            }
+                        }
+                    } else if (primaryArchived) {
                         add("+ Offline copy of source downloaded & archived")
                     }
                     val linkedCount = obj?.optJSONArray("linkedPersonIds")?.length() ?: 0
                     if (linkedCount > 1) {
                         add("+ Links archived source to $linkedCount family members")
                     }
-                    if (proposal.capturedImagePath.isNotBlank()) add("+ Captured evidence image saved")
+                    val extraImagesCount = obj?.optJSONArray("additionalImages")?.let { arr ->
+                        (0 until arr.length()).count { arr.optJSONObject(it)?.optString("localPath")?.isNotBlank() == true }
+                    } ?: 0
+                    val totalImages = (if (proposal.capturedImagePath.isNotBlank()) 1 else 0) + extraImagesCount
+                    if (totalImages == 1) {
+                        add("+ 1 offline evidence image saved & linked")
+                    } else if (totalImages > 1) {
+                        add("+ $totalImages offline evidence images saved & linked")
+                    }
                 }
             }
             Column(

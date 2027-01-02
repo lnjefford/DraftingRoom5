@@ -91,6 +91,7 @@ import java.util.Locale
 private enum class PersonTab(val label: String) {
     TIMELINE("Timeline"),
     FAMILY("Family"),
+    SOURCES("Sources"),
     NOTES("Notes"),
     PHOTOS("Photos"),
 }
@@ -424,12 +425,32 @@ internal fun GenealogyPersonScreen(
             source = src,
             onDismiss = { viewingSource = null },
             onOpenOriginalUrl = { url -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
+            onOpenLocalFile = { file, mime ->
+                runCatching {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.updates", file)
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime.ifBlank { "*/*" })
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(intent)
+                }.onFailure {
+                    statusMessage = "No app installed to open ${file.name}."
+                }
+            },
+            onSearchWeb = { query ->
+                val encoded = java.net.URLEncoder.encode(query, "UTF-8")
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$encoded"))) }
+            },
             onUnlink = {
-                scope.launch {
-                    withContext(Dispatchers.IO) { db.unlinkSourceFromPerson(personId, src.id) }
+                if (src.id.isNotBlank()) {
+                    scope.launch {
+                        withContext(Dispatchers.IO) { db.unlinkSourceFromPerson(personId, src.id) }
+                        viewingSource = null
+                        statusMessage = "Source unlinked."
+                        reloadKey++
+                    }
+                } else {
                     viewingSource = null
-                    statusMessage = "Source unlinked."
-                    reloadKey++
                 }
             },
         )
@@ -628,17 +649,39 @@ internal fun GenealogyPersonScreen(
                     }
                 }
 
-                // 4-Tab Bar
+                // 5-Tab Bar (Timeline, Family, Sources, Notes, Photos)
+                val unarchivedCitations = remember(currentDetail.events, currentDetail.notes, currentDetail.sources) {
+                    val linkedTitles = currentDetail.sources
+                        .flatMap { listOf(it.title, it.publication, it.url) }
+                        .map { it.trim().lowercase(Locale.ROOT) }
+                        .filter { it.isNotBlank() }
+                        .toSet()
+                    val collected = LinkedHashSet<String>()
+                    currentDetail.events.forEach { ev ->
+                        val attr = ev.attribution.trim()
+                        if (attr.isNotBlank() && ev.sourceId.isBlank() && attr.lowercase(Locale.ROOT) !in linkedTitles) {
+                            collected.add(attr)
+                        }
+                    }
+                    currentDetail.notes.forEach { n ->
+                        val attr = n.attribution.trim()
+                        if (attr.isNotBlank() && n.sourceId.isBlank() && attr.lowercase(Locale.ROOT) !in linkedTitles) {
+                            collected.add(attr)
+                        }
+                    }
+                    collected.toList()
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     PersonTab.entries.forEach { tab ->
                         val countSuffix = when (tab) {
-                            PersonTab.NOTES -> {
-                                val total = currentDetail.notes.size + currentDetail.sources.size
+                            PersonTab.SOURCES -> {
+                                val total = currentDetail.sources.size + unarchivedCitations.size
                                 if (total > 0) " ($total)" else ""
                             }
+                            PersonTab.NOTES -> if (currentDetail.notes.isNotEmpty()) " (${currentDetail.notes.size})" else ""
                             PersonTab.PHOTOS -> if (currentDetail.media.isNotEmpty()) " (${currentDetail.media.size})" else ""
                             else -> ""
                         }
@@ -654,7 +697,8 @@ internal fun GenealogyPersonScreen(
                             Text(
                                 text = "${tab.label}$countSuffix",
                                 color = if (active) GenGold else GenMuted,
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 11.5.sp,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -668,11 +712,46 @@ internal fun GenealogyPersonScreen(
                 }
                 HorizontalDivider(color = GenBorder.copy(alpha = 0.7f))
 
-                val openSourceById: (String) -> Unit = { sid ->
-                    if (sid.isNotBlank()) {
-                        currentDetail.sources.firstOrNull { it.id == sid }?.let { viewingSource = it } ?: scope.launch {
-                            val loadedSrc = withContext(Dispatchers.IO) { db.getSourceById(sid) }
-                            if (loadedSrc != null) viewingSource = loadedSrc
+                val openSourceRef: (String, String) -> Unit = { sid, attribution ->
+                    val directLocal = if (sid.isNotBlank()) currentDetail.sources.firstOrNull { it.id == sid } else null
+                    val attrLocal = if (directLocal == null && attribution.isNotBlank()) {
+                        val lower = attribution.trim().lowercase(Locale.ROOT)
+                        currentDetail.sources.firstOrNull {
+                            it.title.equals(attribution.trim(), ignoreCase = true) ||
+                                it.publication.equals(attribution.trim(), ignoreCase = true) ||
+                                (it.title.length >= 6 && lower.contains(it.title.lowercase(Locale.ROOT))) ||
+                                (lower.length >= 6 && it.title.lowercase(Locale.ROOT).contains(lower))
+                        }
+                    } else null
+                    if (directLocal != null) {
+                        viewingSource = directLocal
+                    } else if (attrLocal != null) {
+                        viewingSource = attrLocal
+                    } else if (sid.isNotBlank() || attribution.isNotBlank()) {
+                        scope.launch {
+                            val loadedSrc = withContext(Dispatchers.IO) {
+                                (if (sid.isNotBlank()) db.getSourceById(sid) else null)
+                                    ?: (if (attribution.isNotBlank()) db.findSourceByAttribution(attribution) else null)
+                            }
+                            if (loadedSrc != null) {
+                                viewingSource = loadedSrc
+                            } else if (attribution.isNotBlank()) {
+                                val cleanAttr = attribution.trim()
+                                val maybeUrl = if (cleanAttr.startsWith("http://") || cleanAttr.startsWith("https://")) cleanAttr else ""
+                                viewingSource = GenealogySourceRecord(
+                                    id = "",
+                                    title = cleanAttr,
+                                    publication = "Inline Citation",
+                                    url = maybeUrl,
+                                    excerpt = buildString {
+                                        appendLine("Cited on ${p.fullName}'s profile:")
+                                        appendLine()
+                                        appendLine(cleanAttr)
+                                        appendLine()
+                                        append("No offline copy is archived for this citation yet. Run AI Research on this person or tap 'Search web' below to locate and archive the original record.")
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -683,7 +762,7 @@ internal fun GenealogyPersonScreen(
                         onEditEvent = { ev -> editingEvent = ev },
                         onEditMarriage = { ev -> editingMarriageEvent = ev },
                         onDeleteEvent = { ev -> deletingEvent = ev },
-                        onOpenSourceById = openSourceById,
+                        onOpenSourceRef = openSourceRef,
                     )
                     PersonTab.FAMILY -> PersonFamilySection(
                         detail = currentDetail,
@@ -694,11 +773,15 @@ internal fun GenealogyPersonScreen(
                         onAddFather = { addRelativeRequest = RelativeAddKind.FATHER to null },
                         onAddMother = { addRelativeRequest = RelativeAddKind.MOTHER to null },
                     )
-                    PersonTab.NOTES -> PersonNotesSection(
+                    PersonTab.SOURCES -> PersonSourcesSection(
                         sources = currentDetail.sources,
-                        notes = currentDetail.notes,
+                        unarchivedCitations = unarchivedCitations,
                         onOpenSource = { src -> viewingSource = src },
-                        onOpenSourceById = openSourceById,
+                        onOpenCitation = { attr -> openSourceRef("", attr) },
+                    )
+                    PersonTab.NOTES -> PersonNotesSection(
+                        notes = currentDetail.notes,
+                        onOpenSourceRef = openSourceRef,
                         onAddNote = { showAddNoteDialog = true },
                         onEditNote = { note -> editingNote = note },
                         onDeleteNote = { note -> deletingNote = note },
@@ -886,7 +969,7 @@ private fun PersonTimelineSection(
     onEditEvent: (GenealogyEvent) -> Unit,
     onEditMarriage: (GenealogyEvent) -> Unit,
     onDeleteEvent: (GenealogyEvent) -> Unit,
-    onOpenSourceById: (String) -> Unit,
+    onOpenSourceRef: (String, String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (events.isEmpty()) {
@@ -974,18 +1057,23 @@ private fun PersonTimelineSection(
                             Row(
                                 modifier = Modifier
                                     .padding(top = 2.dp)
-                                    .then(if (ev.sourceId.isNotBlank()) Modifier.clickable { onOpenSourceById(ev.sourceId) } else Modifier),
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(GenGold.copy(alpha = 0.08f))
+                                    .clickable { onOpenSourceRef(ev.sourceId, ev.attribution) }
+                                    .padding(horizontal = 7.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = GenGold.copy(alpha = 0.8f), modifier = Modifier.size(12.dp))
+                                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = GenGold.copy(alpha = 0.9f), modifier = Modifier.size(12.dp))
                                 Text(
                                     text = "Source: ${ev.attribution}",
-                                    color = GenGold.copy(alpha = 0.85f),
+                                    color = GenGold.copy(alpha = 0.92f),
                                     style = MaterialTheme.typography.labelSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
+                                Icon(Icons.Default.ChevronRight, contentDescription = "View source", tint = GenGold.copy(alpha = 0.75f), modifier = Modifier.size(14.dp))
                             }
                         }
                     }
@@ -1140,35 +1228,44 @@ private fun FamilyGroupCard(
 }
 
 @Composable
-private fun PersonNotesSection(
+private fun PersonSourcesSection(
     sources: List<GenealogySourceRecord>,
-    notes: List<GenealogyNote>,
+    unarchivedCitations: List<String>,
     onOpenSource: (GenealogySourceRecord) -> Unit,
-    onOpenSourceById: (String) -> Unit,
-    onAddNote: () -> Unit,
-    onEditNote: (GenealogyNote) -> Unit,
-    onDeleteNote: (GenealogyNote) -> Unit,
+    onOpenCitation: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (sources.isNotEmpty()) {
-            val srcWord = if (sources.size == 1) "SOURCE" else "SOURCES"
+        if (sources.isEmpty() && unarchivedCitations.isEmpty()) {
             Text(
-                text = "SOURCES & ATTRIBUTIONS · ${sources.size} $srcWord",
+                text = "No sources or resources linked yet. Run AI Research to find, download, and link supporting records.",
+                color = GenMuted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            return@Column
+        }
+        if (sources.isNotEmpty()) {
+            val srcWord = if (sources.size == 1) "RESOURCE" else "RESOURCES"
+            Text(
+                text = "LINKED RESOURCES · ${sources.size} $srcWord",
                 color = GenGold,
                 style = MaterialTheme.typography.labelSmall,
                 letterSpacing = 1.2.sp,
                 fontWeight = FontWeight.SemiBold,
             )
             sources.forEach { src ->
-                val hasOffline = remember(src.localArchivePath) {
-                    src.localArchivePath.isNotBlank() && java.io.File(src.localArchivePath).isFile
+                val archiveFile = remember(src.localArchivePath) {
+                    src.localArchivePath.takeIf { it.isNotBlank() }?.let { java.io.File(it) }?.takeIf { it.isFile }
+                }
+                val isRichOffline = remember(archiveFile) {
+                    archiveFile != null && GenealogyExternalArchives.isRichOfflineArchiveFile(archiveFile)
                 }
                 val badgeLabel = when {
-                    hasOffline -> "Offline copy"
-                    src.url.startsWith("http") -> "Link"
+                    isRichOffline -> "Offline copy"
+                    archiveFile != null -> "Saved reference"
+                    src.url.startsWith("http") -> "Web link"
                     else -> src.publication.ifBlank { "Manual" }
                 }
-                val badgeColor = if (hasOffline) GenMint else GenGold
+                val badgeColor = if (isRichOffline) GenMint else GenGold
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1230,16 +1327,50 @@ private fun PersonNotesSection(
                 }
             }
         }
-
-        if (sources.isNotEmpty()) {
+        if (unarchivedCitations.isNotEmpty()) {
+            val citWord = if (unarchivedCitations.size == 1) "CITATION" else "CITATIONS"
             Text(
-                text = "RESEARCH NOTES",
+                text = "EVENT & NOTE CITATIONS · ${unarchivedCitations.size} $citWord",
                 color = GenGold,
                 style = MaterialTheme.typography.labelSmall,
                 letterSpacing = 1.2.sp,
                 fontWeight = FontWeight.SemiBold,
             )
+            unarchivedCitations.forEach { citation ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(GenSurface)
+                        .border(1.dp, GenBorder.copy(alpha = 0.8f), RoundedCornerShape(14.dp))
+                        .clickable { onOpenCitation(citation) }
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = GenGold, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = citation,
+                        color = GenIvory,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(Icons.Default.ChevronRight, contentDescription = "Inspect citation", tint = GenMuted, modifier = Modifier.size(16.dp))
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun PersonNotesSection(
+    notes: List<GenealogyNote>,
+    onOpenSourceRef: (String, String) -> Unit,
+    onAddNote: () -> Unit,
+    onEditNote: (GenealogyNote) -> Unit,
+    onDeleteNote: (GenealogyNote) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (notes.isEmpty()) {
             Text("No research notes recorded yet.", color = GenMuted, style = MaterialTheme.typography.bodySmall)
         } else {
@@ -1278,18 +1409,23 @@ private fun PersonNotesSection(
                         Row(
                             modifier = Modifier
                                 .padding(end = 6.dp)
-                                .then(if (note.sourceId.isNotBlank()) Modifier.clickable { onOpenSourceById(note.sourceId) } else Modifier),
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(GenGold.copy(alpha = 0.08f))
+                                .clickable { onOpenSourceRef(note.sourceId, note.attribution) }
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = GenGold.copy(alpha = 0.8f), modifier = Modifier.size(12.dp))
+                            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = GenGold.copy(alpha = 0.9f), modifier = Modifier.size(12.dp))
                             Text(
                                 text = "Attributed to: ${note.attribution}",
-                                color = GenGold.copy(alpha = 0.85f),
+                                color = GenGold.copy(alpha = 0.92f),
                                 style = MaterialTheme.typography.labelSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
+                            Icon(Icons.Default.ChevronRight, contentDescription = "View source", tint = GenGold.copy(alpha = 0.75f), modifier = Modifier.size(14.dp))
                         }
                     }
                 }
@@ -1308,8 +1444,25 @@ private fun ArchivedSourceReaderDialog(
     source: GenealogySourceRecord,
     onDismiss: () -> Unit,
     onOpenOriginalUrl: (String) -> Unit,
+    onOpenLocalFile: (java.io.File, String) -> Unit,
+    onSearchWeb: (String) -> Unit,
     onUnlink: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val archiveFile = remember(source.localArchivePath) {
+        source.localArchivePath.takeIf { it.isNotBlank() }?.let { java.io.File(it) }?.takeIf { it.isFile }
+    }
+    val isImageArchive = remember(archiveFile, source.mimeType) {
+        archiveFile != null && (
+            source.mimeType.startsWith("image/", ignoreCase = true) ||
+                archiveFile.extension.lowercase(Locale.ROOT) in setOf("jpg", "jpeg", "png", "webp")
+            )
+    }
+    val imageBitmap by produceState<Bitmap?>(initialValue = null, archiveFile, isImageArchive) {
+        value = if (isImageArchive && archiveFile != null) {
+            loadGenealogyBitmap(context, archiveFile.absolutePath, archiveFile.name, null, maxDim = 1024)
+        } else null
+    }
     val archivedContent by produceState<Pair<Boolean, String>?>(initialValue = null, source.localArchivePath) {
         value = withContext(Dispatchers.IO) {
             val path = source.localArchivePath
@@ -1337,7 +1490,7 @@ private fun ArchivedSourceReaderDialog(
                             true to html
                         } else null
                     } else {
-                        false to "Saved offline file: ${f.name} (${f.length() / 1024} KB)"
+                        false to "Saved offline file: ${f.name} (${(f.length() / 1024).coerceAtLeast(1)} KB)"
                     }
                 } else null
             } else null
@@ -1348,8 +1501,11 @@ private fun ArchivedSourceReaderDialog(
         onDismissRequest = onDismiss,
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(source.title.ifBlank { "Archived Source" }, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val metaLine = listOf(source.publication, source.author).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                Text(source.title.ifBlank { "Archived Source" }, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                val metaLine = listOf(source.publication, source.author)
+                    .filter { it.isNotBlank() && !it.equals(source.title, ignoreCase = true) }
+                    .distinct()
+                    .joinToString(" · ")
                 if (metaLine.isNotBlank()) {
                     Text(metaLine, color = GenMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -1360,68 +1516,93 @@ private fun ArchivedSourceReaderDialog(
         },
         text = {
             val loaded = archivedContent
-            if (loaded != null && loaded.first) {
-                val htmlDoc = loaded.second
-                androidx.compose.ui.viewinterop.AndroidView(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(420.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .border(1.dp, GenBorder.copy(alpha = 0.6f), RoundedCornerShape(12.dp)),
-                    factory = { ctx ->
-                        android.webkit.WebView(ctx).apply {
-                            settings.javaScriptEnabled = false
-                            settings.blockNetworkLoads = true
-                            settings.loadsImagesAutomatically = false
-                            settings.builtInZoomControls = true
-                            settings.displayZoomControls = false
-                            setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                            loadDataWithBaseURL(
-                                source.url.takeIf { it.startsWith("http") } ?: "about:blank",
-                                htmlDoc,
-                                "text/html",
-                                "UTF-8",
-                                null,
-                            )
-                        }
-                    },
-                    update = { webView ->
-                        if (webView.tag != htmlDoc.hashCode()) {
-                            webView.tag = htmlDoc.hashCode()
-                            webView.loadDataWithBaseURL(
-                                source.url.takeIf { it.startsWith("http") } ?: "about:blank",
-                                htmlDoc,
-                                "text/html",
-                                "UTF-8",
-                                null,
-                            )
-                        }
-                    },
-                )
-            } else {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    val body = loaded?.second?.takeIf { it.isNotBlank() }
-                        ?: source.excerpt.takeIf { it.isNotBlank() }
-                        ?: "Source linked to this profile."
-                    Text(body, style = MaterialTheme.typography.bodySmall, lineHeight = 19.sp)
+            when {
+                isImageArchive && imageBitmap != null -> {
+                    Image(
+                        bitmap = imageBitmap!!.asImageBitmap(),
+                        contentDescription = source.title,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(380.dp)
+                            .clip(RoundedCornerShape(12.dp)),
+                    )
+                }
+                loaded != null && loaded.first -> {
+                    val htmlDoc = loaded.second
+                    androidx.compose.ui.viewinterop.AndroidView(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(420.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(1.dp, GenBorder.copy(alpha = 0.6f), RoundedCornerShape(12.dp)),
+                        factory = { ctx ->
+                            android.webkit.WebView(ctx).apply {
+                                settings.javaScriptEnabled = false
+                                settings.blockNetworkLoads = true
+                                settings.loadsImagesAutomatically = false
+                                settings.builtInZoomControls = true
+                                settings.displayZoomControls = false
+                                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                loadDataWithBaseURL(
+                                    source.url.takeIf { it.startsWith("http") } ?: "about:blank",
+                                    htmlDoc,
+                                    "text/html",
+                                    "UTF-8",
+                                    null,
+                                )
+                            }
+                        },
+                        update = { webView ->
+                            if (webView.tag != htmlDoc.hashCode()) {
+                                webView.tag = htmlDoc.hashCode()
+                                webView.loadDataWithBaseURL(
+                                    source.url.takeIf { it.startsWith("http") } ?: "about:blank",
+                                    htmlDoc,
+                                    "text/html",
+                                    "UTF-8",
+                                    null,
+                                )
+                            }
+                        },
+                    )
+                }
+                else -> {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        val body = loaded?.second?.takeIf { it.isNotBlank() }
+                            ?: source.excerpt.takeIf { it.isNotBlank() }
+                            ?: "Source linked to this profile."
+                        Text(body, style = MaterialTheme.typography.bodySmall, lineHeight = 19.sp)
+                    }
                 }
             }
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (archiveFile != null && (archivedContent == null || archivedContent?.first == false) && !isImageArchive) {
+                    TextButton(onClick = { onOpenLocalFile(archiveFile, source.mimeType) }) {
+                        Text("Open file")
+                    }
+                }
                 if (source.url.startsWith("http")) {
                     TextButton(onClick = { onOpenOriginalUrl(source.url) }) {
                         Text("Open original")
+                    }
+                } else if (source.title.isNotBlank() && archiveFile == null) {
+                    TextButton(onClick = { onSearchWeb(source.title) }) {
+                        Text("Search web")
                     }
                 }
                 TextButton(onClick = onDismiss) { Text("Close") }
             }
         },
         dismissButton = {
-            TextButton(onClick = onUnlink) { Text("Unlink", color = GenCoral) }
+            if (source.id.isNotBlank()) {
+                TextButton(onClick = onUnlink) { Text("Unlink", color = GenCoral) }
+            }
         },
     )
 }

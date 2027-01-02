@@ -1268,4 +1268,157 @@ class GenealogyCodecAndGraphTest {
         assertTrue(keptRel.getJSONObject(0).optBoolean("clearBirthDate"))
         assertEquals("", keptRel.getJSONObject(0).optString("deathDate"))
     }
+
+    @Test
+    fun sexCorrectionVerificationAndNoOpStrippingSupportParentheticalObituaryNotation() {
+        // 1. Parse sex + additionalSources from Gemini validation JSON
+        val geminiJson = org.json.JSONObject().put(
+            "candidates",
+            org.json.JSONArray().put(
+                org.json.JSONObject().put(
+                    "content",
+                    org.json.JSONObject().put(
+                        "parts",
+                        org.json.JSONArray().put(
+                            org.json.JSONObject().put(
+                                "text",
+                                """
+                                {
+                                  "proposals": [
+                                    {
+                                      "headline": "Correct Julian Jefford sex to Male & link obituary and school record",
+                                      "reasoning": "Obituary lists Teresa (Julian) Jefford and school yearbook lists Julian on boys varsity team.",
+                                      "confidence": 92,
+                                      "sourceName": "Jo Ellen Crowley Obituary",
+                                      "sourceUrl": "https://www.hiddenvalleyfuneralhomes.com/obituaries/jo-ellen-crowley",
+                                      "additionalSources": [
+                                        {
+                                          "title": "Excelsior Springs High School Yearbook 1978",
+                                          "url": "https://www.classmates.com/yearbooks/excelsior-springs-high-school/1978",
+                                          "excerpt": "Julian Jefford pictured on boys varsity roster."
+                                        },
+                                        {
+                                          "title": "Bare homepage should be dropped",
+                                          "url": "https://www.findagrave.com/"
+                                        }
+                                      ],
+                                      "sex": "Male"
+                                    }
+                                  ]
+                                }
+                                """.trimIndent(),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ).toString()
+
+        val parsed = GenealogyAiResearchEngine.parseGeminiValidationResponse(geminiJson)
+        assertEquals(1, parsed.size)
+        val changes = parsed.first().proposedChanges
+        assertEquals("M", changes.optString("sex"))
+        val parsedExtra = changes.optJSONArray("additionalSources")
+        assertNotNull(parsedExtra)
+        assertEquals(1, parsedExtra!!.length())
+        assertEquals(
+            "https://www.classmates.com/yearbooks/excelsior-springs-high-school/1978",
+            parsedExtra.getJSONObject(0).optString("url"),
+        )
+
+        // 2. stripRedundantNoOpChanges drops sex when unchanged, keeps sex when corrected
+        val julianWrongSex = GenealogyPerson(
+            id = "@I117652@",
+            fullName = "Julian Jefford",
+            givenName = "Julian",
+            surname = "Jefford",
+            sex = "F",
+        )
+        val julianDetail = GenealogyPersonDetail(
+            person = julianWrongSex,
+            parents = emptyList(),
+            spouseGroups = emptyList(),
+            siblings = emptyList(),
+            events = emptyList(),
+            notes = emptyList(),
+            media = emptyList(),
+        )
+        val keptChange = GenealogyAiResearchEngine.stripRedundantNoOpChanges(
+            org.json.JSONObject().put("sex", "Male"),
+            julianDetail,
+        )
+        assertEquals("M", keptChange.optString("sex"))
+
+        val droppedChange = GenealogyAiResearchEngine.stripRedundantNoOpChanges(
+            org.json.JSONObject().put("sex", "Female"),
+            julianDetail,
+        )
+        assertFalse(droppedChange.has("sex"))
+
+        // 3. Source-text verification accepts male sex from parenthetical husband notation 'Teresa (Julian) Jefford'
+        val obitCheck = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(
+            changes = org.json.JSONObject().put("sex", "M"),
+            sourceText = "Survived by daughter Teresa (Julian) Jefford of Excelsior Springs, Missouri.",
+            sourceTitle = "Jo Ellen Crowley Obituary",
+            subjectGivenName = "Julian",
+        )
+        assertEquals("M", obitCheck.cleanedChanges.optString("sex"))
+
+        // 4. Rejects unsupported sex claim when no gender cue appears in text
+        val unsupportedSex = GenealogyExternalArchives.verifyProposalClaimsAgainstSourceText(
+            changes = org.json.JSONObject().put("sex", "F"),
+            sourceText = "Listed in the 1920 directory of Excelsior Springs, Missouri.",
+            sourceTitle = "City Directory",
+            subjectGivenName = "Julian",
+        )
+        assertFalse(unsupportedSex.cleanedChanges.has("sex"))
+    }
+
+    @Test
+    fun additionalSourcesMergeDeduplicatesAndDetectsRichOfflineArchives() {
+        val arr1 = org.json.JSONArray()
+            .put(org.json.JSONObject().put("url", "https://www.hiddenvalleyfuneralhomes.com/obituaries/jo-ellen-crowley").put("title", "Primary Duplicate"))
+            .put(org.json.JSONObject().put("url", "https://www.findagrave.com/memorial/555111/julian-jefford").put("title", "Find A Grave"))
+            .put(org.json.JSONObject().put("url", "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc").put("title", "Proxy"))
+            .put(org.json.JSONObject().put("url", "https://www.ancestry.com/").put("title", "Homepage"))
+        val arr2 = org.json.JSONArray()
+            .put(org.json.JSONObject().put("url", "https://www.findagrave.com/memorial/555111/julian-a-jefford").put("title", "Same Memorial Different Slug").put("archivePath", "/tmp/fg.html"))
+            .put(org.json.JSONObject().put("url", "https://www.classmates.com/yearbooks/excelsior-springs/1978").put("title", "Yearbook").put("archivePath", "/tmp/yb.html"))
+
+        val merged = GenealogyAiResearchEngine.mergeAdditionalSourcesArrays(
+            primaryUrl = "https://www.hiddenvalleyfuneralhomes.com/obituaries/jo-ellen-crowley",
+            arrays = listOf(arr1, arr2),
+        )
+        assertEquals(2, merged.length())
+        assertEquals("https://www.findagrave.com/memorial/555111/julian-jefford", merged.getJSONObject(0).optString("url"))
+        assertEquals("https://www.classmates.com/yearbooks/excelsior-springs/1978", merged.getJSONObject(1).optString("url"))
+
+        val tempDir = java.nio.file.Files.createTempDirectory("dr5_rich_test").toFile()
+        try {
+            val richHtml = java.io.File(tempDir, "rich.html").apply {
+                writeText(
+                    GenealogyExternalArchives.buildReadableHtmlArchive(
+                        title = "Jo Ellen Crowley Obituary",
+                        originalUrl = "https://www.hiddenvalleyfuneralhomes.com/obituaries/jo-ellen-crowley",
+                        capturedAtIso = "2027-01-01T00:00:00Z",
+                        structuredLines = emptyList(),
+                        bodyText = "Survived by daughter Teresa (Julian) Jefford of Excelsior Springs, Missouri.",
+                        captureStatus = "Archived offline copy from rendered web record",
+                    ),
+                )
+            }
+            val placeholderHtml = GenealogyExternalArchives.writeFallbackSourceArchive(
+                title = "Blocked Source",
+                originalUrl = "https://www.classmates.com/yearbooks/excelsior-springs/1978",
+                summaryText = "Reference notes.",
+                destDir = tempDir,
+                fileStem = "placeholder",
+                captureStatus = "Web reference only — open original URL in browser to verify",
+            )
+            assertTrue(GenealogyExternalArchives.isRichOfflineArchiveFile(richHtml))
+            assertFalse(GenealogyExternalArchives.isRichOfflineArchiveFile(placeholderHtml))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

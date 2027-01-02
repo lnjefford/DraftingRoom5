@@ -162,9 +162,44 @@ export const PersonProfileView: React.FC<PersonProfileViewProps> = ({
     }
   };
 
-  const openSourceById = (sourceId: string) => {
-    const found = detail?.sources.find((s) => s.id === sourceId);
-    if (found) openSource(found);
+  const openSourceRef = (sourceId: string | undefined, attribution: string | undefined) => {
+    const cleanAttr = (attribution || '').trim();
+    const foundById = sourceId ? detail?.sources.find((s) => s.id === sourceId) : undefined;
+    if (foundById) {
+      openSource(foundById);
+      return;
+    }
+    if (cleanAttr) {
+      const lower = cleanAttr.toLowerCase();
+      const foundByTitle = detail?.sources.find(
+        (s) =>
+          s.title.toLowerCase() === lower ||
+          s.publication.toLowerCase() === lower ||
+          (s.title.length >= 6 && lower.includes(s.title.toLowerCase())) ||
+          (lower.length >= 6 && s.title.toLowerCase().includes(lower)),
+      );
+      if (foundByTitle) {
+        openSource(foundByTitle);
+        return;
+      }
+      const maybeUrl = /^https?:\/\//i.test(cleanAttr) ? cleanAttr : '';
+      setViewingSource({
+        id: '',
+        title: cleanAttr,
+        author: '',
+        publication: 'Inline Citation',
+        url: maybeUrl,
+        excerpt: `Cited on ${detail?.person.fullName || 'this profile'}:\n\n${cleanAttr}\n\nNo offline copy is archived for this citation yet.`,
+        hasOfflineArchive: false,
+        archiveFileName: '',
+        mimeType: 'text/plain',
+      });
+      setSourceModalContent({
+        kind: 'excerpt',
+        content: `Cited on ${detail?.person.fullName || 'this profile'}:\n\n${cleanAttr}\n\nNo offline copy is archived for this citation yet.`,
+      });
+      setSourceLoading(false);
+    }
   };
 
   if (loading) {
@@ -394,14 +429,15 @@ export const PersonProfileView: React.FC<PersonProfileViewProps> = ({
                         alignItems: 'center',
                         gap: 5,
                         marginTop: 6,
-                        padding: 0,
+                        padding: '3px 8px',
+                        borderRadius: 8,
                         border: 'none',
-                        background: 'transparent',
+                        background: 'rgba(232, 184, 109, 0.1)',
                         color: 'var(--gen-gold)',
                         fontSize: '0.76rem',
-                        cursor: ev.sourceId ? 'pointer' : 'default',
+                        cursor: 'pointer',
                       }}
-                      onClick={() => ev.sourceId && openSourceById(ev.sourceId)}
+                      onClick={() => openSourceRef(ev.sourceId, ev.attribution)}
                     >
                       <BookOpen size={12} /> Source: {ev.attribution}
                     </button>
@@ -508,15 +544,16 @@ export const PersonProfileView: React.FC<PersonProfileViewProps> = ({
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: 5,
-                      padding: 0,
+                      padding: '3px 8px',
+                      borderRadius: 8,
                       border: 'none',
-                      background: 'transparent',
+                      background: 'rgba(232, 184, 109, 0.1)',
                       color: 'var(--gen-gold)',
                       fontSize: '0.76rem',
                       alignSelf: 'flex-start',
-                      cursor: note.sourceId ? 'pointer' : 'default',
+                      cursor: 'pointer',
                     }}
-                    onClick={() => note.sourceId && openSourceById(note.sourceId)}
+                    onClick={() => openSourceRef(note.sourceId, note.attribution)}
                   >
                     <BookOpen size={12} /> Attributed to: {note.attribution}
                   </button>
@@ -612,7 +649,7 @@ export const PersonProfileView: React.FC<PersonProfileViewProps> = ({
             )}
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-              {viewingSource.url && viewingSource.url.startsWith('http') && (
+              {viewingSource.url && viewingSource.url.startsWith('http') ? (
                 <a
                   href={viewingSource.url}
                   target="_blank"
@@ -621,7 +658,16 @@ export const PersonProfileView: React.FC<PersonProfileViewProps> = ({
                 >
                   Open original <ExternalLink size={14} />
                 </a>
-              )}
+              ) : !viewingSource.hasOfflineArchive && viewingSource.title ? (
+                <a
+                  href={`https://www.google.com/search?q=${encodeURIComponent(viewingSource.title)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn-outline"
+                >
+                  Search web <ExternalLink size={14} />
+                </a>
+              ) : null}
               <button type="button" className="btn-gold" onClick={() => setViewingSource(null)}>
                 Close
               </button>

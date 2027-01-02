@@ -1,9 +1,16 @@
 package dev.draftingroom5.genealogy
 
+import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.BitmapFactory
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -220,7 +227,7 @@ internal object GenealogyExternalArchives {
         val bytes = runCatching { httpGetBytes(imageUrl, 4 * 1024 * 1024) }.getOrNull() ?: return@withContext null
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-        if (opts.outWidth <= 0 || opts.outHeight <= 0) return@withContext null
+        if (opts.outWidth < 80 || opts.outHeight < 80) return@withContext null
         val ext = when {
             opts.outMimeType?.contains("png", ignoreCase = true) == true -> "png"
             opts.outMimeType?.contains("webp", ignoreCase = true) == true -> "webp"
@@ -255,6 +262,7 @@ internal object GenealogyExternalArchives {
         resourceUrl: String,
         destDir: File,
         fileStem: String,
+        context: Context? = null,
     ): ArchivedWebResource? = withContext(Dispatchers.IO) {
         val parsed = runCatching { URL(resourceUrl) }.getOrNull() ?: return@withContext null
         if (parsed.protocol != "https" && parsed.protocol != "http") return@withContext null
@@ -278,7 +286,14 @@ internal object GenealogyExternalArchives {
         tryFetchStructuredPublicApi(resourceUrl, resourceUrl, destDir, safeStem, capturedAtIso)?.let { return@withContext it }
 
         val fetched = runCatching { httpFetchFollowingRedirects(resourceUrl, maxBytes = 3 * 1024 * 1024) }.getOrNull()
-            ?: return@withContext null
+        if (fetched == null) {
+            if (context != null) {
+                tryCaptureViaOffscreenWebView(context, resourceUrl, resourceUrl, destDir, safeStem, capturedAtIso)?.let {
+                    return@withContext it
+                }
+            }
+            return@withContext null
+        }
 
         // 2. If a grounding redirect resolved to WikiTree/Wikipedia/LOC, use their structured API
         if (fetched.finalUrl != resourceUrl) {
@@ -298,6 +313,11 @@ internal object GenealogyExternalArchives {
         }
 
         if (fetched.httpStatus !in 200..299) {
+            if (context != null && fetched.httpStatus in setOf(403, 406, 429) && !isBareHomepageUrl(fetched.finalUrl)) {
+                tryCaptureViaOffscreenWebView(context, resourceUrl, fetched.finalUrl, destDir, safeStem, capturedAtIso)?.let {
+                    return@withContext it
+                }
+            }
             val friendlyTitle = deriveFriendlySourceTitle("", fetched.finalUrl)
             val reason = when (fetched.httpStatus) {
                 401, 403 -> "Site requires sign-in or blocked direct download (HTTP ${fetched.httpStatus})"
@@ -364,6 +384,14 @@ internal object GenealogyExternalArchives {
                 val combinedText = combineStructuredAndBodyText(structured, bodyText)
                 val blockedReason = isUnusableWebCapture(rawTitle, combinedText, fetched.finalUrl)
                 if (blockedReason != null) {
+                    val canRetryWithWebView = context != null &&
+                        !blockedReason.contains("sign-in", ignoreCase = true) &&
+                        !isBareHomepageUrl(fetched.finalUrl)
+                    if (canRetryWithWebView) {
+                        tryCaptureViaOffscreenWebView(context, resourceUrl, fetched.finalUrl, destDir, safeStem, capturedAtIso)?.let {
+                            return@withContext it
+                        }
+                    }
                     return@withContext ArchivedWebResource(
                         originalUrl = resourceUrl,
                         finalUrl = fetched.finalUrl,
@@ -399,6 +427,169 @@ internal object GenealogyExternalArchives {
                 )
             }
         }
+    }
+
+    /**
+     * Renders JavaScript-hydrated genealogy records (such as modern funeral home obituaries or school
+     * archive pages) in an offscreen Android WebView when plain HTTP returns an empty JS shell.
+     * Respects sign-in walls and bot blocks via [isUnusableWebCapture] and always destroys the WebView.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun tryCaptureViaOffscreenWebView(
+        context: Context,
+        originalUrl: String,
+        targetUrl: String,
+        destDir: File,
+        safeStem: String,
+        capturedAtIso: String,
+    ): ArchivedWebResource? {
+        data class WebViewSnapshot(
+            val finalUrl: String,
+            val title: String,
+            val bodyText: String,
+            val ogDesc: String,
+            val images: List<String>,
+        )
+
+        val snapshot: WebViewSnapshot = withTimeoutOrNull(14_000L) {
+            withContext(Dispatchers.Main.immediate) {
+                var webView: WebView? = null
+                try {
+                    val pageFinished = CompletableDeferred<Unit>()
+                    val wv = WebView(context.applicationContext).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.loadsImagesAutomatically = false
+                        settings.blockNetworkImage = true
+                        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                if (!url.isNullOrBlank() && url != "about:blank" && !pageFinished.isCompleted) {
+                                    pageFinished.complete(Unit)
+                                }
+                            }
+                        }
+                    }
+                    webView = wv
+                    wv.loadUrl(targetUrl)
+                    withTimeoutOrNull(9_000L) { pageFinished.await() } ?: return@withContext null
+                    // Give SPA frameworks a brief window to hydrate obituary/record content
+                    delay(1_800L)
+
+                    val jsResult = CompletableDeferred<String?>()
+                    val extractJs = """
+                        (function() {
+                          try {
+                            var ogTitle = (document.querySelector('meta[property="og:title"],meta[name="twitter:title"]') || {}).content || '';
+                            var ogDesc = (document.querySelector('meta[property="og:description"],meta[name="description"]') || {}).content || '';
+                            var ogImg = (document.querySelector('meta[property="og:image"],meta[name="twitter:image"]') || {}).content || '';
+                            var imgs = [];
+                            if (ogImg && ogImg.indexOf('https://') === 0) imgs.push(ogImg);
+                            var nodes = document.querySelectorAll('img[src]');
+                            for (var i = 0; i < Math.min(nodes.length, 20); i++) {
+                              var src = nodes[i].src || '';
+                              if (src.indexOf('https://') === 0) imgs.push(src);
+                            }
+                            var clone = document.body ? document.body.cloneNode(true) : null;
+                            if (clone) {
+                              var removeSel = 'script,style,noscript,nav,footer,header,aside,form,button,svg,iframe';
+                              clone.querySelectorAll(removeSel).forEach(function(n) { n.remove(); });
+                            }
+                            var text = clone ? (clone.innerText || clone.textContent || '') : '';
+                            return JSON.stringify({
+                              url: window.location.href || '',
+                              title: ogTitle || document.title || '',
+                              ogDesc: ogDesc,
+                              text: text.slice(0, 45000),
+                              images: imgs.slice(0, 6)
+                            });
+                          } catch (e) {
+                            return '';
+                          }
+                        })();
+                    """.trimIndent()
+                    wv.evaluateJavascript(extractJs) { raw ->
+                        if (!jsResult.isCompleted) jsResult.complete(raw)
+                    }
+                    val rawJs = withTimeoutOrNull(3_000L) { jsResult.await() } ?: return@withContext null
+                    val decoded = runCatching {
+                        if (rawJs.startsWith("\"")) JSONObject("{\"v\":$rawJs}").optString("v") else rawJs
+                    }.getOrNull().orEmpty()
+                    val obj = runCatching { JSONObject(decoded) }.getOrNull() ?: return@withContext null
+                    val imgs = mutableListOf<String>()
+                    obj.optJSONArray("images")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val u = arr.optString(i).trim()
+                            val lower = u.lowercase(Locale.ROOT)
+                            if (u.startsWith("https://") &&
+                                listOf("logo", "icon", "favicon", "sprite", "placeholder", "pixel", "ad-", ".svg").none { lower.contains(it) }
+                            ) {
+                                imgs.add(u)
+                            }
+                        }
+                    }
+                    WebViewSnapshot(
+                        finalUrl = obj.optString("url").takeIf { it.startsWith("http") } ?: targetUrl,
+                        title = obj.optString("title").trim(),
+                        bodyText = obj.optString("text").trim(),
+                        ogDesc = obj.optString("ogDesc").trim(),
+                        images = imgs.distinct().take(4),
+                    )
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    runCatching {
+                        webView?.stopLoading()
+                        webView?.loadUrl("about:blank")
+                        webView?.destroy()
+                    }
+                }
+            }
+        } ?: return null
+
+        if (isBareHomepageUrl(snapshot.finalUrl) || isUnresolvedProxyUrl(snapshot.finalUrl)) return null
+        val combinedText = buildString {
+            if (snapshot.ogDesc.isNotBlank() && !snapshot.bodyText.contains(snapshot.ogDesc.take(40), ignoreCase = true)) {
+                appendLine(snapshot.ogDesc)
+                appendLine()
+            }
+            append(snapshot.bodyText)
+        }.trim()
+        if (isUnusableWebCapture(snapshot.title, combinedText, snapshot.finalUrl) != null) return null
+
+        val title = deriveFriendlySourceTitle(snapshot.title, snapshot.finalUrl)
+        val cleanedDisplayText = cleanSourceBoilerplateLines(combinedText).joinToString("\n").ifBlank { combinedText }
+        val htmlArchive = buildReadableHtmlArchive(
+            title = title,
+            originalUrl = snapshot.finalUrl,
+            capturedAtIso = capturedAtIso,
+            structuredLines = emptyList(),
+            bodyText = cleanedDisplayText.take(40_000),
+            captureStatus = "Archived offline copy from rendered web record",
+            imageUrl = snapshot.images.firstOrNull(),
+        )
+        destDir.mkdirs()
+        val out = File(destDir, "$safeStem.html")
+        out.writeText(htmlArchive, Charsets.UTF_8)
+        return ArchivedWebResource(
+            originalUrl = originalUrl,
+            finalUrl = snapshot.finalUrl,
+            title = title,
+            mimeType = "text/html",
+            localFile = out,
+            extractedText = cleanedDisplayText.take(18_000),
+            candidateImageUrls = snapshot.images,
+        )
+    }
+
+    /** Returns true when an archived HTML file contains a real offline copy rather than a link-only placeholder. */
+    internal fun isRichOfflineArchiveFile(file: File): Boolean {
+        if (!file.isFile) return false
+        if (!file.extension.equals("html", ignoreCase = true) && !file.extension.equals("htm", ignoreCase = true)) {
+            return file.length() > 0L
+        }
+        val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+        return text.isNotBlank() && !text.contains("Web reference only", ignoreCase = true)
     }
 
     private fun tryFetchStructuredPublicApi(
@@ -1325,8 +1516,14 @@ internal object GenealogyExternalArchives {
         "north", "south", "east", "west", "new", "old", "saint", "fort", "mount", "lake",
     )
 
+    internal fun normalizeSexCode(raw: String): String? = when (raw.trim().uppercase(Locale.ROOT)) {
+        "M", "MALE" -> "M"
+        "F", "FEMALE" -> "F"
+        else -> null
+    }
+
     /**
-     * Deterministically cross-checks every proposed external fact (dates, places, discrete events,
+     * Deterministically cross-checks every proposed external fact (dates, places, sex, discrete events,
      * added parents/relatives) against the ACTUAL downloaded source text so AI can never hallucinate
      * dates, cemeteries, census entries, or parents that do not appear in the downloaded record.
      */
@@ -1334,6 +1531,7 @@ internal object GenealogyExternalArchives {
         changes: JSONObject,
         sourceText: String,
         sourceTitle: String = "",
+        subjectGivenName: String = "",
     ): ClaimVerificationResult {
         val haystackRaw = "$sourceTitle\n$sourceText"
         val haystackLower = haystackRaw.lowercase(Locale.ROOT)
@@ -1373,6 +1571,31 @@ internal object GenealogyExternalArchives {
             val surnameOk = sToken == null || haystackLower.contains(sToken)
             val givenOk = gTokens.isEmpty() || gTokens.any { haystackLower.contains(it) }
             return surnameOk && givenOk
+        }
+
+        fun isSexSupported(sexCode: String): Boolean {
+            val givenToken = subjectGivenName.trim().substringBefore(' ').lowercase(Locale.ROOT).takeIf { it.length >= 3 }
+            return when (sexCode) {
+                "M" -> Regex("""\b(male|man|boy|boys|son|husband|father|brother|uncle|grandfather|grandson|mr\.?|he|his|him|nephew|widower|groom)\b""")
+                    .containsMatchIn(haystackLower) ||
+                    (givenToken != null && Regex("""\(\s*${Regex.escape(givenToken)}\b""").containsMatchIn(haystackLower))
+                "F" -> Regex("""\b(female|woman|girl|girls|daughter|wife|mother|sister|aunt|grandmother|granddaughter|mrs\.?|ms\.?|miss|she|her|hers|niece|widow|bride|maiden|nee|née)\b""")
+                    .containsMatchIn(haystackLower)
+                else -> false
+            }
+        }
+
+        // 0. Check sex correction if proposed
+        val rawSex = cleaned.optString("sex").trim()
+        if (rawSex.isNotBlank()) {
+            val normSex = normalizeSexCode(rawSex)
+            if (normSex != null && isSexSupported(normSex)) {
+                cleaned.put("sex", normSex)
+                verifiedCount++
+            } else {
+                cleaned.remove("sex")
+                stripped.add("sex '$rawSex' not confirmed in source")
+            }
         }
 
         // 1. Check vital dates

@@ -1718,6 +1718,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         listOf("resolvedSourceUrl", "sourceArchivePath", "sourceTitle", "sourceMimeType", "sourceExcerpt", "sourceCaptureBlockedReason").forEach { k ->
                             changes.optString(k).takeIf { it.isNotBlank() }?.let { put(k, it) }
                         }
+                        changes.optJSONArray("additionalSources")?.takeIf { it.length() > 0 }?.let {
+                            put("additionalSources", it)
+                        }
                         if (!secondary.isNullOrBlank()) {
                             put("linkedPersonIds", org.json.JSONArray().put(proposal.personId).put(secondary))
                         }
@@ -1849,126 +1852,190 @@ internal class GenealogyDatabase private constructor(context: Context) {
             proposal.headline.contains("spelling", ignoreCase = true) ||
             proposal.headline.contains("formatting", ignoreCase = true)
 
-        // 1. Save & archive verified external source first so events and vitals can reference its source ID
+        // 1. Save & archive primary AND all additional verified external sources (deduplicating files by URL/identity)
+        val allSavedSources = mutableListOf<GenealogySourceRecord>()
+        val seenSavedSourceIds = HashSet<String>()
+        val sourceProvider = changes.optString("_sourceProvider").trim().lowercase(Locale.ROOT)
+
+        fun persistProposalSource(
+            rawUrl: String,
+            rawPath: String,
+            titleHint: String,
+            publicationHint: String,
+            mimeHint: String,
+            excerptHint: String,
+            blockedReason: String,
+            fallbackSummary: String,
+            fileSuffix: String,
+        ): GenealogySourceRecord? {
+            val cleanUrl = rawUrl.trim()
+            val usableUrl = cleanUrl.startsWith("http") &&
+                !GenealogyExternalArchives.isBareHomepageUrl(cleanUrl) &&
+                !GenealogyExternalArchives.isUnresolvedProxyUrl(cleanUrl)
+            var resolvedPath = rawPath.trim()
+            if (!usableUrl && resolvedPath.isBlank()) return null
+
+            val resolvedTitle = GenealogyExternalArchives.deriveFriendlySourceTitle(titleHint, cleanUrl)
+                .ifBlank { "Verified Source" }
+
+            // Validate incoming staged/archived file
+            if (resolvedPath.isNotBlank()) {
+                val incomingFile = File(resolvedPath)
+                val isBrokenTxt = incomingFile.isFile &&
+                    incomingFile.extension.equals("txt", ignoreCase = true) &&
+                    runCatching {
+                        GenealogyExternalArchives.inspectArchivedTextFileForBrokenCapture(incomingFile.readText(Charsets.UTF_8)) != null
+                    }.getOrDefault(false)
+                if (!incomingFile.isFile || isBrokenTxt) {
+                    if (isBrokenTxt) runCatching { incomingFile.delete() }
+                    resolvedPath = ""
+                }
+            }
+
+            // Deduplicate against any existing archived source file for this same canonical URL or record identity
+            val existingSource = if (usableUrl) findSourceByUrlOrIdentity(cleanUrl) else null
+            val existingFile = existingSource?.localArchivePath
+                ?.takeIf { it.isNotBlank() }
+                ?.let { File(it) }
+                ?.takeIf { it.isFile }
+
+            if (existingFile != null) {
+                val existingIsRich = GenealogyExternalArchives.isRichOfflineArchiveFile(existingFile)
+                val incomingFile = resolvedPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.isFile }
+                val incomingIsRich = incomingFile != null && GenealogyExternalArchives.isRichOfflineArchiveFile(incomingFile)
+                if (incomingFile != null && incomingFile.absolutePath != existingFile.absolutePath) {
+                    if (!existingIsRich && incomingIsRich && existingFile.extension.equals(incomingFile.extension, ignoreCase = true)) {
+                        runCatching {
+                            incomingFile.copyTo(existingFile, overwrite = true)
+                            if (incomingFile.parentFile?.absolutePath == stagedSourcesDir.absolutePath) {
+                                incomingFile.delete()
+                            }
+                        }
+                    } else if (incomingFile.parentFile?.absolutePath == stagedSourcesDir.absolutePath) {
+                        runCatching { incomingFile.delete() }
+                    }
+                }
+                resolvedPath = existingFile.absolutePath
+            } else if (resolvedPath.isNotBlank()) {
+                val stagedFile = File(resolvedPath)
+                if (stagedFile.parentFile?.absolutePath == stagedSourcesDir.absolutePath) {
+                    capturedSourcesDir.mkdirs()
+                    val promoted = File(capturedSourcesDir, stagedFile.name)
+                    runCatching {
+                        stagedFile.copyTo(promoted, overwrite = true)
+                        stagedFile.delete()
+                        resolvedPath = promoted.absolutePath
+                    }
+                }
+            }
+
+            if (resolvedPath.isBlank() || !File(resolvedPath).isFile) {
+                val captureStatus = if (blockedReason.isNotBlank()) {
+                    "Verified web reference ($blockedReason — open original URL in browser to verify)"
+                } else {
+                    "Verified web reference — open original URL in browser to verify"
+                }
+                val fallbackFile = GenealogyExternalArchives.writeFallbackSourceArchive(
+                    title = resolvedTitle,
+                    originalUrl = cleanUrl,
+                    summaryText = fallbackSummary.ifBlank { excerptHint.ifBlank { proposal.reasoning } },
+                    destDir = capturedSourcesDir,
+                    fileStem = GenealogyExternalArchives.buildSourceFileStem(
+                        personId = person.id,
+                        sourceName = resolvedTitle,
+                        url = cleanUrl,
+                        suffix = fileSuffix,
+                    ),
+                    captureStatus = captureStatus,
+                )
+                resolvedPath = fallbackFile.absolutePath
+            }
+
+            val finalMime = if (resolvedPath.isNotBlank()) {
+                GedcomCodec.guessMimeTypeForFileName(File(resolvedPath).name)
+            } else mimeHint.ifBlank { "text/html" }
+
+            val saved = upsertSource(
+                GenealogySourceRecord(
+                    id = existingSource?.id.orEmpty(),
+                    title = resolvedTitle,
+                    publication = publicationHint.takeUnless { it.isBlank() || GenealogyExternalArchives.isGenericSiteTitle(it) }
+                        ?: resolvedTitle,
+                    url = if (usableUrl) cleanUrl else existingSource?.url.orEmpty(),
+                    localArchivePath = resolvedPath,
+                    mimeType = finalMime,
+                    excerpt = excerptHint.trim().take(1200),
+                    capturedAtMillis = System.currentTimeMillis(),
+                    provider = sourceProvider,
+                ),
+            )
+            if (seenSavedSourceIds.add(saved.id)) {
+                allSavedSources.add(saved)
+            }
+            return saved
+        }
+
         var savedSource: GenealogySourceRecord? = null
         val isUsableExternalUrl = sourceUrl.startsWith("http") &&
             !GenealogyExternalArchives.isBareHomepageUrl(sourceUrl) &&
             !GenealogyExternalArchives.isUnresolvedProxyUrl(sourceUrl)
         val hasExternalSource = !isCleanupProposal && (isUsableExternalUrl || archivePath.isNotBlank())
         if (hasExternalSource) {
-            // Validate existing archive file (reject broken browser/JS/login-wall/bot-block captures) and promote from staged_sources
-            if (archivePath.isNotBlank()) {
-                val existingFile = File(archivePath)
-                val isBrokenTxt = existingFile.isFile &&
-                    existingFile.extension.equals("txt", ignoreCase = true) &&
-                    runCatching {
-                        GenealogyExternalArchives.inspectArchivedTextFileForBrokenCapture(existingFile.readText(Charsets.UTF_8)) != null
-                    }.getOrDefault(false)
-                if (!existingFile.isFile || isBrokenTxt) {
-                    if (isBrokenTxt) runCatching { existingFile.delete() }
-                    archivePath = ""
-                } else if (existingFile.parentFile?.absolutePath == stagedSourcesDir.absolutePath) {
-                    capturedSourcesDir.mkdirs()
-                    val promoted = File(capturedSourcesDir, existingFile.name)
-                    runCatching {
-                        existingFile.copyTo(promoted, overwrite = true)
-                        existingFile.delete()
-                        archivePath = promoted.absolutePath
+            val structuredFacts = buildList {
+                changes.optString("sex").takeIf { it.isNotBlank() }?.let { add("Sex: $it") }
+                changes.optString("birthDate").takeIf { it.isNotBlank() }?.let { add("Birth Date: $it") }
+                changes.optString("birthPlace").takeIf { it.isNotBlank() }?.let { add("Birth Place: $it") }
+                changes.optString("deathDate").takeIf { it.isNotBlank() }?.let { add("Death Date: $it") }
+                changes.optString("deathPlace").takeIf { it.isNotBlank() }?.let { add("Death Place: $it") }
+                changes.optString("burialDate").takeIf { it.isNotBlank() }?.let { add("Burial Date: $it") }
+                changes.optString("burialPlace").takeIf { it.isNotBlank() }?.let { add("Burial Place: $it") }
+                changes.optString("marriageDate").takeIf { it.isNotBlank() }?.let { add("Marriage Date: $it") }
+                changes.optString("marriagePlace").takeIf { it.isNotBlank() }?.let { add("Marriage Place: $it") }
+                changes.optJSONArray("events")?.let { evArr ->
+                    for (i in 0 until evArr.length()) {
+                        val ev = evArr.optJSONObject(i) ?: continue
+                        val lbl = ev.optString("label").trim()
+                        val dt = ev.optString("dateRaw").trim()
+                        val pl = ev.optString("place").trim()
+                        val desc = ev.optString("description").trim()
+                        val line = listOf(lbl, dt, pl, desc).filter { it.isNotBlank() }.joinToString(" · ")
+                        if (line.isNotBlank()) add("Event: $line")
                     }
                 }
             }
-            if (archivePath.isBlank() || !File(archivePath).isFile) {
-                val structuredFacts = buildList {
-                    changes.optString("birthDate").takeIf { it.isNotBlank() }?.let { add("Birth Date: $it") }
-                    changes.optString("birthPlace").takeIf { it.isNotBlank() }?.let { add("Birth Place: $it") }
-                    changes.optString("deathDate").takeIf { it.isNotBlank() }?.let { add("Death Date: $it") }
-                    changes.optString("deathPlace").takeIf { it.isNotBlank() }?.let { add("Death Place: $it") }
-                    changes.optString("burialDate").takeIf { it.isNotBlank() }?.let { add("Burial Date: $it") }
-                    changes.optString("burialPlace").takeIf { it.isNotBlank() }?.let { add("Burial Place: $it") }
-                    changes.optString("marriageDate").takeIf { it.isNotBlank() }?.let { add("Marriage Date: $it") }
-                    changes.optString("marriagePlace").takeIf { it.isNotBlank() }?.let { add("Marriage Place: $it") }
-                    changes.optJSONArray("events")?.let { evArr ->
-                        for (i in 0 until evArr.length()) {
-                            val ev = evArr.optJSONObject(i) ?: continue
-                            val lbl = ev.optString("label").trim()
-                            val dt = ev.optString("dateRaw").trim()
-                            val pl = ev.optString("place").trim()
-                            val desc = ev.optString("description").trim()
-                            val line = listOf(lbl, dt, pl, desc).filter { it.isNotBlank() }.joinToString(" · ")
-                            if (line.isNotBlank()) add("Event: $line")
-                        }
-                    }
+            val primaryFallbackSummary = buildString {
+                appendLine("Subject: ${person.fullName} (${person.id})")
+                appendLine("Summary: ${proposal.headline}")
+                if (structuredFacts.isNotEmpty()) {
+                    appendLine()
+                    appendLine("Verified Record Facts:")
+                    structuredFacts.forEach { appendLine("- $it") }
                 }
-                val captureStatus = if (captureBlockedReason.isNotBlank()) {
-                    "Web reference only ($captureBlockedReason — open original URL in browser to verify)"
-                } else {
-                    "Web reference only (open original URL in browser to verify)"
+                if (proposal.reasoning.isNotBlank()) {
+                    appendLine()
+                    appendLine("Evidence Notes:")
+                    appendLine(proposal.reasoning.trim())
                 }
-                val fallbackFile = GenealogyExternalArchives.writeFallbackSourceArchive(
-                    title = sourceTitle.ifBlank { proposal.headline },
-                    originalUrl = sourceUrl,
-                    summaryText = buildString {
-                        appendLine("Subject: ${person.fullName} (${person.id})")
-                        appendLine("Summary: ${proposal.headline}")
-                        if (structuredFacts.isNotEmpty()) {
-                            appendLine()
-                            appendLine("Verified Record Facts:")
-                            structuredFacts.forEach { appendLine("- $it") }
-                        }
-                        if (proposal.reasoning.isNotBlank()) {
-                            appendLine()
-                            appendLine("Evidence Notes:")
-                            appendLine(proposal.reasoning.trim())
-                        }
-                        if (cleanRawExcerpt.isNotBlank() && !proposal.reasoning.contains(cleanRawExcerpt.take(80), ignoreCase = true)) {
-                            appendLine()
-                            appendLine("Source Excerpt:")
-                            appendLine(cleanRawExcerpt)
-                        }
-                    },
-                    destDir = capturedSourcesDir,
-                    fileStem = GenealogyExternalArchives.buildSourceFileStem(
-                        personId = person.id,
-                        sourceName = sourceTitle,
-                        url = sourceUrl,
-                        suffix = "${System.currentTimeMillis() % 100000}",
-                    ),
-                    captureStatus = captureStatus,
-                )
-                archivePath = fallbackFile.absolutePath
+                if (cleanRawExcerpt.isNotBlank() && !proposal.reasoning.contains(cleanRawExcerpt.take(80), ignoreCase = true)) {
+                    appendLine()
+                    appendLine("Source Excerpt:")
+                    appendLine(cleanRawExcerpt)
+                }
             }
-            val finalMime = if (archivePath.isNotBlank()) {
-                GedcomCodec.guessMimeTypeForFileName(File(archivePath).name)
-            } else sourceMime
-            val sourceProvider = changes.optString("_sourceProvider").trim().lowercase(Locale.ROOT)
-            savedSource = upsertSource(
-                GenealogySourceRecord(
-                    id = "",
-                    title = sourceTitle.ifBlank { "Verified Source" },
-                    publication = proposal.sourceName.takeUnless { GenealogyExternalArchives.isGenericSiteTitle(it) }
-                        ?: sourceTitle,
-                    url = sourceUrl,
-                    localArchivePath = archivePath,
-                    mimeType = finalMime,
-                    excerpt = sourceExcerpt,
-                    capturedAtMillis = System.currentTimeMillis(),
-                    provider = sourceProvider,
-                ),
+            savedSource = persistProposalSource(
+                rawUrl = sourceUrl,
+                rawPath = archivePath,
+                titleHint = sourceTitle.ifBlank { proposal.headline },
+                publicationHint = proposal.sourceName,
+                mimeHint = sourceMime,
+                excerptHint = sourceExcerpt,
+                blockedReason = captureBlockedReason,
+                fallbackSummary = primaryFallbackSummary,
+                fileSuffix = "${System.currentTimeMillis() % 100000}",
             )
-            linkSourceToPerson(person.id, savedSource.id, proposal.headline)
-            val linkedArr = changes.optJSONArray("linkedPersonIds")
-            if (linkedArr != null) {
-                for (i in 0 until linkedArr.length()) {
-                    val linkedId = linkedArr.optString(i).trim()
-                    if (linkedId.isNotBlank() && linkedId != person.id && getPerson(linkedId) != null) {
-                        linkSourceToPerson(linkedId, savedSource.id, proposal.headline)
-                    }
-                }
-            }
         } else if (changes.optString("_citationText").isNotBlank()) {
             val citationText = changes.optString("_citationText").trim()
             val citationTitle = changes.optString("_sourceTitle").ifBlank { proposal.headline }.trim()
-            val sourceProvider = changes.optString("_sourceProvider").trim().lowercase(Locale.ROOT)
             savedSource = upsertSource(
                 GenealogySourceRecord(
                     id = "",
@@ -1980,8 +2047,65 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     provider = sourceProvider,
                 ),
             )
-            linkSourceToPerson(person.id, savedSource.id, proposal.headline)
+            if (seenSavedSourceIds.add(savedSource.id)) allSavedSources.add(savedSource)
         }
+
+        // Persist & archive EVERY additional supporting resource collected during research
+        if (!isCleanupProposal) {
+            changes.optJSONArray("additionalSources")?.let { extraArr ->
+                for (i in 0 until extraArr.length()) {
+                    val item = extraArr.optJSONObject(i) ?: continue
+                    val exUrl = item.optString("url").trim()
+                    val exPath = item.optString("archivePath").trim()
+                    val exTitle = item.optString("title").trim()
+                    val exMime = item.optString("mimeType").trim().ifBlank { "text/html" }
+                    val exExcerpt = item.optString("excerpt").trim()
+                    val exBlocked = item.optString("captureBlockedReason").trim()
+                    val persistedExtra = persistProposalSource(
+                        rawUrl = exUrl,
+                        rawPath = exPath,
+                        titleHint = exTitle.ifBlank { proposal.headline },
+                        publicationHint = exTitle,
+                        mimeHint = exMime,
+                        excerptHint = exExcerpt.ifBlank { proposal.reasoning },
+                        blockedReason = exBlocked,
+                        fallbackSummary = buildString {
+                            appendLine("Subject: ${person.fullName} (${person.id})")
+                            appendLine("Supporting Resource: ${exTitle.ifBlank { exUrl }}")
+                            if (exExcerpt.isNotBlank()) {
+                                appendLine()
+                                appendLine("Excerpt:")
+                                appendLine(exExcerpt)
+                            }
+                            if (proposal.reasoning.isNotBlank()) {
+                                appendLine()
+                                appendLine("Research Notes:")
+                                appendLine(proposal.reasoning.trim())
+                            }
+                        },
+                        fileSuffix = "add_${i}_${System.currentTimeMillis() % 10000}",
+                    )
+                    if (savedSource == null && persistedExtra != null) {
+                        savedSource = persistedExtra
+                    }
+                }
+            }
+        }
+
+        // Link EVERY saved source to this person and all cross-matched linkedPersonIds
+        val linkedArr = changes.optJSONArray("linkedPersonIds")
+        allSavedSources.forEach { src ->
+            linkSourceToPerson(person.id, src.id, proposal.headline)
+            if (linkedArr != null) {
+                for (i in 0 until linkedArr.length()) {
+                    val linkedId = linkedArr.optString(i).trim()
+                    if (linkedId.isNotBlank() && linkedId != person.id && getPerson(linkedId) != null) {
+                        linkSourceToPerson(linkedId, src.id, proposal.headline)
+                    }
+                }
+            }
+        }
+
         changes.optJSONArray("_externalLinks")?.let { linksArr ->
             val now = System.currentTimeMillis()
             for (i in 0 until linksArr.length()) {
@@ -2025,6 +2149,9 @@ internal class GenealogyDatabase private constructor(context: Context) {
             updated = updated.copy(fullName = rebuilt)
         }
         changes.optString("aka").takeIf { it.isNotBlank() }?.let { updated = updated.copy(aka = it) }
+        GenealogyExternalArchives.normalizeSexCode(changes.optString("sex"))?.let {
+            updated = updated.copy(sex = it)
+        }
         if (changes.optBoolean("clearBirthDate", false)) {
             updated = updated.copy(birthDate = "", birthYear = null, birthMonth = null, birthDay = null)
         } else {
@@ -2045,37 +2172,74 @@ internal class GenealogyDatabase private constructor(context: Context) {
         changes.optString("deathPlace").takeIf { it.isNotBlank() }?.let { updated = updated.copy(deathPlace = it) }
         changes.optString("burialDate").takeIf { it.isNotBlank() }?.let { updated = updated.copy(burialDate = it) }
         changes.optString("burialPlace").takeIf { it.isNotBlank() }?.let { updated = updated.copy(burialPlace = it) }
-        if (proposal.capturedImagePath.isNotBlank()) {
-            val fileName = extractFileName(proposal.capturedImagePath)
-            val canSetPrimary = person.primaryPhotoLocalPath.isBlank() &&
-                LockablePersonField.PRIMARY_PHOTO !in person.lockedFields &&
-                !hasUserUploadPrimaryPhoto(person.id)
-            val mediaSourceType = if (proposal.sourceName.contains("(PC)")) {
-                MediaSourceType.ROOTSMAGIC_SYNC
-            } else {
-                MediaSourceType.AI_ARCHIVE
+        val existingMediaHashes = HashSet<String>()
+        val existingMediaUrls = HashSet<String>()
+        db.rawQuery(
+            "SELECT sha256_hash, source_url FROM media WHERE owner_id = ?",
+            arrayOf(person.id),
+        ).use { c ->
+            while (c.moveToNext()) {
+                c.getString(0)?.takeIf { it.isNotBlank() }?.let { existingMediaHashes.add(it) }
+                c.getString(1)?.takeIf { it.isNotBlank() }?.let { existingMediaUrls.add(it.lowercase(Locale.ROOT)) }
             }
-            val sha = runCatching {
-                val f = File(proposal.capturedImagePath)
-                if (f.isFile) GenealogyHashUtil.sha256Hex(f.readBytes()) else ""
-            }.getOrDefault("")
+        }
+        val mediaSourceType = if (proposal.sourceName.contains("(PC)")) {
+            MediaSourceType.ROOTSMAGIC_SYNC
+        } else {
+            MediaSourceType.AI_ARCHIVE
+        }
+        var primaryPhotoAssigned = person.primaryPhotoLocalPath.isNotBlank() ||
+            LockablePersonField.PRIMARY_PHOTO in person.lockedFields ||
+            hasUserUploadPrimaryPhoto(person.id)
+
+        fun persistDownloadedImage(localPath: String, title: String, imgSourceUrl: String) {
+            if (localPath.isBlank()) return
+            val f = File(localPath)
+            if (!f.isFile) return
+            val sha = runCatching { GenealogyHashUtil.sha256Hex(f.readBytes()) }.getOrDefault("")
+            if (sha.isNotBlank() && sha in existingMediaHashes) return
+            if (imgSourceUrl.isNotBlank() && imgSourceUrl.lowercase(Locale.ROOT) in existingMediaUrls) return
+            if (sha.isNotBlank()) existingMediaHashes.add(sha)
+            if (imgSourceUrl.isNotBlank()) existingMediaUrls.add(imgSourceUrl.lowercase(Locale.ROOT))
+
+            val fileName = extractFileName(localPath)
+            val setPrimary = !primaryPhotoAssigned && updated.primaryPhotoLocalPath.isBlank()
             addMedia(
                 GenealogyMedia(
                     ownerId = person.id,
                     filePath = "media/$fileName",
                     fileName = fileName,
-                    title = changes.optString("mediaTitle").ifBlank { "${proposal.sourceName}: ${proposal.headline}" },
+                    title = title.ifBlank { "${proposal.sourceName}: ${proposal.headline}" },
                     note = proposal.reasoning,
-                    isPrimary = canSetPrimary,
-                    localCachedPath = proposal.capturedImagePath,
-                    sourceUrl = proposal.sourceUrl,
+                    isPrimary = setPrimary,
+                    localCachedPath = localPath,
+                    sourceUrl = imgSourceUrl.ifBlank { sourceUrl },
                     sha256Hash = sha,
                     sourceType = mediaSourceType,
                     createdAtMillis = System.currentTimeMillis(),
                 ),
             )
-            if (canSetPrimary && updated.primaryPhotoLocalPath.isBlank()) {
-                updated = updated.copy(primaryPhotoFileName = fileName, primaryPhotoLocalPath = proposal.capturedImagePath)
+            if (setPrimary) {
+                primaryPhotoAssigned = true
+                updated = updated.copy(primaryPhotoFileName = fileName, primaryPhotoLocalPath = localPath)
+            }
+        }
+
+        if (proposal.capturedImagePath.isNotBlank()) {
+            persistDownloadedImage(
+                localPath = proposal.capturedImagePath,
+                title = changes.optString("mediaTitle").ifBlank { "${proposal.sourceName}: ${proposal.headline}" },
+                imgSourceUrl = sourceUrl,
+            )
+        }
+        changes.optJSONArray("additionalImages")?.let { imgArr ->
+            for (i in 0 until imgArr.length()) {
+                val item = imgArr.optJSONObject(i) ?: continue
+                val localPath = item.optString("localPath").trim()
+                if (localPath.isBlank()) continue
+                val imgTitle = item.optString("title").trim().ifBlank { "${proposal.sourceName}: Image ${i + 1}" }
+                val imgSrc = item.optString("sourceUrl").trim().ifBlank { item.optString("url").trim() }
+                persistDownloadedImage(localPath = localPath, title = imgTitle, imgSourceUrl = imgSrc)
             }
         }
         var appliedStructuredFacts = false
@@ -2391,8 +2555,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                     "SIBLING", "BROTHER", "SISTER" -> addSiblingToPerson(anchorId, newPerson)
                     else -> insertPerson(newPerson, birthAttribution = defaultSourceAttr, birthSourceId = defaultSourceId)
                 }
-                if (savedSource != null) {
-                    linkSourceToPerson(created.id, savedSource.id, "Discovered via ${savedSource.title}")
+                allSavedSources.forEach { src ->
+                    linkSourceToPerson(created.id, src.id, "Discovered via ${src.title}")
                 }
                 if (proposal.capturedImagePath.isNotBlank() && changes.optBoolean("imageForNewRelative", false)) {
                     val fn = extractFileName(proposal.capturedImagePath)
@@ -2542,8 +2706,10 @@ internal class GenealogyDatabase private constructor(context: Context) {
                         } else {
                             null
                         }
-                        if (savedSource != null && !linkedPersonId.isNullOrBlank()) {
-                            linkSourceToPerson(linkedPersonId, savedSource.id, "Connection verified via ${savedSource.title}")
+                        if (!linkedPersonId.isNullOrBlank()) {
+                            allSavedSources.forEach { src ->
+                                linkSourceToPerson(linkedPersonId, src.id, "Connection verified via ${src.title}")
+                            }
                         }
                     }
                 }
@@ -2588,8 +2754,8 @@ internal class GenealogyDatabase private constructor(context: Context) {
                 }
                 if (updatedRel != relPerson) {
                     updatePerson(updatedRel, vitalAttribution = defaultSourceAttr, vitalSourceId = defaultSourceId)
-                    if (savedSource != null) {
-                        linkSourceToPerson(relPerson.id, savedSource.id, item.optString("reason").ifBlank { proposal.headline })
+                    allSavedSources.forEach { src ->
+                        linkSourceToPerson(relPerson.id, src.id, item.optString("reason").ifBlank { proposal.headline })
                     }
                 }
             }
@@ -3487,6 +3653,67 @@ internal class GenealogyDatabase private constructor(context: Context) {
             "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources WHERE id = ? LIMIT 1",
             arrayOf(sourceId),
         ).use { c -> if (c.moveToFirst()) c.toSourceRecord() else null }
+    }
+
+    /** Finds an existing source record matching the exact URL or canonical record identity (e.g. Find A Grave ID). */
+    fun findSourceByUrlOrIdentity(url: String): GenealogySourceRecord? {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank()) return null
+        db.rawQuery(
+            "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources WHERE url = ? COLLATE NOCASE LIMIT 1",
+            arrayOf(cleanUrl),
+        ).use { c -> if (c.moveToFirst()) return c.toSourceRecord() }
+
+        val targetKey = GenealogyExternalArchives.extractRecordIdentityKey(cleanUrl) ?: return null
+        db.rawQuery(
+            "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources WHERE url != ''",
+            emptyArray(),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val rec = c.toSourceRecord()
+                if (GenealogyExternalArchives.extractRecordIdentityKey(rec.url) == targetKey) {
+                    return rec
+                }
+            }
+        }
+        return null
+    }
+
+    /** Resolves a plain-text attribution string (e.g. 'Pauline Sanders Obituary (Macon Funeral Home...)') to any matching archived source. */
+    fun findSourceByAttribution(attribution: String): GenealogySourceRecord? {
+        val clean = attribution.trim()
+        if (clean.length < 3) return null
+        val lower = clean.lowercase(Locale.ROOT)
+        // Exact or case-insensitive title/publication/URL match first
+        db.rawQuery(
+            "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources WHERE title = ? COLLATE NOCASE OR publication = ? COLLATE NOCASE OR url = ? COLLATE NOCASE LIMIT 1",
+            arrayOf(clean, clean, clean),
+        ).use { c -> if (c.moveToFirst()) return c.toSourceRecord() }
+
+        // Fuzzy token overlap match against all archived sources so citations with extra date/publisher suffixes resolve cleanly
+        val attrTokens = lower.split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 3 && it !in setOf("the", "and", "for", "from", "with", "http", "https", "www", "com", "org") }
+            .toSet()
+        if (attrTokens.isEmpty()) return null
+        var best: GenealogySourceRecord? = null
+        var bestScore = 0
+        db.rawQuery(
+            "SELECT id, title, author, publication, url, local_archive_path, mime_type, excerpt, captured_at, provider, raw_json FROM sources",
+            emptyArray(),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val rec = c.toSourceRecord()
+                val hay = "${rec.title} ${rec.publication} ${rec.url}".lowercase(Locale.ROOT)
+                val matched = attrTokens.count { hay.contains(it) }
+                val threshold = if (attrTokens.size <= 2) attrTokens.size else (attrTokens.size * 2) / 3
+                val hasOfflineBonus = if (rec.localArchivePath.isNotBlank() && File(rec.localArchivePath).isFile) 2 else 0
+                if (matched >= threshold && (matched * 10 + hasOfflineBonus) > bestScore) {
+                    bestScore = matched * 10 + hasOfflineBonus
+                    best = rec
+                }
+            }
+        }
+        return best
     }
 
     fun getRecentSources(personId: String? = null, limit: Int = 20): List<GenealogySourceRecord> {
